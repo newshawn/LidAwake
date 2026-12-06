@@ -50,13 +50,15 @@ struct SystemMenuBarSpacing: Equatable {
 
 enum SystemMenuBarSpacingPreset: Int, CaseIterable {
     case systemDefault = 0
-    case balanced = 1
-    case compact = 2
-    case tight = 3
+    case systemAligned = 1
+    case balanced = 2
+    case compact = 3
+    case tight = 4
 
     var value: SystemMenuBarSpacing {
         switch self {
         case .systemDefault: return .systemDefault
+        case .systemAligned: return SystemMenuBarSpacing(spacing: 12, selectionPadding: 8)
         case .balanced: return SystemMenuBarSpacing(spacing: 8, selectionPadding: 8)
         case .compact: return SystemMenuBarSpacing(spacing: 6, selectionPadding: 6)
         case .tight: return SystemMenuBarSpacing(spacing: 4, selectionPadding: 4)
@@ -66,6 +68,7 @@ enum SystemMenuBarSpacingPreset: Int, CaseIterable {
     var menuTitle: String {
         switch self {
         case .systemDefault: return "系统默认（约 16 / 12）"
+        case .systemAligned: return "对齐系统（12 / 8）"
         case .balanced: return "适中紧凑（8 / 8）"
         case .compact: return "高密度紧凑（6 / 6）"
         case .tight: return "极限紧凑（4 / 4）"
@@ -75,6 +78,7 @@ enum SystemMenuBarSpacingPreset: Int, CaseIterable {
     var buttonTitle: String {
         switch self {
         case .systemDefault: return "默认"
+        case .systemAligned: return "12 / 8"
         case .balanced: return "8 / 8"
         case .compact: return "6 / 6"
         case .tight: return "4 / 4"
@@ -130,11 +134,22 @@ struct MenuBarSpacingService {
 struct CFMenuBarSpacingStore: MenuBarSpacingStore {
     static let shared = CFMenuBarSpacingStore()
 
+    let applicationID: CFString
+
+    init(applicationID: CFString = kCFPreferencesAnyApplication) {
+        self.applicationID = applicationID
+    }
+
     func read() -> SystemMenuBarSpacing {
         CFPreferencesSynchronize(
-            kCFPreferencesAnyApplication,
+            applicationID,
             kCFPreferencesCurrentUser,
             kCFPreferencesCurrentHost
+        )
+        CFPreferencesSynchronize(
+            applicationID,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
         )
         return SystemMenuBarSpacing(
             spacing: readInt(forKey: SystemMenuBarSpacing.spacingKey),
@@ -145,39 +160,53 @@ struct CFMenuBarSpacingStore: MenuBarSpacingStore {
     func write(_ value: SystemMenuBarSpacing) throws {
         setInt(value.spacing, forKey: SystemMenuBarSpacing.spacingKey)
         setInt(value.selectionPadding, forKey: SystemMenuBarSpacing.selectionPaddingKey)
-        guard CFPreferencesSynchronize(
-            kCFPreferencesAnyApplication,
+        let syncedCurrent = CFPreferencesSynchronize(
+            applicationID,
             kCFPreferencesCurrentUser,
             kCFPreferencesCurrentHost
-        ) else {
+        )
+        let syncedAny = CFPreferencesSynchronize(
+            applicationID,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        )
+        guard syncedCurrent && syncedAny else {
             throw MenuBarSpacingError.synchronizeFailed
         }
     }
 
     func refreshMenuBar() throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
-        process.arguments = ["ControlCenter"]
-        let errPipe = Pipe()
-        process.standardError = errPipe
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            let data = errPipe.fileHandleForReading.readDataToEndOfFile()
-            let detail = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            throw MenuBarSpacingError.refreshFailed(code: process.terminationStatus, detail: detail)
+        let ccRes = SafeProcessRunner.run("/usr/bin/killall", arguments: ["ControlCenter"], timeout: 5.0)
+        guard ccRes.exitCode == 0 else {
+            let detail = ccRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw MenuBarSpacingError.refreshFailed(code: ccRes.exitCode, detail: detail)
         }
+
+        // Best-effort refresh for SystemUIServer so legacy system status items also pick up new spacing
+        _ = SafeProcessRunner.run("/usr/bin/killall", arguments: ["SystemUIServer"], timeout: 5.0)
     }
 
     private func readInt(forKey key: String) -> Int? {
-        guard let raw = CFPreferencesCopyValue(
+        if let rawCurrent = CFPreferencesCopyValue(
             key as CFString,
-            kCFPreferencesAnyApplication,
+            applicationID,
             kCFPreferencesCurrentUser,
             kCFPreferencesCurrentHost
-        ) else {
-            return nil
+        ) {
+            if let parsed = parseInt(rawCurrent) { return parsed }
         }
+        if let rawAny = CFPreferencesCopyValue(
+            key as CFString,
+            applicationID,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        ) {
+            if let parsed = parseInt(rawAny) { return parsed }
+        }
+        return nil
+    }
+
+    private func parseInt(_ raw: CFPropertyList) -> Int? {
         if let number = raw as? NSNumber { return number.intValue }
         if let text = raw as? String { return Int(text) }
         return nil
@@ -188,7 +217,105 @@ struct CFMenuBarSpacingStore: MenuBarSpacingStore {
         CFPreferencesSetValue(
             key as CFString,
             cfValue,
-            kCFPreferencesAnyApplication,
+            applicationID,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesCurrentHost
+        )
+        if value == nil {
+            // Also clear AnyHost (e.g., settings created via `defaults write -g`) so reset truly restores system default
+            CFPreferencesSetValue(
+                key as CFString,
+                nil,
+                applicationID,
+                kCFPreferencesCurrentUser,
+                kCFPreferencesAnyHost
+            )
+        }
+    }
+}
+
+// MARK: - Control Center Wi-Fi & Battery Visibility Service
+
+struct SystemTrayItemsService {
+    private static let domain = "com.apple.controlcenter" as CFString
+    private static let wifiKey = "WiFi" as CFString
+    private static let batteryKey = "Battery" as CFString
+
+    private static let hiddenValue = 8
+    private static let visibleFallbackValue = 2
+    private static let backupWifiDefaultsKey = "backupControlCenterWiFi"
+    private static let backupBatteryDefaultsKey = "backupControlCenterBattery"
+    private static let unsetSentinel = -1
+
+    func isWifiAndBatteryHidden() -> Bool {
+        CFPreferencesSynchronize(Self.domain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
+        let wifi = readInt(forKey: Self.wifiKey)
+        let battery = readInt(forKey: Self.batteryKey)
+        return wifi == Self.hiddenValue && battery == Self.hiddenValue
+    }
+
+    func setWifiAndBatteryHidden(_ hidden: Bool) throws {
+        CFPreferencesSynchronize(Self.domain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
+        let defaults = UserDefaults.standard
+
+        if hidden {
+            if defaults.object(forKey: Self.backupWifiDefaultsKey) == nil {
+                defaults.set(readInt(forKey: Self.wifiKey) ?? Self.unsetSentinel, forKey: Self.backupWifiDefaultsKey)
+            }
+            if defaults.object(forKey: Self.backupBatteryDefaultsKey) == nil {
+                defaults.set(readInt(forKey: Self.batteryKey) ?? Self.unsetSentinel, forKey: Self.backupBatteryDefaultsKey)
+            }
+            setRawInt(Self.hiddenValue, forKey: Self.wifiKey)
+            setRawInt(Self.hiddenValue, forKey: Self.batteryKey)
+        } else {
+            restoreKey(Self.wifiKey, backupDefaultsKey: Self.backupWifiDefaultsKey)
+            restoreKey(Self.batteryKey, backupDefaultsKey: Self.backupBatteryDefaultsKey)
+            defaults.removeObject(forKey: Self.backupWifiDefaultsKey)
+            defaults.removeObject(forKey: Self.backupBatteryDefaultsKey)
+        }
+
+        guard CFPreferencesSynchronize(Self.domain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost) else {
+            throw MenuBarSpacingError.synchronizeFailed
+        }
+        try CFMenuBarSpacingStore.shared.refreshMenuBar()
+    }
+
+    private func restoreKey(_ key: CFString, backupDefaultsKey: String) {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: backupDefaultsKey) != nil {
+            let saved = defaults.integer(forKey: backupDefaultsKey)
+            if saved == Self.unsetSentinel {
+                setRawInt(nil, forKey: key)
+            } else if saved != Self.hiddenValue {
+                setRawInt(saved, forKey: key)
+            } else {
+                setRawInt(Self.visibleFallbackValue, forKey: key)
+            }
+        } else {
+            setRawInt(Self.visibleFallbackValue, forKey: key)
+        }
+    }
+
+    private func readInt(forKey key: CFString) -> Int? {
+        guard let raw = CFPreferencesCopyValue(
+            key,
+            Self.domain,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesCurrentHost
+        ) else {
+            return nil
+        }
+        if let number = raw as? NSNumber { return number.intValue }
+        if let text = raw as? String { return Int(text) }
+        return nil
+    }
+
+    private func setRawInt(_ value: Int?, forKey key: CFString) {
+        let cfValue: CFPropertyList? = value.map { NSNumber(value: $0) }
+        CFPreferencesSetValue(
+            key,
+            cfValue,
+            Self.domain,
             kCFPreferencesCurrentUser,
             kCFPreferencesCurrentHost
         )
@@ -233,7 +360,7 @@ final class MenuBarSpacingWindowController: NSWindowController, NSWindowDelegate
         self.onClosed = onClosed
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 450, height: 280),
+            contentRect: NSRect(x: 0, y: 0, width: 450, height: 340),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -312,7 +439,7 @@ final class MenuBarSpacingWindowController: NSWindowController, NSWindowDelegate
         root.addArrangedSubview(makeSliderRow(title: "点击底框留白", slider: paddingSlider, valueLabel: paddingValueLabel))
 
         // Row 5: Footnote
-        let footnote = NSTextField(wrappingLabelWithString: "前者控制相邻图标之间的间隔，后者控制点击或悬停时高亮底框的左右留白。点击“应用并刷新”后系统图标立即生效；已运行的第三方菜单栏应用需重启对应应用或注销重登后全量对齐。")
+        let footnote = NSTextField(wrappingLabelWithString: "右侧 Wi-Fi/电池/控制中心受 macOS 最小宽度限制无法极限压缩，推荐「对齐系统（12 / 8）」或「默认」以获得均匀的左右间距。应用后系统图标立即刷新，已运行的第三方菜单栏应用需重启对应应用或注销重登后全量对齐。")
         footnote.font = .systemFont(ofSize: 11)
         footnote.textColor = .secondaryLabelColor
         footnote.preferredMaxLayoutWidth = 410
@@ -467,8 +594,8 @@ final class MenuBarSpacingWindowController: NSWindowController, NSWindowDelegate
                     self.draftPadding = updated.effectiveSelectionPadding
                     self.feedbackLabel.textColor = .secondaryLabelColor
                     self.feedbackLabel.stringValue = updated.isSystemDefault
-                        ? "已恢复系统默认间距并刷新控制中心。"
-                        : "已应用 \(updated.summaryText) 并刷新控制中心。"
+                        ? "已恢复系统默认间距并刷新系统菜单栏。"
+                        : "已应用 \(updated.summaryText) 并刷新系统菜单栏。"
                     self.feedbackLabel.isHidden = false
                     self.onApplied()
                 case .failure(let error):

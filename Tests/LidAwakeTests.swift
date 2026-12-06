@@ -1,0 +1,1730 @@
+import AppKit
+import CoreFoundation
+import Foundation
+
+// MARK: - Minimal Test Harness
+
+let testLock = NSLock()
+var totalTests = 0
+var failedTests: [String] = []
+
+func check(_ condition: @autoclosure () -> Bool, _ message: String, file: String = #file, line: Int = #line) {
+    let ok = condition()
+    testLock.lock()
+    totalTests += 1
+    if !ok {
+        let entry = "FAIL [\(URL(fileURLWithPath: file).lastPathComponent):\(line)] \(message)"
+        failedTests.append(entry)
+        fputs(entry + "\n", stderr)
+    }
+    testLock.unlock()
+}
+
+func runTest(_ name: String, _ block: () -> Void) {
+    let before = failedTests.count
+    block()
+    if failedTests.count == before {
+        print("PASS: \(name)")
+    } else {
+        print("FAIL: \(name)")
+    }
+}
+
+// MARK: - Test Doubles
+
+final class InMemoryLedgerStorage: LedgerStorage {
+    var ledger: SessionLedger?
+    var prefs: LidAwakePreferences?
+
+    func loadLedger() -> SessionLedger? { ledger }
+    func saveLedger(_ ledger: SessionLedger) { self.ledger = ledger }
+    func loadPreferences() -> LidAwakePreferences? { prefs }
+    func savePreferences(_ prefs: LidAwakePreferences) { self.prefs = prefs }
+}
+
+final class MockPowerBackend: SessionBackend {
+    var snapshot = SystemPowerSnapshot(
+        sleepDisabled: .no,
+        clamshellClosed: .no,
+        powerSource: .ac,
+        batteryPercent: 85,
+        isCharging: true,
+        activeLowPowerMode: false,
+        customConfig: PmsetCustomConfig(batteryLowPowerMode: false, acLowPowerMode: false),
+        thermalPressure: .nominal
+    )
+    var sudoers = SudoersInspection(
+        state: .configured,
+        allowedNoPasswd: Set(PowerCommand.allCases),
+        managedEntryPresent: true,
+        matchedSources: Dictionary(uniqueKeysWithValues: PowerCommand.allCases.map { ($0, SudoersInspector.managedPath) })
+    )
+
+    var executedCommands: [PowerCommand] = []
+    var failingCommands: [PowerCommand: PowerEngineError] = [:]
+    var applyHardwareBeforeFailure: Set<PowerCommand> = []
+    var customPmsetReadCount = 0
+    var displaySleepCount = 0
+    var systemSleepCount = 0
+    var displayPreventers: [String] = []
+    var currentDate = Date(timeIntervalSince1970: 1_700_000_000)
+    var currentUptime: TimeInterval = 1000.0
+
+    func readSnapshot(includeCustomPmset: Bool) -> SystemPowerSnapshot {
+        if includeCustomPmset {
+            customPmsetReadCount += 1
+        }
+        var s = snapshot
+        if !includeCustomPmset { s.customConfig = nil }
+        return s
+    }
+
+    func inspectSudoers() -> SudoersInspection { sudoers }
+
+    private func applyHardwareMutation(_ command: PowerCommand) {
+        switch command {
+        case .disableSleepOn:
+            snapshot.sleepDisabled = .yes
+        case .disableSleepOff:
+            snapshot.sleepDisabled = .no
+        case .batteryLowPowerOn:
+            var cfg = snapshot.customConfig ?? PmsetCustomConfig()
+            cfg.batteryLowPowerMode = true
+            snapshot.customConfig = cfg
+            if snapshot.powerSource == .battery { snapshot.activeLowPowerMode = true }
+        case .batteryLowPowerOff:
+            var cfg = snapshot.customConfig ?? PmsetCustomConfig()
+            cfg.batteryLowPowerMode = false
+            snapshot.customConfig = cfg
+            if snapshot.powerSource == .battery { snapshot.activeLowPowerMode = false }
+        case .acLowPowerOn:
+            var cfg = snapshot.customConfig ?? PmsetCustomConfig()
+            cfg.acLowPowerMode = true
+            snapshot.customConfig = cfg
+            if snapshot.powerSource == .ac { snapshot.activeLowPowerMode = true }
+        case .acLowPowerOff:
+            var cfg = snapshot.customConfig ?? PmsetCustomConfig()
+            cfg.acLowPowerMode = false
+            snapshot.customConfig = cfg
+            if snapshot.powerSource == .ac { snapshot.activeLowPowerMode = false }
+        }
+    }
+
+    func executePowerCommand(_ command: PowerCommand, allowInteractivePrompt: Bool) -> Result<Void, PowerEngineError> {
+        executedCommands.append(command)
+        if let err = failingCommands[command] {
+            if applyHardwareBeforeFailure.contains(command) {
+                applyHardwareMutation(command)
+            }
+            return .failure(err)
+        }
+        applyHardwareMutation(command)
+        return .success(())
+    }
+
+    func requestDisplaySleep() -> Result<Void, PowerEngineError> {
+        displaySleepCount += 1
+        return .success(())
+    }
+
+    func requestSystemSleep() -> Result<Void, PowerEngineError> {
+        systemSleepCount += 1
+        return .success(())
+    }
+
+    func readDisplaySleepPreventers() -> [String] { displayPreventers }
+    func nowDate() -> Date { currentDate }
+    func monotonicUptime() -> TimeInterval { currentUptime }
+}
+
+final class MockKeyboardBlockerBackend: KeyboardBlockerBackend {
+    var onBlockedKeyPress: (() -> Void)?
+    var accessibilityTrusted = true
+    var promptCallCount = 0
+    var secureInputEnabled = false
+    var startResult: Result<Void, KeyboardCleaningError> = .success(())
+    var startCallCount = 0
+    var stopCallCount = 0
+    var isBlocking = false
+
+    func isAccessibilityTrusted(prompt: Bool) -> Bool {
+        if prompt { promptCallCount += 1 }
+        return accessibilityTrusted
+    }
+
+    func isSecureEventInputEnabled() -> Bool {
+        secureInputEnabled
+    }
+
+    func startBlocking() -> Result<Void, KeyboardCleaningError> {
+        startCallCount += 1
+        switch startResult {
+        case .success:
+            isBlocking = true
+            return .success(())
+        case .failure(let error):
+            isBlocking = false
+            return .failure(error)
+        }
+    }
+
+    func stopBlocking() {
+        stopCallCount += 1
+        isBlocking = false
+    }
+
+    func simulateBlockedKeyPress() {
+        guard isBlocking else { return }
+        onBlockedKeyPress?()
+    }
+}
+
+final class InMemoryInputSourceGuardStore: InputSourceGuardStore {
+    var enabled: Bool
+    var lastNonASCIIID: String?
+
+    init(enabled: Bool = true, lastNonASCIIID: String? = nil) {
+        self.enabled = enabled
+        self.lastNonASCIIID = lastNonASCIIID
+    }
+
+    func loadEnabled() -> Bool { enabled }
+    func saveEnabled(_ enabled: Bool) { self.enabled = enabled }
+    func loadLastNonASCIISourceID() -> String? { lastNonASCIIID }
+    func saveLastNonASCIISourceID(_ id: String?) { lastNonASCIIID = id }
+}
+
+final class MockInputSourceGuardBackend: InputSourceGuardBackend {
+    static let abc = InputSourceInfo(id: "com.apple.keylayout.ABC", localizedName: "ABC", isASCIICapable: true)
+    static let wetype = InputSourceInfo(id: "com.tencent.inputmethod.wetype.pinyin", localizedName: "微信输入法", isASCIICapable: false)
+    static let pinyin = InputSourceInfo(id: "com.apple.inputmethod.SCIM.ITABC", localizedName: "简体拼音", isASCIICapable: false)
+
+    var onInputSourceChanged: (() -> Void)?
+    var onWorkspaceContextChanged: (() -> Void)?
+    var onSessionWillResign: (() -> Void)?
+    var onSessionDidBecomeActive: (() -> Void)?
+
+    var availableSources: [String: InputSourceInfo] = [
+        abc.id: abc,
+        wetype.id: wetype,
+        pinyin.id: pinyin
+    ]
+    var current: InputSourceInfo = wetype
+    var secureInputEnabled: Bool = false
+    var secureOwner: (pid: Int32, name: String?)? = nil
+    var nowUptime: TimeInterval = 100.0
+    var observing: Bool = false
+    var selectCalls: [String] = []
+    /// If > 0, selectInputSource returns true/false without actually changing `current` (simulates macOS TIS lag/drop).
+    var dropNextSelectCount: Int = 0
+
+    func currentInputSource() -> InputSourceInfo? { current }
+    func inputSourceInfo(forID id: String) -> InputSourceInfo? { availableSources[id] }
+    func isSecureEventInputEnabled() -> Bool { secureInputEnabled }
+    func secureInputOwner() -> (pid: Int32, name: String?)? { secureOwner }
+
+    @discardableResult
+    func selectInputSource(id: String) -> Bool {
+        selectCalls.append(id)
+        guard let target = availableSources[id] else { return false }
+        if dropNextSelectCount > 0 {
+            dropNextSelectCount -= 1
+            return false
+        }
+        current = target
+        return true
+    }
+
+    func uptime() -> TimeInterval { nowUptime }
+    func startObserving() { observing = true }
+    func stopObserving() { observing = false }
+}
+
+@main
+enum LidAwakeTestRunner {
+    static func main() {
+
+// MARK: - 1. SudoersInspector Tests (Zero False Positives)
+
+runTest("SudoersInspector: admin ALL without !authenticate must be notConfigured") {
+    let sample = """
+    Sudoers entry: /private/etc/sudoers
+        RunAsUsers: ALL
+        Commands:
+    \tALL
+    """
+    let res = SudoersInspector.parse(sudoLLOutput: sample)
+    check(res.state == .notConfigured, "Expected notConfigured, got \(res.state)")
+    check(res.allowedNoPasswd.isEmpty, "Expected empty allowedNoPasswd")
+}
+
+runTest("SudoersInspector: legacy 2-command rule detected as legacyNeedsUpgrade") {
+    let sample = """
+    Sudoers entry: /private/etc/sudoers
+        RunAsUsers: ALL
+        Commands:
+    \tALL
+
+    Sudoers entry: /private/etc/sudoers.d/lidawake
+        RunAsUsers: root
+        Options: !authenticate
+        Commands:
+    \t/usr/bin/pmset -a disablesleep 0
+    \t/usr/bin/pmset -a disablesleep 1
+    """
+    let res = SudoersInspector.parse(sudoLLOutput: sample)
+    check(res.state == .legacyNeedsUpgrade, "Expected legacyNeedsUpgrade, got \(res.state)")
+    check(res.canRunWithoutPassword(.disableSleepOff), "disablesleep 0 should be allowed")
+    check(!res.canRunWithoutPassword(.batteryLowPowerOn), "batteryLowPowerOn must NOT be allowed")
+}
+
+runTest("SudoersInspector: full 6-command managed rule detected as configured") {
+    let sample = """
+    Sudoers entry: /private/etc/sudoers
+        RunAsUsers: ALL
+        Commands:
+    \tALL
+
+    Sudoers entry: /private/etc/sudoers.d/lidawake
+        RunAsUsers: root
+        Options: !authenticate
+        Commands:
+    \t/usr/bin/pmset -a disablesleep 0
+    \t/usr/bin/pmset -a disablesleep 1
+    \t/usr/bin/pmset -b lowpowermode 0
+    \t/usr/bin/pmset -b lowpowermode 1
+    \t/usr/bin/pmset -c lowpowermode 0
+    \t/usr/bin/pmset -c lowpowermode 1
+    """
+    let res = SudoersInspector.parse(sudoLLOutput: sample)
+    check(res.state == .configured, "Expected configured, got \(res.state)")
+    check(res.allowedNoPasswd.count == 6, "Expected 6 allowed commands")
+}
+
+runTest("SudoersInspector: later authenticate entry overrides earlier !authenticate") {
+    let sample = """
+    Sudoers entry: /private/etc/sudoers.d/lidawake
+        RunAsUsers: root
+        Options: !authenticate
+        Commands:
+    \t/usr/bin/pmset -a disablesleep 0
+    \t/usr/bin/pmset -a disablesleep 1
+
+    Sudoers entry: /private/etc/sudoers.d/zz_override
+        RunAsUsers: ALL
+        Options: authenticate
+        Commands:
+    \tALL
+    """
+    let res = SudoersInspector.parse(sudoLLOutput: sample)
+    check(res.state == .notConfigured, "Later authenticate ALL must override earlier NOPASSWD")
+}
+
+runTest("SudoersInspector: external file allowing all 6 reports externallyManaged") {
+    let sample = """
+    Sudoers entry: /private/etc/sudoers.d/my_corp
+        RunAsUsers: ALL
+        Options: !authenticate
+        Commands:
+    \tALL
+    """
+    let res = SudoersInspector.parse(sudoLLOutput: sample)
+    check(res.state == .externallyManaged, "Expected externallyManaged, got \(res.state)")
+}
+
+runTest("SudoersInspector: username validation rejects injection characters") {
+    check(SudoersInspector.isValidUsername("xuexiang"), "Normal username should pass")
+    check(SudoersInspector.isValidUsername("user_1.test-a"), "Alnum._- should pass")
+    check(!SudoersInspector.isValidUsername("user;rm -rf /"), "Semicolon/space must fail")
+    check(!SudoersInspector.isValidUsername("user'bad"), "Quote must fail")
+    check(!SudoersInspector.isValidUsername(""), "Empty username must fail")
+}
+
+// MARK: - 2. PmsetCustomParser Tests
+
+runTest("PmsetCustomParser: parses Battery and AC lowpowermode independently") {
+    let sample = """
+    Battery Power:
+     standby              1
+     lowpowermode         1
+     sleep                1
+    AC Power:
+     standby              1
+     lowpowermode         0
+     sleep                0
+    """
+    let cfg = PmsetCustomParser.parse(sample)
+    check(cfg.batteryLowPowerMode == true, "Battery lowpowermode should be true")
+    check(cfg.acLowPowerMode == false, "AC lowpowermode should be false")
+}
+
+// MARK: - 3. SafeProcessRunner Robustness Tests
+
+runTest("SafeProcessRunner: handles >128KB output without pipe deadlock") {
+    let res = SafeProcessRunner.run("/usr/bin/python3", arguments: ["-c", "print('A' * 200000)"], timeout: 5.0, maxBytes: 16384)
+    check(res.exitCode == 0, "Expected exitCode 0, got \(res.exitCode)")
+    check(!res.timedOut, "Must not time out")
+    check(res.stdout.count == 16384, "Output should be cleanly capped at maxBytes")
+}
+
+runTest("SafeProcessRunner: terminates hanging process on timeout") {
+    let res = SafeProcessRunner.run("/bin/sleep", arguments: ["10"], timeout: 0.3)
+    check(res.timedOut, "Expected timedOut == true")
+    check(res.exitCode == -2, "Expected exitCode -2 on timeout")
+}
+
+runTest("SafeProcessRunner: nonexistent executable fails cleanly without crash") {
+    let res = SafeProcessRunner.run("/nonexistent/binary/path", arguments: [], timeout: 2.0)
+    check(res.exitCode == -1, "Expected exitCode -1")
+    check(res.launchError != nil, "Expected non-nil launchError")
+}
+
+// MARK: - 4. SessionController 2-Mode State Machine Tests
+
+runTest("SessionController: open lid stays full speed; lid close enables LPM + display sleep; lid open restores full speed") {
+    let backend = MockPowerBackend()
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+
+    let startRes = ctrl.startCaffeine(durationSeconds: nil)
+    check((try? startRes.get()) != nil, "startCaffeine should succeed")
+    check(backend.snapshot.sleepDisabled == .yes, "SleepDisabled should be 1")
+    check(backend.snapshot.customConfig?.acLowPowerMode == false, "Open lid MUST stay full speed (AC LPM=false)")
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "Open lid MUST stay full speed (Battery LPM=false)")
+
+    // Close lid on AC -> display sleep + AC LPM on
+    backend.snapshot.clamshellClosed = .yes
+    ctrl.handleRootDomainChanged()
+    check(backend.displaySleepCount == 1, "Lid close must trigger displaysleepnow once")
+    check(backend.snapshot.customConfig?.acLowPowerMode == true, "Lid close must enable AC LPM")
+
+    // Duplicate rootDomain event within 3s debounced
+    backend.currentUptime += 1.0
+    ctrl.handleRootDomainChanged()
+    check(backend.displaySleepCount == 1, "Debounce prevents duplicate displaysleepnow")
+
+    // Unplug while lid closed -> caffeine stays active AND battery LPM auto-enables
+    backend.snapshot.powerSource = .battery
+    backend.snapshot.isCharging = false
+    ctrl.handlePowerSourceChanged()
+    check(ctrl.ledger.mode == .caffeine, "Unplugging MUST NOT disable caffeine mode")
+    check(backend.snapshot.sleepDisabled == .yes, "SleepDisabled must stay 1 on battery")
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "Closed lid unplug must enable Battery LPM")
+
+    // Open lid -> immediately restores BOTH AC & Battery LPM to full speed while caffeine stays on!
+    backend.snapshot.clamshellClosed = .no
+    ctrl.handleRootDomainChanged()
+    check(ctrl.ledger.mode == .caffeine, "Opening lid keeps caffeine mode active")
+    check(backend.snapshot.customConfig?.acLowPowerMode == false, "Opening lid restores AC LPM to full speed")
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "Opening lid restores Battery LPM to full speed")
+
+    // Stop to normal
+    _ = ctrl.stopToNormal()
+    check(backend.snapshot.sleepDisabled == .no, "stopToNormal clears SleepDisabled")
+}
+
+runTest("SessionController: thermal .serious warns without killing job; .critical preserves LPM and sleeps") {
+    let backend = MockPowerBackend()
+    backend.snapshot.powerSource = .battery
+    backend.snapshot.clamshellClosed = .yes
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+    _ = ctrl.startCaffeine(durationSeconds: nil)
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "Already-closed lid enables battery LPM")
+
+    ctrl.handleThermalChanged(.serious)
+    check(ctrl.ledger.mode == .caffeine, ".serious must NOT kill caffeine mode")
+    check(ctrl.currentUIState().isAlertVisual, ".serious should show alert visual")
+
+    ctrl.handleThermalChanged(.critical)
+    check(ctrl.ledger.mode == .normal, ".critical must exit to normal mode")
+    check(ctrl.ledger.protectionLocked, ".critical must set protectionLocked")
+    check(backend.snapshot.sleepDisabled == .no, ".critical must clear SleepDisabled to 0")
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == true, ".critical MUST preserve LPM=1 during overheat")
+    check(backend.systemSleepCount == 1, ".critical must call IOPMSleepSystem once")
+
+    // Repeated .critical (DarkWake) must NOT loop sleep
+    ctrl.handleThermalChanged(.critical)
+    check(backend.systemSleepCount == 1, "protectionLocked prevents repeated sleep requests")
+
+    // Wake and cool down for 5 minutes -> LPM restored automatically
+    backend.snapshot.thermalPressure = .nominal
+    ctrl.handleSystemDidWake()
+    backend.currentDate = backend.currentDate.addingTimeInterval(301)
+    ctrl.tick()
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "LPM restores 5 min after cooldown")
+}
+
+runTest("SessionController: low battery <=20% triggers emergency sleep on battery only") {
+    let backend = MockPowerBackend()
+    backend.snapshot.powerSource = .battery
+    backend.snapshot.batteryPercent = 24
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+    _ = ctrl.startCaffeine(durationSeconds: nil)
+
+    check(ctrl.ledger.mode == .caffeine, "24% should only warn, not stop")
+    check(ctrl.currentUIState().bannerText?.contains("偏低") == true, "24% should display warning banner")
+
+    backend.snapshot.batteryPercent = 19
+    ctrl.handlePowerSourceChanged()
+    check(ctrl.ledger.mode == .normal, "<=20% on battery must stop caffeine")
+    check(backend.snapshot.sleepDisabled == .no, "<=20% must clear SleepDisabled")
+    check(backend.systemSleepCount == 1, "<=20% must call IOPMSleepSystem")
+}
+
+runTest("SessionController: external manual LPM edit is respected without clobbering") {
+    let backend = MockPowerBackend()
+    backend.snapshot.powerSource = .battery
+    backend.snapshot.clamshellClosed = .yes
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+    _ = ctrl.startCaffeine(durationSeconds: nil)
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "App turned battery LPM on while closed")
+
+    backend.snapshot.customConfig?.batteryLowPowerMode = false
+    backend.executedCommands.removeAll()
+    _ = ctrl.stopToNormal()
+
+    check(!backend.executedCommands.contains(.batteryLowPowerOff), "Must not clobber external LPM change")
+    check(ctrl.ledger.conflictNotice != nil, "Should record conflict notice")
+}
+
+runTest("SessionController: cancelling stop preserves existing timer") {
+    let backend = MockPowerBackend()
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+    _ = ctrl.startCaffeine(durationSeconds: 3600)
+    let savedDeadline = ctrl.ledger.deadlineEpoch
+
+    backend.failingCommands[.disableSleepOff] = .cancelled
+    let res = ctrl.stopToNormal()
+    if case .failure(.cancelled) = res {
+        check(ctrl.ledger.deadlineEpoch == savedDeadline, "Cancelled stop must preserve deadline")
+        check(ctrl.ledger.mode == .caffeine, "Cancelled stop must keep caffeine active")
+    } else {
+        check(false, "Expected cancelled error")
+    }
+}
+
+runTest("SessionController: crash recovery reconciles expired deadline on relaunch") {
+    let backend = MockPowerBackend()
+    backend.snapshot.clamshellClosed = .yes
+    let storage = InMemoryLedgerStorage()
+    let ctrl1 = SessionController(backend: backend, storage: storage)
+    _ = ctrl1.startCaffeine(durationSeconds: 1800)
+    check(backend.snapshot.sleepDisabled == .yes, "Initially active")
+    check(backend.snapshot.customConfig?.acLowPowerMode == true, "AC LPM enabled while closed")
+
+    backend.currentDate = backend.currentDate.addingTimeInterval(3600)
+    backend.currentUptime += 3600
+    let ctrl2 = SessionController(backend: backend, storage: storage)
+    check(ctrl2.ledger.mode == .normal, "Relaunch must reconcile expired session to normal")
+    check(backend.snapshot.sleepDisabled == .no, "Relaunch must clear SleepDisabled")
+    check(backend.snapshot.customConfig?.acLowPowerMode == false, "Relaunch must restore AC LPM")
+}
+
+runTest("SessionController: sleepNow switches to normal and calls IOPMSleepSystem") {
+    let backend = MockPowerBackend()
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+    _ = ctrl.startCaffeine(durationSeconds: nil)
+
+    let res = ctrl.sleepNow()
+    check((try? res.get()) != nil, "sleepNow should succeed")
+    check(ctrl.ledger.mode == .normal, "Mode should be normal")
+    check(backend.snapshot.sleepDisabled == .no, "SleepDisabled cleared")
+    check(backend.systemSleepCount == 1, "IOPMSleepSystem invoked")
+}
+
+runTest("SessionController: auto-heals when external daemon resets SleepDisabled (with circuit breaker)") {
+    let backend = MockPowerBackend()
+    backend.snapshot.clamshellClosed = .yes
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+    _ = ctrl.startCaffeine(durationSeconds: nil)
+    check(backend.snapshot.sleepDisabled == .yes, "Caffeine active")
+
+    // Simulate UURemote resetting SleepDisabled to 0 ten minutes later
+    backend.currentUptime += 600
+    backend.snapshot.sleepDisabled = .no
+    ctrl.handleRootDomainChanged()
+    check(ctrl.ledger.mode == .caffeine, "Must stay in caffeine mode after external reset")
+    check(backend.snapshot.sleepDisabled == .yes, "Must auto-heal SleepDisabled back to 1")
+    check(ctrl.ledger.conflictNotice?.contains("拦截") == true, "Should note interception")
+
+    // Simulate aggressive fighting: 2 more resets within 60s still heal, 4th trips circuit breaker
+    for _ in 0..<2 {
+        backend.currentUptime += 5
+        backend.snapshot.sleepDisabled = .no
+        ctrl.handleRootDomainChanged()
+        check(ctrl.ledger.mode == .caffeine, "Heal #2 and #3 should stay in caffeine")
+    }
+    backend.currentUptime += 5
+    backend.snapshot.sleepDisabled = .no
+    ctrl.handleRootDomainChanged()
+    check(ctrl.ledger.mode == .normal, "4th reset within 60s must trip circuit breaker")
+    check(ctrl.ledger.conflictNotice?.contains("冲突") == true, "Should explain conflict")
+}
+
+// MARK: - 5. Regression Tests for P0/P1/P2 Audit Fixes
+
+runTest("P0-1: external SleepDisabled=1 adopted into caffeine MUST be cleared on emergency protection & deadline expiry") {
+    // Case A: Emergency thermal protection clears external SleepDisabled=1
+    let backend = MockPowerBackend()
+    backend.snapshot.sleepDisabled = .yes
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+    check(ctrl.currentUIState().externalSleepDisabledDetected, "Normal mode with external SleepDisabled=1 must flag externalSleepDisabledDetected")
+    check(ctrl.currentUIState().mode == .normal, "Must stay in normal mode until user takes over")
+
+    _ = ctrl.startCaffeine(durationSeconds: 1800)
+    check(ctrl.ledger.mode == .caffeine, "Should enter caffeine mode")
+    check(!ctrl.ledger.sleepDisabled.ownedByApp, "Adopted external SleepDisabled has ownedByApp=false")
+
+    ctrl.handleThermalChanged(.critical)
+    check(ctrl.ledger.mode == .normal, "Emergency protection must exit caffeine")
+    check(backend.snapshot.sleepDisabled == .no, "Emergency protection MUST force-clear external SleepDisabled=1")
+    check(backend.systemSleepCount == 1, "Emergency protection must invoke requestSystemSleep after clearing")
+
+    // Case B: Timed caffeine deadline expiry clears external SleepDisabled=1
+    let backend2 = MockPowerBackend()
+    backend2.snapshot.sleepDisabled = .yes
+    let storage2 = InMemoryLedgerStorage()
+    let ctrl2 = SessionController(backend: backend2, storage: storage2)
+    _ = ctrl2.startCaffeine(durationSeconds: 600)
+    backend2.currentDate = backend2.currentDate.addingTimeInterval(605)
+    backend2.currentUptime += 605
+    ctrl2.tick()
+    check(ctrl2.ledger.mode == .normal, "Deadline expiry must exit caffeine")
+    check(backend2.snapshot.sleepDisabled == .no, "Deadline expiry MUST force-clear external SleepDisabled=1")
+
+    // Case C: reconcileOnLaunch with protectionLocked=true clears external SleepDisabled=1
+    let backend3 = MockPowerBackend()
+    backend3.snapshot.sleepDisabled = .yes
+    let storage3 = InMemoryLedgerStorage()
+    var saved = SessionLedger()
+    saved.protectionLocked = true
+    saved.sleepDisabled.ownedByApp = false
+    storage3.ledger = saved
+    _ = SessionController(backend: backend3, storage: storage3)
+    check(backend3.snapshot.sleepDisabled == .no, "reconcileOnLaunch with protectionLocked must force-clear external SleepDisabled=1")
+}
+
+runTest("P0-1: failed clear during emergency protection sets pendingEmergencySleep and retries sleep once cleared") {
+    let backend = MockPowerBackend()
+    backend.snapshot.powerSource = .battery
+    backend.snapshot.batteryPercent = 50
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+    _ = ctrl.startCaffeine(durationSeconds: nil)
+
+    // Sudoers missing when battery drops to 18%
+    backend.failingCommands[.disableSleepOff] = .permissionMissing("no sudoers")
+    backend.snapshot.batteryPercent = 18
+    ctrl.handlePowerSourceChanged()
+
+    check(ctrl.ledger.protectionLocked, "Must lock protection")
+    check(ctrl.ledger.sleepDisabled.pendingRestore, "Must mark sleepDisabled.pendingRestore")
+    check(ctrl.ledger.pendingEmergencySleep, "Must set pendingEmergencySleep=true when clear fails")
+    check(backend.snapshot.sleepDisabled == .yes, "SleepDisabled is still 1")
+    check(backend.systemSleepCount == 0, "Must NOT blindly call IOPMSleepSystem while SleepDisabled == 1")
+
+    // Sudoers fixed while hazard is STILL active (still 18% on battery) -> tick clears and retries sleep
+    backend.failingCommands.removeValue(forKey: .disableSleepOff)
+    ctrl.tick()
+    check(backend.snapshot.sleepDisabled == .no, "tick() must clear SleepDisabled")
+    check(!ctrl.ledger.pendingEmergencySleep, "pendingEmergencySleep must clear after retry")
+    check(backend.systemSleepCount == 1, "tick() must invoke requestSystemSleep once SleepDisabled clears")
+
+    // Subsequent tick must NOT sleep again
+    ctrl.tick()
+    check(backend.systemSleepCount == 1, "Must not sleep twice")
+
+    // Hazard resolved before clear succeeds -> must NOT spuriously sleep
+    let backend2 = MockPowerBackend()
+    backend2.snapshot.powerSource = .battery
+    backend2.snapshot.batteryPercent = 50
+    let storage2 = InMemoryLedgerStorage()
+    let ctrl2 = SessionController(backend: backend2, storage: storage2)
+    _ = ctrl2.startCaffeine(durationSeconds: nil)
+    backend2.failingCommands[.disableSleepOff] = .permissionMissing("no sudoers")
+    backend2.snapshot.batteryPercent = 18
+    ctrl2.handlePowerSourceChanged()
+    check(ctrl2.ledger.pendingEmergencySleep, "pendingEmergencySleep set")
+    // User plugs in AC before sudoers is fixed
+    backend2.snapshot.powerSource = .ac
+    backend2.failingCommands.removeValue(forKey: .disableSleepOff)
+    ctrl2.tick()
+    check(backend2.snapshot.sleepDisabled == .no, "SleepDisabled cleared")
+    check(!ctrl2.ledger.pendingEmergencySleep, "pendingEmergencySleep cleared")
+    check(backend2.systemSleepCount == 0, "Must NOT sleep if hazard already resolved (AC plugged in)")
+}
+
+runTest("P2: SudoersInspector respects negated !root in RunAsUsers and exposes managedEntryPresent when externallyManaged") {
+    let deniedSample = """
+    Sudoers entry: /private/etc/sudoers.d/nonroot
+        RunAsUsers: ALL, !root
+        Options: !authenticate
+        Commands:
+    \tALL
+    """
+    let deniedRes = SudoersInspector.parse(sudoLLOutput: deniedSample)
+    check(deniedRes.state == .notConfigured, "RunAsUsers: ALL, !root must NOT grant root NOPASSWD, got \(deniedRes.state)")
+    check(deniedRes.allowedNoPasswd.isEmpty, "allowedNoPasswd must be empty for ALL, !root")
+
+    let deniedUid0 = """
+    Sudoers entry: /private/etc/sudoers.d/nonroot0
+        RunAsUsers: ALL, !#0
+        Options: !authenticate
+        Commands:
+    \tALL
+    """
+    check(SudoersInspector.parse(sudoLLOutput: deniedUid0).state == .notConfigured, "ALL, !#0 must deny root")
+
+    let externalPlusManaged = """
+    Sudoers entry: /private/etc/sudoers.d/lidawake
+        RunAsUsers: root
+        Options: !authenticate
+        Commands:
+    \t/usr/bin/pmset -a disablesleep 0
+    \t/usr/bin/pmset -a disablesleep 1
+
+    Sudoers entry: /private/etc/sudoers.d/corp_all
+        RunAsUsers: ALL
+        Options: !authenticate
+        Commands:
+    \tALL
+    """
+    let extRes = SudoersInspector.parse(sudoLLOutput: externalPlusManaged)
+    check(extRes.state == .externallyManaged, "Expected externallyManaged, got \(extRes.state)")
+    check(extRes.managedEntryPresent, "Must still report managedEntryPresent=true so leftover file can be removed")
+}
+
+runTest("P2: parseDisplaySleepPreventers handles nested parentheses cleanly") {
+    let sample = """
+    Assertion status system-wide:
+       PreventUserIdleDisplaySleep    1
+    Listed by owning process:
+       pid 12345(Google Chrome Helper (Renderer)): [0x0001e72f0005804f] 00:27:16 PreventUserIdleDisplaySleep named: "Video Wake Lock (1080p)"
+       pid 678(MyApp (Beta) (v2)): [0x0000145300058dc1] 01:02:03 NoDisplaySleepAssertion named: "Test"
+       pid 999(caffeinate): [0x0000145300058dc2] 00:01:00 PreventUserIdleSystemSleep named: "not display"
+    """
+    let preventers = HardwarePowerReader.parseDisplaySleepPreventers(sample)
+    check(preventers == ["Google Chrome Helper (Renderer)", "MyApp (Beta) (v2)"], "Unexpected preventers: \(preventers)")
+}
+
+runTest("P1: verifyCommandApplied retries transient propagation lag") {
+    var attempts = 0
+    let res = NativeSystemActions.verifyCommandApplied(
+        .disableSleepOn,
+        retryCount: 3,
+        retryDelayMicros: 5_000
+    ) { _ in
+        attempts += 1
+        if attempts < 3 {
+            return .failure(.verificationMismatch(field: "SleepDisabled", expected: "yes", actual: "no"))
+        }
+        return .success(())
+    }
+    check((try? res.get()) != nil, "Should succeed on 3rd attempt")
+    check(attempts == 3, "Expected 3 attempts, got \(attempts)")
+}
+
+runTest("P1: verificationMismatch reconciles against hardware without orphaning LPM or SleepDisabled") {
+    // Case A: batteryLowPowerOn actually flips hardware to true, then returns verificationMismatch
+    let backend = MockPowerBackend()
+    backend.snapshot.powerSource = .battery
+    backend.snapshot.clamshellClosed = .no
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+    _ = ctrl.startCaffeine(durationSeconds: nil)
+
+    backend.failingCommands[.batteryLowPowerOn] = .verificationMismatch(field: "LPM", expected: "1", actual: "0")
+    backend.applyHardwareBeforeFailure.insert(.batteryLowPowerOn)
+    backend.snapshot.clamshellClosed = .yes
+    ctrl.handleRootDomainChanged()
+
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "Hardware LPM flipped to true")
+    check(ctrl.ledger.batteryLowPower.ownedByApp, "Must NOT wipe ownedByApp on verificationMismatch when hardware actually applied")
+    check(ctrl.ledger.batteryLowPower.lastVerifiedValue == true, "Should reconcile lastVerifiedValue to true")
+
+    // Opening lid must now restore LPM to false (not orphaned!)
+    backend.failingCommands.removeAll()
+    backend.applyHardwareBeforeFailure.removeAll()
+    backend.snapshot.clamshellClosed = .no
+    ctrl.handleRootDomainChanged()
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "Opening lid must restore non-orphaned LPM to false")
+
+    // Case B: startCaffeine disableSleepOn flips hardware to .yes, then returns verificationMismatch
+    let backend2 = MockPowerBackend()
+    let storage2 = InMemoryLedgerStorage()
+    let ctrl2 = SessionController(backend: backend2, storage: storage2)
+    backend2.failingCommands[.disableSleepOn] = .verificationMismatch(field: "SleepDisabled", expected: "yes", actual: "no")
+    backend2.applyHardwareBeforeFailure.insert(.disableSleepOn)
+
+    let startRes = ctrl2.startCaffeine(durationSeconds: nil)
+    if case .failure(.verificationMismatch) = startRes {
+        check(ctrl2.ledger.sleepDisabled.ownedByApp, "Must retain sleepDisabled ownership on mismatch when hardware is .yes")
+        check(ctrl2.ledger.sleepDisabled.pendingRestore, "Must mark pendingRestore so tick() cleans up")
+    } else {
+        check(false, "Expected verificationMismatch failure")
+    }
+
+    backend2.failingCommands.removeAll()
+    ctrl2.tick()
+    check(backend2.snapshot.sleepDisabled == .no, "tick() must clean up SleepDisabled=1 instead of orphaning it")
+}
+
+runTest("P1: zero pmset -g custom spawns in Normal mode on battery % updates & cache updated in closed-lid caffeine") {
+    let backend = MockPowerBackend()
+    backend.snapshot.powerSource = .battery
+    backend.snapshot.batteryPercent = 80
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+
+    let baselineReads = backend.customPmsetReadCount
+    for pct in stride(from: 79, through: 70, by: -1) {
+        backend.snapshot.batteryPercent = pct
+        ctrl.handlePowerSourceChanged()
+    }
+    check(backend.customPmsetReadCount == baselineReads, "Normal mode battery % updates must spawn 0 pmset -g custom calls (got \(backend.customPmsetReadCount - baselineReads))")
+
+    // Open-lid caffeine mode also must not spawn pmset -g custom on battery % ticks
+    _ = ctrl.startCaffeine(durationSeconds: nil)
+    let openCaffeineReads = backend.customPmsetReadCount
+    backend.snapshot.batteryPercent = 69
+    ctrl.handlePowerSourceChanged()
+    check(backend.customPmsetReadCount == openCaffeineReads, "Open-lid caffeine battery % update must spawn 0 pmset -g custom calls")
+
+    // Closed-lid caffeine with autoLowPower updates snapshot.customConfig cache
+    backend.snapshot.clamshellClosed = .yes
+    ctrl.handlePowerSourceChanged()
+    check(backend.customPmsetReadCount > openCaffeineReads, "Closed-lid caffeine should inspect custom pmset")
+    check(ctrl.snapshot.customConfig?.batteryLowPowerMode == true, "snapshot.customConfig cache must reflect newly applied battery LPM=true")
+}
+
+runTest("P1: preserve active countdown timer when clicking already-checked Caffeine item; allow explicit cancel") {
+    let backend = MockPowerBackend()
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+
+    _ = ctrl.startCaffeine(durationSeconds: 3600)
+    let savedDeadline = ctrl.ledger.deadlineEpoch
+    check(savedDeadline != nil, "Timer should be set")
+
+    // Clicking checked Caffeine menu item passes preserveExistingTimerIfActive: true
+    _ = ctrl.startCaffeine(durationSeconds: nil, preserveExistingTimerIfActive: true)
+    check(ctrl.ledger.deadlineEpoch == savedDeadline, "Clicking checked Caffeine item must preserve existing countdown timer")
+
+    // Clicking "一直保持（取消定时）" passes preserveExistingTimerIfActive: false
+    _ = ctrl.startCaffeine(durationSeconds: nil, preserveExistingTimerIfActive: false)
+    check(ctrl.ledger.deadlineEpoch == nil, "Explicit cancel timer must clear deadlineEpoch")
+}
+
+runTest("P1: startCaffeine preserves protectionLocked & cooldown on cancel/failure and clears heal history on fresh start") {
+    let backend = MockPowerBackend()
+    backend.snapshot.powerSource = .battery
+    backend.snapshot.clamshellClosed = .yes
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+
+    _ = ctrl.startCaffeine(durationSeconds: nil)
+    ctrl.handleThermalChanged(.critical)
+    check(ctrl.ledger.protectionLocked, "protectionLocked set")
+    check(ctrl.ledger.pendingCooldownLowPowerRestore, "cooldown LPM restore pending")
+
+    // Cool down enough to attempt manual restart, but user cancels admin prompt
+    backend.snapshot.thermalPressure = .nominal
+    backend.failingCommands[.disableSleepOn] = .cancelled
+    let cancelRes = ctrl.startCaffeine(durationSeconds: nil)
+    if case .failure(.cancelled) = cancelRes {
+        check(ctrl.ledger.protectionLocked, "Cancelled startCaffeine MUST preserve protectionLocked")
+        check(ctrl.ledger.pendingCooldownLowPowerRestore, "Cancelled startCaffeine MUST preserve pendingCooldownLowPowerRestore")
+    } else {
+        check(false, "Expected cancelled error")
+    }
+
+    // Fresh session clears externalResetHealUptimes
+    backend.failingCommands.removeAll()
+    _ = ctrl.startCaffeine(durationSeconds: nil)
+    for _ in 0..<2 {
+        backend.currentUptime += 2
+        backend.snapshot.sleepDisabled = .no
+        ctrl.handleRootDomainChanged()
+    }
+    _ = ctrl.stopToNormal()
+    _ = ctrl.startCaffeine(durationSeconds: nil)
+    // 3 heals in the NEW session must all succeed without prematurely tripping the circuit breaker
+    for i in 1...3 {
+        backend.currentUptime += 2
+        backend.snapshot.sleepDisabled = .no
+        ctrl.handleRootDomainChanged()
+        check(ctrl.ledger.mode == .caffeine, "Fresh session heal #\(i) should succeed")
+    }
+}
+
+runTest("P1: tick() retries batteryLowPower/acLowPower pendingRestore when not holding LPM") {
+    let backend = MockPowerBackend()
+    backend.snapshot.powerSource = .ac
+    backend.snapshot.clamshellClosed = .yes
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+    _ = ctrl.startCaffeine(durationSeconds: nil)
+    check(backend.snapshot.customConfig?.acLowPowerMode == true, "AC LPM enabled while closed")
+
+    // Lid opens, but restoring AC LPM fails transiently
+    backend.failingCommands[.acLowPowerOff] = .permissionMissing("transient")
+    backend.snapshot.clamshellClosed = .no
+    ctrl.handleRootDomainChanged()
+    check(ctrl.ledger.acLowPower.pendingRestore, "acLowPower.pendingRestore should be true")
+    check(backend.snapshot.customConfig?.acLowPowerMode == true, "Still true until retry succeeds")
+
+    // If lid closes again in caffeine autoLowPower, tick() must NOT restore LPM
+    backend.failingCommands.removeAll()
+    backend.snapshot.clamshellClosed = .yes
+    ctrl.tick()
+    check(backend.snapshot.customConfig?.acLowPowerMode == true, "Must NOT restore LPM while closed-lid caffeine autoLowPower is active")
+
+    // Open lid (or normal mode) -> tick() retries and succeeds!
+    backend.snapshot.clamshellClosed = .no
+    ctrl.tick()
+    check(backend.snapshot.customConfig?.acLowPowerMode == false, "tick() must retry and restore acLowPower")
+    check(!ctrl.ledger.acLowPower.pendingRestore, "pendingRestore cleared")
+}
+
+runTest("P0-3: beginSudoersRemoval atomically prevents TOCTOU race with startCaffeine") {
+    let backend = MockPowerBackend()
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+
+    check(ctrl.beginSudoersRemoval(), "Allowed in normal mode with no pending restore")
+    check(!ctrl.currentUIState().canRemoveSudoers, "Second concurrent removal blocked")
+    let startDuringRemove = ctrl.startCaffeine(durationSeconds: nil)
+    if case .failure = startDuringRemove {
+        check(ctrl.ledger.mode == .normal, "Cannot start caffeine while sudoers removal is in progress")
+    } else {
+        check(false, "Expected startCaffeine to fail during sudoers removal")
+    }
+    ctrl.endSudoersRemoval()
+    check((try? ctrl.startCaffeine(durationSeconds: nil).get()) != nil, "startCaffeine works again after endSudoersRemoval")
+    check(!ctrl.beginSudoersRemoval(), "Cannot remove sudoers while in caffeine mode")
+}
+
+runTest("SessionLedger: backward-compatible JSON decode when pendingEmergencySleep key is absent") {
+    let legacyJSON = """
+    {
+      "schemaVersion": 2,
+      "sessionID": "11111111-2222-3333-4444-555555555555",
+      "mode": "caffeine",
+      "sleepDisabled": { "ownedByApp": true, "originalValue": false, "appliedValue": true, "lastVerifiedValue": true, "pendingRestore": false },
+      "batteryLowPower": { "ownedByApp": false, "pendingRestore": false },
+      "acLowPower": { "ownedByApp": false, "pendingRestore": false },
+      "pendingCooldownLowPowerRestore": false,
+      "protectionLocked": false
+    }
+    """
+    let decoded = try? JSONDecoder().decode(SessionLedger.self, from: Data(legacyJSON.utf8))
+    check(decoded != nil, "Must decode legacy v2 ledger without pendingEmergencySleep key")
+    check(decoded?.mode == .caffeine, "Mode preserved")
+    check(decoded?.pendingEmergencySleep == false, "pendingEmergencySleep defaults to false")
+}
+
+runTest("P2: SafeProcessRunner concurrent stdout+stderr flood, UTF-8 truncation, grandchild drain, and pgroup timeout kill") {
+    // 1. Concurrent stdout + stderr flood (>128KB each)
+    let floodScript = """
+    import sys
+    for _ in range(400):
+        sys.stdout.write('O' * 512)
+        sys.stderr.write('E' * 512)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    """
+    let floodRes = SafeProcessRunner.run("/usr/bin/python3", arguments: ["-c", floodScript], timeout: 5.0, maxBytes: 8192)
+    check(floodRes.exitCode == 0, "Flood should exit 0, got \(floodRes.exitCode)")
+    check(!floodRes.timedOut, "Flood must not time out")
+    check(floodRes.stdout.count == 8192, "Stdout capped at 8192, got \(floodRes.stdout.count)")
+    check(floodRes.stderr.count == 8192, "Stderr capped at 8192, got \(floodRes.stderr.count)")
+
+    // 2. UTF-8 multi-byte boundary truncation (each '中' is 3 bytes; maxBytes=5 splits 2nd char)
+    let utf8Res = SafeProcessRunner.run("/usr/bin/python3", arguments: ["-c", "import sys; sys.stdout.write('中中中中')"], timeout: 5.0, maxBytes: 5)
+    check(utf8Res.exitCode == 0, "UTF-8 test exit 0")
+    check(!utf8Res.stdout.isEmpty, "Truncated UTF-8 must NOT collapse to empty string")
+    check(utf8Res.stdout.hasPrefix("中"), "Should preserve valid prefix before replacement char")
+
+    // 3. Grandchild holding BOTH stdout & stderr open drains concurrently (~1.0s, NOT 2.0s serial)
+    let t0 = ProcessInfo.processInfo.systemUptime
+    let gcRes = SafeProcessRunner.run("/bin/sh", arguments: ["-c", "echo hi; echo err >&2; (sleep 3) & exit 0"], timeout: 5.0)
+    let gcElapsed = ProcessInfo.processInfo.systemUptime - t0
+    check(gcRes.exitCode == 0, "Grandchild parent exited 0, got \(gcRes.exitCode)")
+    check(gcRes.stdout.contains("hi"), "Should capture stdout")
+    check(gcRes.stderr.contains("err"), "Should capture stderr")
+    check(gcElapsed < 1.75, "Concurrent drain must be ~1.0s (not 2.0s serial), took \(String(format: "%.2f", gcElapsed))s")
+
+    // 4. Timeout kills process group including grandchild
+    let t1 = ProcessInfo.processInfo.systemUptime
+    let killRes = SafeProcessRunner.run("/bin/sh", arguments: ["-c", "sleep 20 & echo $!; wait"], timeout: 0.3)
+    let killElapsed = ProcessInfo.processInfo.systemUptime - t1
+    check(killRes.timedOut, "Expected timedOut == true")
+    check(killRes.exitCode == -2, "Expected exitCode -2")
+    check(killElapsed < 1.5, "Process-group kill should finish promptly, took \(String(format: "%.2f", killElapsed))s")
+    if let childPid = Int32(killRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)), childPid > 0 {
+        usleep(50_000)
+        let alive = (kill(childPid, 0) == 0)
+        check(!alive, "Grandchild PID \(childPid) must be killed by process-group termination")
+    }
+
+    // 5. osascript compatibility under posix_spawn + FD leak check across 30 runs
+    let osaRes = SafeProcessRunner.run("/usr/bin/osascript", arguments: ["-e", "return \"ok\""], timeout: 5.0)
+    check(osaRes.exitCode == 0 && osaRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "ok", "osascript should run cleanly under SafeProcessRunner")
+
+    let fdCountBefore = (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? 0
+    for _ in 0..<30 {
+        let r = SafeProcessRunner.run("/usr/bin/true", arguments: [], timeout: 2.0)
+        check(r.exitCode == 0, "/usr/bin/true exit 0")
+    }
+    let fdCountAfter = (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? 0
+    check(fdCountAfter <= fdCountBefore + 2, "SafeProcessRunner must not leak FDs (before=\(fdCountBefore), after=\(fdCountAfter))")
+}
+
+runTest("P0-2 & P1: SystemEventMonitor idempotent start/stop, concurrent lifecycle stress, and CF Get Rule loop") {
+    let q = DispatchQueue(label: "com.local.lidawake.test.monitor")
+    let monitor = SystemEventMonitor(queue: q)
+    monitor.onRootDomainChanged = {}
+    monitor.onPowerSourceChanged = {}
+
+    // Idempotent double start & double stop
+    monitor.start()
+    check(monitor.running, "Monitor should be running after start()")
+    monitor.start()
+    check(monitor.running, "Double start() must be idempotent")
+    monitor.stop()
+    check(!monitor.running, "Monitor should be stopped after stop()")
+    monitor.stop()
+    check(!monitor.running, "Double stop() must be idempotent")
+
+    // Concurrent start/stop stress from multiple threads (TSan target)
+    let group = DispatchGroup()
+    for i in 0..<8 {
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            for j in 0..<10 {
+                if (i + j) % 2 == 0 {
+                    monitor.start()
+                } else {
+                    monitor.stop()
+                }
+            }
+            group.leave()
+        }
+    }
+    group.wait()
+    monitor.stop()
+    check(!monitor.running, "Monitor cleanly stopped after concurrent stress")
+
+    // FD leak check across repeated start/stop cycles
+    q.sync {}
+    let monFdBefore = (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? 0
+    for _ in 0..<15 {
+        monitor.start()
+        monitor.start()
+        monitor.stop()
+    }
+    q.sync {}
+    usleep(50_000)
+    q.sync {}
+    let monFdAfter = (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? 0
+    check(monFdAfter <= monFdBefore + 2, "SystemEventMonitor must not leak FDs (before=\(monFdBefore), after=\(monFdAfter))")
+
+    // Parallel SafeProcessRunner + HardwarePowerReader.readPowerSourceInfo() (verifies CF Get Rule & TSan safety)
+    let stressGroup = DispatchGroup()
+    for _ in 0..<4 {
+        stressGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            for _ in 0..<25 {
+                _ = HardwarePowerReader.readPowerSourceInfo()
+            }
+            let r = SafeProcessRunner.run("/bin/echo", arguments: ["ok"], timeout: 5.0)
+            check(r.exitCode == 0 && r.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "ok", "Concurrent echo failed")
+            stressGroup.leave()
+        }
+    }
+    stressGroup.wait()
+}
+
+runTest("P2: CFMenuBarSpacingStore AnyHost fallback and reset clears both CurrentHost and AnyHost") {
+    let domainName = "com.local.lidawake.test.spacing"
+    let scratchDomain = domainName as CFString
+    let store = CFMenuBarSpacingStore(applicationID: scratchDomain)
+    defer {
+        _ = try? store.write(.systemDefault)
+        let prefsDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Preferences")
+        try? FileManager.default.removeItem(at: prefsDir.appendingPathComponent("\(domainName).plist"))
+        if let byHostFiles = try? FileManager.default.contentsOfDirectory(at: prefsDir.appendingPathComponent("ByHost"), includingPropertiesForKeys: nil) {
+            for url in byHostFiles where url.lastPathComponent.hasPrefix("\(domainName).") {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    // Simulate `defaults write -g NSStatusItemSpacing -int 6` (writes to kCFPreferencesAnyHost)
+    CFPreferencesSetValue(
+        SystemMenuBarSpacing.spacingKey as CFString,
+        NSNumber(value: 6),
+        scratchDomain,
+        kCFPreferencesCurrentUser,
+        kCFPreferencesAnyHost
+    )
+    CFPreferencesSetValue(
+        SystemMenuBarSpacing.selectionPaddingKey as CFString,
+        NSNumber(value: 6),
+        scratchDomain,
+        kCFPreferencesCurrentUser,
+        kCFPreferencesAnyHost
+    )
+    CFPreferencesSynchronize(scratchDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+
+    let fromAnyHost = store.read()
+    check(fromAnyHost == SystemMenuBarSpacing(spacing: 6, selectionPadding: 6), "Must read AnyHost fallback, got \(fromAnyHost)")
+    check(fromAnyHost.matchingPreset == .compact, "Expected .compact preset")
+
+    // Resetting to systemDefault must clear BOTH CurrentHost and AnyHost
+    do {
+        try store.write(.systemDefault)
+        let afterReset = store.read()
+        check(afterReset.isSystemDefault, "After reset, both CurrentHost and AnyHost must be cleared, got \(afterReset)")
+    } catch {
+        check(false, "store.write(.systemDefault) threw: \(error)")
+    }
+}
+
+runTest("Review Fix 1: SafeProcessRunner kills SIGTERM-ignoring grandchildren and caps drainFd on continuous flood") {
+    // 1. SIGTERM-ignoring grandchild must be killed by SIGKILL fallback on timeout
+    let trapRes = SafeProcessRunner.run(
+        "/bin/sh",
+        arguments: ["-c", "(trap '' TERM; sleep 15) & echo $!; wait"],
+        timeout: 0.3
+    )
+    check(trapRes.timedOut, "Expected timedOut == true")
+    check(trapRes.exitCode == -2, "Expected exitCode -2")
+    if let gcPid = Int32(trapRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)), gcPid > 0 {
+        usleep(50_000)
+        let alive = (kill(gcPid, 0) == 0)
+        if alive { kill(gcPid, SIGKILL) }
+        check(!alive, "SIGTERM-ignoring grandchild PID \(gcPid) MUST be killed by SIGKILL on timeout")
+    } else {
+        check(false, "Expected grandchild PID on stdout, got '\(trapRes.stdout)'")
+    }
+
+    // 2. Continuous high-throughput stdout flood from background queue must respect timeout promptly
+    let floodDone = DispatchSemaphore(value: 0)
+    var floodResult: ProcessRunResult?
+    let t0 = ProcessInfo.processInfo.systemUptime
+    DispatchQueue.global(qos: .userInitiated).async {
+        floodResult = SafeProcessRunner.run(
+            "/usr/bin/python3",
+            arguments: ["-c", "import os; b=b'A'*65536\nwhile True: os.write(1, b)"],
+            timeout: 0.3,
+            maxBytes: 4096
+        )
+        floodDone.signal()
+    }
+    let waited = floodDone.wait(timeout: .now() + 2.5)
+    let elapsed = ProcessInfo.processInfo.systemUptime - t0
+    check(waited == .success, "Continuous flood must not hang")
+    check(floodResult?.timedOut == true, "Continuous flood must time out")
+    check(elapsed < 1.0, "Continuous flood should time out near 0.3s (not 1.3s+ drain starvation), took \(String(format: "%.2f", elapsed))s")
+}
+
+runTest("Review Fix 2: SudoersInspector handles negated commands, RunAsUsers ordering, and bare pmset") {
+    let negatedCmdSample = """
+    Sudoers entry: /private/etc/sudoers.d/corp
+        RunAsUsers: ALL
+        Options: !authenticate
+        Commands:
+    \tALL
+    \t!/usr/bin/pmset -a disablesleep 1
+    """
+    let negRes = SudoersInspector.parse(sudoLLOutput: negatedCmdSample)
+    check(!negRes.canRunWithoutPassword(.disableSleepOn), "Negated !disablesleep 1 must revoke disableSleepOn")
+    check(negRes.canRunWithoutPassword(.disableSleepOff), "Other commands remain allowed")
+    check(negRes.state == .partial, "Expected .partial when 1 of 6 is negated, got \(negRes.state)")
+
+    let runAsOrderSample = """
+    Sudoers entry: /private/etc/sudoers.d/order
+        RunAsUsers: !root, root
+        Options: !authenticate
+        Commands:
+    \t/usr/bin/pmset
+    """
+    let orderRes = SudoersInspector.parse(sudoLLOutput: runAsOrderSample)
+    check(orderRes.state == .externallyManaged, "Last-match-wins !root, root + bare /usr/bin/pmset should allow all 6, got \(orderRes.state)")
+    check(orderRes.allowedNoPasswd.count == 6, "Bare /usr/bin/pmset allows all 6 commands")
+}
+
+runTest("Review Fix 3: sleepDisabledPendingClear & reconcileInteractiveCommandFailure prevent UI lie and orphaning") {
+    let backend = MockPowerBackend()
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+
+    // Simulate interactive osascript setting SleepDisabled=1 on hardware then returning verificationMismatch
+    backend.snapshot.sleepDisabled = .yes
+    let recRes = ctrl.reconcileInteractiveCommandFailure(
+        .disableSleepOn,
+        error: .verificationMismatch(field: "SleepDisabled", expected: "yes", actual: "no")
+    )
+    if case .failure(.verificationMismatch) = recRes {
+        let ui = ctrl.currentUIState()
+        check(ctrl.ledger.sleepDisabled.ownedByApp, "Must adopt ownership so SleepDisabled=1 is not orphaned")
+        check(ctrl.ledger.sleepDisabled.pendingRestore, "Must mark pendingRestore")
+        check(ui.sleepDisabledPendingClear, "UI must flag sleepDisabledPendingClear=true")
+        check(ui.isAlertVisual, "UI must show alert visual when SleepDisabled is still 1 in normal mode")
+        check(!ui.canRemoveSudoers, "Must block sudoers removal while SleepDisabled clear is pending")
+    } else {
+        check(false, "Expected verificationMismatch")
+    }
+
+    // tick() clears it cleanly
+    ctrl.tick()
+    check(backend.snapshot.sleepDisabled == .no, "tick() clears pending SleepDisabled")
+    check(!ctrl.currentUIState().sleepDisabledPendingClear, "sleepDisabledPendingClear clears once restored")
+}
+
+runTest("Review Fix 4: tick() dedups expired clear, open-lid thermal omits false cooldown, LPM pendingRestore clears cleanly, fresh customConfig read") {
+    // 4A: Expired deadline without sudoers only attempts disableSleepOff ONCE per tick()
+    let backend = MockPowerBackend()
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+    _ = ctrl.startCaffeine(durationSeconds: 60)
+    backend.failingCommands[.disableSleepOff] = .permissionMissing("no sudoers")
+    backend.executedCommands.removeAll()
+    backend.currentDate = backend.currentDate.addingTimeInterval(65)
+    backend.currentUptime += 65
+    ctrl.tick()
+    let offAttempts = backend.executedCommands.filter { $0 == .disableSleepOff }.count
+    check(offAttempts == 1, "Expired deadline must attempt disableSleepOff once per tick (got \(offAttempts))")
+    check(ctrl.currentUIState().isAlertVisual, "Failed expiry clear must set isAlertVisual=true")
+
+    // 4B: Open-lid critical thermal protection (no app-owned LPM) must NOT set pendingCooldownLowPowerRestore
+    let backend2 = MockPowerBackend()
+    backend2.snapshot.clamshellClosed = .no
+    let storage2 = InMemoryLedgerStorage()
+    let ctrl2 = SessionController(backend: backend2, storage: storage2)
+    _ = ctrl2.startCaffeine(durationSeconds: nil)
+    ctrl2.handleThermalChanged(.critical)
+    check(ctrl2.ledger.protectionLocked, "Protection locked on critical thermal")
+    check(!ctrl2.ledger.pendingCooldownLowPowerRestore, "Open lid with no app-owned LPM must NOT set pendingCooldownLowPowerRestore")
+    check(ctrl2.currentUIState().canRemoveSudoers, "canRemoveSudoers must NOT be blocked when no LPM is pending")
+
+    // 4C: LPM pendingRestore converging to originalValue must NOT emit false manual-edit conflict notice
+    let backend3 = MockPowerBackend()
+    backend3.snapshot.powerSource = .battery
+    backend3.snapshot.clamshellClosed = .yes
+    let storage3 = InMemoryLedgerStorage()
+    let ctrl3 = SessionController(backend: backend3, storage: storage3)
+    _ = ctrl3.startCaffeine(durationSeconds: nil)
+    backend3.failingCommands[.batteryLowPowerOff] = .verificationMismatch(field: "LPM", expected: "0", actual: "1")
+    backend3.snapshot.clamshellClosed = .no
+    ctrl3.handleRootDomainChanged()
+    check(ctrl3.ledger.batteryLowPower.pendingRestore, "pendingRestore marked on failed restore")
+    // Hardware finishes propagating lowpowermode=0 before next tick
+    backend3.failingCommands.removeAll()
+    backend3.snapshot.customConfig?.batteryLowPowerMode = false
+    ctrl3.tick()
+    check(!ctrl3.ledger.batteryLowPower.ownedByApp && !ctrl3.ledger.batteryLowPower.pendingRestore, "LPM record cleared")
+    check(ctrl3.ledger.conflictNotice == nil, "Must NOT emit false manual-edit conflict notice when pendingRestore converged (got \(ctrl3.ledger.conflictNotice ?? "nil"))")
+
+    // 4D: updatePreferences refreshes customConfig before ensureLowPowerForCurrentSource so manual LPM=true isn't clobbered
+    let backend4 = MockPowerBackend()
+    backend4.snapshot.powerSource = .ac
+    backend4.snapshot.clamshellClosed = .yes
+    let storage4 = InMemoryLedgerStorage()
+    let ctrl4 = SessionController(backend: backend4, storage: storage4)
+    ctrl4.updatePreferences { $0.autoLowPower = false }
+    _ = ctrl4.startCaffeine(durationSeconds: nil)
+    // User manually turns AC LPM ON externally while autoLowPower is off
+    backend4.snapshot.customConfig?.acLowPowerMode = true
+    // Now user enables autoLowPower -> must read fresh customConfig=true and NOT claim ownership
+    ctrl4.updatePreferences { $0.autoLowPower = true }
+    check(!ctrl4.ledger.acLowPower.ownedByApp, "Must NOT claim ownership when user already enabled AC LPM manually")
+    _ = ctrl4.stopToNormal()
+    check(backend4.snapshot.customConfig?.acLowPowerMode == true, "Must NOT clobber user's manual AC LPM on stopToNormal")
+}
+
+runTest("Review Fix 5: MenuBarSpacingWindowController layout fits 2-line error feedback without clipping") {
+    _ = NSApplication.shared
+    let scratchStore = CFMenuBarSpacingStore(applicationID: "com.local.lidawake.test.layout" as CFString)
+    let wc = MenuBarSpacingWindowController(service: MenuBarSpacingService(store: scratchStore), onApplied: {}, onClosed: {})
+    guard let content = wc.window?.contentView,
+          let stack = content.subviews.first as? NSStackView,
+          let feedback = stack.arrangedSubviews.compactMap({ $0 as? NSTextField }).first(where: { $0.isHidden }) else {
+        check(false, "Could not inspect MenuBarSpacingWindowController view hierarchy")
+        return
+    }
+    feedback.stringValue = "应用失败：刷新控制中心失败（退出码 1）：No matching processes belonging to you were found"
+    feedback.isHidden = false
+    content.layoutSubtreeIfNeeded()
+    let requiredHeight = stack.fittingSize.height + 18 + 16
+    check(requiredHeight <= content.frame.height, "MenuBarSpacingWindowController content (\(requiredHeight)pt) must fit in window (\(content.frame.height)pt)")
+}
+
+// MARK: - Keyboard Cleaning Mode Tests
+
+runTest("KeyboardEventFilter: blocks keyboard and media keys while passing trackpad/mouse events through") {
+    // Event mask must include keyboard + NX_SYSDEFINED and exclude trackpad/mouse events
+    let mask = KeyboardEventFilter.eventMask
+    check((mask & (1 << CGEventType.keyDown.rawValue)) != 0, "Mask must include keyDown")
+    check((mask & (1 << CGEventType.keyUp.rawValue)) != 0, "Mask must include keyUp")
+    check((mask & (1 << CGEventType.flagsChanged.rawValue)) != 0, "Mask must include flagsChanged")
+    check((mask & (1 << UInt64(KeyboardEventFilter.systemDefinedRawValue))) != 0, "Mask must include NX_SYSDEFINED")
+    check((mask & (1 << CGEventType.leftMouseDown.rawValue)) == 0, "Mask must NOT include leftMouseDown")
+    check((mask & (1 << CGEventType.mouseMoved.rawValue)) == 0, "Mask must NOT include mouseMoved")
+    check((mask & (1 << CGEventType.scrollWheel.rawValue)) == 0, "Mask must NOT include scrollWheel")
+
+    // Regular key events
+    check(KeyboardEventFilter.decide(type: .keyDown, isAutorepeat: false) == .block(countsAsKeyPress: true), "keyDown must block and count")
+    check(KeyboardEventFilter.decide(type: .keyDown, isAutorepeat: true) == .block(countsAsKeyPress: false), "autorepeat keyDown must block without inflating counter")
+    check(KeyboardEventFilter.decide(type: .keyUp) == .block(countsAsKeyPress: false), "keyUp must block without double counting")
+
+    // Modifier keys
+    check(KeyboardEventFilter.didAddModifier(previous: [], current: [.maskCommand]), "Adding Command counts as modifier press")
+    check(!KeyboardEventFilter.didAddModifier(previous: [.maskCommand], current: []), "Releasing Command does not count as press")
+    check(!KeyboardEventFilter.didAddModifier(previous: [], current: [.maskNonCoalesced]), "Non-modifier flags must be ignored")
+    check(KeyboardEventFilter.decide(type: .flagsChanged, modifierAdded: true) == .block(countsAsKeyPress: true), "flagsChanged press must block and count")
+    check(KeyboardEventFilter.decide(type: .flagsChanged, modifierAdded: false) == .block(countsAsKeyPress: false), "flagsChanged release must block without counting")
+
+    // Media keys (NX_SYSDEFINED subtype 8) vs non-media system events (subtype 7 mouse aux)
+    let sysDefinedType = CGEventType(rawValue: KeyboardEventFilter.systemDefinedRawValue)!
+    check(
+        KeyboardEventFilter.decide(type: sysDefinedType, systemDefinedSubtype: 8, mediaKeyState: 0x0A) == .block(countsAsKeyPress: true),
+        "Media key down must block and count"
+    )
+    check(
+        KeyboardEventFilter.decide(type: sysDefinedType, systemDefinedSubtype: 8, mediaKeyState: 0x0B) == .block(countsAsKeyPress: false),
+        "Media key up must block without counting"
+    )
+    check(
+        KeyboardEventFilter.decide(type: sysDefinedType, systemDefinedSubtype: 7, mediaKeyState: 0x0A) == .passThrough,
+        "Mouse aux NX_SYSDEFINED subtype 7 must pass through"
+    )
+
+    // Mouse / trackpad events pass through
+    check(KeyboardEventFilter.decide(type: .leftMouseDown) == .passThrough, "leftMouseDown must pass through")
+    check(KeyboardEventFilter.decide(type: .mouseMoved) == .passThrough, "mouseMoved must pass through")
+    check(KeyboardEventFilter.decide(type: .scrollWheel) == .passThrough, "scrollWheel must pass through")
+}
+
+runTest("KeyboardCleaningController: permission check, start/stop lifecycle, counting, failure rollback, auto-stop") {
+    let backend = MockKeyboardBlockerBackend()
+    backend.accessibilityTrusted = false
+    let ctrl = KeyboardCleaningController(backend: backend, observeWorkspaceNotifications: false)
+    var observedStates: [KeyboardCleaningUIState] = []
+    ctrl.onStateChanged = { observedStates.append($0) }
+
+    // 1. Permission denied does not start blocking or mutate active state
+    if case .failure(.accessibilityPermissionDenied) = ctrl.start() {
+        check(true, "Missing Accessibility returned accessibilityPermissionDenied")
+    } else {
+        check(false, "Missing Accessibility must return accessibilityPermissionDenied")
+    }
+    check(!ctrl.state.isActive, "Must remain inactive when permission denied")
+    check(backend.startCallCount == 0, "Must not call startBlocking without Accessibility permission")
+
+    // 2. Tap creation failure rolls back cleanly
+    backend.accessibilityTrusted = true
+    backend.startResult = .failure(.eventTapCreationFailed)
+    if case .failure(.eventTapCreationFailed) = ctrl.start() {
+        check(true, "Tap failure propagated")
+    } else {
+        check(false, "Tap failure must propagate")
+    }
+    check(!ctrl.state.isActive, "Must remain inactive on tap failure")
+
+    // 3. Successful start activates blocking, tracks key presses, and is idempotent
+    backend.startResult = .success(())
+    backend.secureInputEnabled = true
+    if case .success = ctrl.start() {
+        check(true, "Start succeeded once permitted")
+    } else {
+        check(false, "Start should succeed once permitted")
+    }
+    check(ctrl.state.isActive && ctrl.state.blockedKeyCount == 0 && ctrl.state.secureInputDetected, "Initial active state must reflect secure input")
+    check(backend.isBlocking, "Backend should be blocking")
+
+    let startCallsBeforeRepeat = backend.startCallCount
+    if case .success = ctrl.start() {
+        check(true, "Repeated start while active succeeded")
+    } else {
+        check(false, "Repeated start while active should be idempotent")
+    }
+    check(backend.startCallCount == startCallsBeforeRepeat, "Idempotent start must not recreate tap")
+
+    backend.simulateBlockedKeyPress()
+    backend.simulateBlockedKeyPress()
+    check(ctrl.state.blockedKeyCount == 2, "Blocked key presses should increment counter (got \(ctrl.state.blockedKeyCount))")
+
+    // Secure input status clears dynamically on refresh
+    backend.secureInputEnabled = false
+    ctrl.refreshSecureInputStatus()
+    check(!ctrl.state.secureInputDetected, "refreshSecureInputStatus should clear warning once secure input ends")
+
+    // 4. System auto-stop (lock screen / sleep) cleanly stops and resets counter
+    ctrl.handleSystemAutoStop()
+    check(!ctrl.state.isActive && ctrl.state.blockedKeyCount == 0, "Auto-stop must deactivate and reset state")
+    check(!backend.isBlocking, "Backend must stop blocking on auto-stop")
+
+    // 5. Re-entering starts fresh from 0 and explicit stop works cleanly
+    if case .success = ctrl.start() {
+        check(true, "Re-entering cleaning mode succeeded")
+    } else {
+        check(false, "Re-entering cleaning mode should succeed")
+    }
+    check(ctrl.state.blockedKeyCount == 0, "Re-entering must start with 0 blocked keys")
+    ctrl.stop()
+    check(!ctrl.state.isActive && !backend.isBlocking, "Explicit stop must deactivate cleaning mode")
+    check(!observedStates.isEmpty, "UI observer must receive state transitions")
+}
+
+runTest("KeyboardCleaningHUDController: layout fits with secure-input warning and exit button has no keyEquivalent") {
+    _ = NSApplication.shared
+    var exitRequestedCount = 0
+    let hud = KeyboardCleaningHUDController(onExitRequested: { exitRequestedCount += 1 })
+    check(hud.exitButton.keyEquivalent.isEmpty, "Exit button must NOT bind a keyboard shortcut")
+
+    hud.update(state: KeyboardCleaningUIState(isActive: true, blockedKeyCount: 42, secureInputDetected: true))
+    guard let content = hud.window?.contentView,
+          let stack = content.subviews.first as? NSStackView else {
+        check(false, "Could not inspect KeyboardCleaningHUDController view hierarchy")
+        return
+    }
+    content.layoutSubtreeIfNeeded()
+    let requiredHeight = stack.fittingSize.height + 28 + 18
+    check(
+        requiredHeight <= content.frame.height,
+        "KeyboardCleaningHUDController content (\(requiredHeight)pt) must fit in panel (\(content.frame.height)pt) even with secure-input warning"
+    )
+
+    hud.exitButton.performClick(nil)
+    check(exitRequestedCount == 1, "Clicking exit button with pointer must invoke onExitRequested")
+}
+
+runTest("System Low Power Mode toggle: battery and AC execute matching pmset commands and stay user-owned") {
+    let backend = MockPowerBackend()
+    backend.snapshot.powerSource = .battery
+    backend.snapshot.activeLowPowerMode = false
+    backend.snapshot.customConfig = PmsetCustomConfig(batteryLowPowerMode: false, acLowPowerMode: false)
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+
+    // 1. Toggle ON on battery -> executes .batteryLowPowerOn and stays user-owned (ownedByApp == false)
+    let onAttempt = ctrl.toggleSystemLowPowerMode(allowInteractivePrompt: false)
+    check(onAttempt.targetEnabled == true && onAttempt.command == .batteryLowPowerOn, "Battery toggle ON should target .batteryLowPowerOn")
+    if case .success = onAttempt.result {
+        check(true, "Battery toggle ON succeeded")
+    } else {
+        check(false, "Battery toggle ON should succeed")
+    }
+    check(backend.executedCommands == [.batteryLowPowerOn], "Must execute .batteryLowPowerOn")
+    check(ctrl.currentUIState().snapshot.activeLowPowerMode == true, "UI snapshot should show activeLowPowerMode == true")
+    check(!ctrl.ledger.batteryLowPower.ownedByApp && !ctrl.ledger.batteryLowPower.pendingRestore, "Manual LPM ON must NOT set ownedByApp")
+
+    // 2. Enter Caffeine, close lid, open lid, stopToNormal -> must NOT revert user's manual battery LPM
+    _ = ctrl.startCaffeine(durationSeconds: nil)
+    backend.snapshot.clamshellClosed = .yes
+    ctrl.handleRootDomainChanged()
+    backend.snapshot.clamshellClosed = .no
+    ctrl.handleRootDomainChanged()
+    _ = ctrl.stopToNormal()
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "Caffeine lid-open and stopToNormal must preserve user's manual battery LPM")
+    check(!backend.executedCommands.contains(.batteryLowPowerOff), "Must NOT execute .batteryLowPowerOff for user-owned LPM")
+
+    // 3. Toggle OFF on battery -> executes .batteryLowPowerOff
+    backend.executedCommands.removeAll()
+    let offAttempt = ctrl.toggleSystemLowPowerMode(allowInteractivePrompt: false)
+    check(offAttempt.targetEnabled == false && offAttempt.command == .batteryLowPowerOff, "Battery toggle OFF should target .batteryLowPowerOff")
+    if case .success = offAttempt.result {
+        check(true, "Battery toggle OFF succeeded")
+    } else {
+        check(false, "Battery toggle OFF should succeed")
+    }
+    check(backend.executedCommands == [.batteryLowPowerOff], "Must execute .batteryLowPowerOff")
+    check(ctrl.currentUIState().snapshot.activeLowPowerMode == false, "UI snapshot should show activeLowPowerMode == false")
+
+    // 4. Switch to AC -> toggle ON/OFF targets .acLowPowerOn / .acLowPowerOff
+    backend.snapshot.powerSource = .ac
+    backend.snapshot.activeLowPowerMode = false
+    backend.executedCommands.removeAll()
+    let acOn = ctrl.toggleSystemLowPowerMode(allowInteractivePrompt: false)
+    check(acOn.targetEnabled == true && acOn.command == .acLowPowerOn, "AC toggle ON should target .acLowPowerOn")
+    check(backend.executedCommands == [.acLowPowerOn], "Must execute .acLowPowerOn")
+    check(!ctrl.ledger.acLowPower.ownedByApp, "Manual AC LPM ON must NOT set ownedByApp")
+
+    let acOff = ctrl.toggleSystemLowPowerMode(allowInteractivePrompt: false)
+    check(acOff.targetEnabled == false && acOff.command == .acLowPowerOff, "AC toggle OFF should target .acLowPowerOff")
+    check(backend.executedCommands == [.acLowPowerOn, .acLowPowerOff], "Must execute .acLowPowerOff")
+}
+
+runTest("System Low Power Mode manual OFF clears app-owned LPM & cooldown restore without conflict notice") {
+    let backend = MockPowerBackend()
+    backend.snapshot.powerSource = .battery
+    backend.snapshot.batteryPercent = 80
+    backend.snapshot.activeLowPowerMode = false
+    backend.snapshot.customConfig = PmsetCustomConfig(batteryLowPowerMode: false, acLowPowerMode: false)
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+
+    // Closed-lid Caffeine claims batteryLowPower ownership
+    _ = ctrl.startCaffeine(durationSeconds: nil)
+    backend.snapshot.clamshellClosed = .yes
+    ctrl.handleRootDomainChanged()
+    check(ctrl.ledger.batteryLowPower.ownedByApp == true, "Closed-lid caffeine should own batteryLowPower")
+
+    // Critical thermal locks protection and marks cooldown restore
+    backend.snapshot.thermalPressure = .critical
+    ctrl.handleThermalChanged(.critical)
+    check(ctrl.ledger.pendingCooldownLowPowerRestore == true, "Critical thermal should arm cooldown LPM restore")
+
+    // User manually turns OFF Low Power Mode
+    let res = ctrl.setSystemLowPowerMode(false, allowInteractivePrompt: false)
+    if case .success = res {
+        check(true, "Manual LPM OFF succeeded")
+    } else {
+        check(false, "Manual LPM OFF should succeed")
+    }
+    check(!ctrl.ledger.batteryLowPower.ownedByApp && !ctrl.ledger.batteryLowPower.pendingRestore, "Manual OFF must clear batteryLowPower ownership and pendingRestore")
+    check(!ctrl.ledger.pendingCooldownLowPowerRestore && ctrl.ledger.cooldownStartedEpoch == nil, "Manual OFF must clear cooldown LPM restore when no owned LPM remains")
+    check(ctrl.ledger.conflictNotice == nil, "Manual OFF via LidAwake should not produce an external-modification conflict notice")
+}
+
+runTest("System Low Power Mode handles permissionMissing, unknown power source, and verificationMismatch reconciliation") {
+    let backend = MockPowerBackend()
+    backend.snapshot.powerSource = .battery
+    backend.snapshot.activeLowPowerMode = false
+    backend.failingCommands[.batteryLowPowerOn] = .permissionMissing("no sudoers")
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+
+    // 1. permissionMissing leaves ledger untouched and returns expected command for interactive fallback
+    let attempt = ctrl.toggleSystemLowPowerMode(allowInteractivePrompt: false)
+    check(attempt.command == .batteryLowPowerOn, "Attempt should return .batteryLowPowerOn for fallback")
+    if case .failure(.permissionMissing) = attempt.result {
+        check(true, "Returned .permissionMissing")
+    } else {
+        check(false, "Expected .permissionMissing")
+    }
+    check(!ctrl.ledger.batteryLowPower.ownedByApp && !ctrl.ledger.batteryLowPower.pendingRestore, "permissionMissing must not corrupt ledger")
+
+    // 2. Interactive command success records user-owned state cleanly
+    backend.snapshot.customConfig?.batteryLowPowerMode = true
+    backend.snapshot.activeLowPowerMode = true
+    ctrl.recordManualLowPowerCommandSuccess(.batteryLowPowerOn)
+    check(!ctrl.ledger.batteryLowPower.ownedByApp, "Interactive manual LPM ON must stay user-owned")
+    check(ctrl.currentUIState().snapshot.activeLowPowerMode == true, "UI snapshot updated after interactive success")
+
+    // 3. verificationMismatch when hardware already matches target reconciles to .success
+    backend.failingCommands.removeAll()
+    backend.failingCommands[.batteryLowPowerOff] = .verificationMismatch(field: "lowpowermode", expected: "0", actual: "1")
+    backend.applyHardwareBeforeFailure.insert(.batteryLowPowerOff)
+    let mismatchRes = ctrl.setSystemLowPowerMode(false, allowInteractivePrompt: false)
+    if case .success = mismatchRes {
+        check(true, "verificationMismatch reconciled to .success when hardware matches target")
+    } else {
+        check(false, "Expected .verificationMismatch with matching hardware to reconcile to .success")
+    }
+
+    // 4. Unknown power source returns explicit failure instead of silently guessing
+    backend.snapshot.powerSource = .unknown
+    let unknownRes = ctrl.setSystemLowPowerMode(true, allowInteractivePrompt: false)
+    if case .failure(.commandFailed) = unknownRes {
+        check(true, "Unknown power source returned explicit error")
+    } else {
+        check(false, "Unknown power source must fail explicitly")
+    }
+}
+
+// MARK: - Input Source Guard Tests
+
+runTest("InputSourceGuard: restores WeType after password-field Secure Input ends (both event orders)") {
+    let backend = MockInputSourceGuardBackend()
+    let store = InMemoryInputSourceGuardStore(enabled: true)
+    let ctrl = InputSourceGuardController(backend: backend, store: store, scheduleTimers: false)
+    ctrl.start()
+    check(backend.observing, "Guard must observe when enabled")
+    check(ctrl.state.lastNonASCIISource == MockInputSourceGuardBackend.wetype, "Initial non-ASCII source recorded")
+    check(store.lastNonASCIIID == MockInputSourceGuardBackend.wetype.id, "Initial non-ASCII source persisted")
+
+    // Order A: Secure Input activates + system switches to ABC
+    backend.secureInputEnabled = true
+    backend.secureOwner = (pid: 4321, name: "1Password")
+    backend.current = MockInputSourceGuardBackend.abc
+    backend.onInputSourceChanged?()
+    check(ctrl.state.secureInputActive, "Must detect active Secure Input")
+    check(ctrl.state.secureInputOwnerName == "1Password" && ctrl.state.secureInputOwnerPID == 4321, "Must expose Secure Input owner")
+    check(ctrl.state.pendingRestoreSource == MockInputSourceGuardBackend.wetype, "Must arm restore to WeType")
+    check(backend.selectCalls.isEmpty, "Must NOT attempt to switch while Secure Input is active")
+
+    // Leave password field, macOS fails to restore and stays on ABC
+    backend.secureInputEnabled = false
+    backend.secureOwner = nil
+    ctrl.handlePollTick()
+    check(backend.current == MockInputSourceGuardBackend.wetype, "Must immediately restore WeType once Secure Input ends")
+    check(ctrl.state.restoreCount == 1, "restoreCount should increment to 1")
+    ctrl.handleRestoreRetryStep(expectedTargetID: MockInputSourceGuardBackend.wetype.id, isFinalAttempt: true)
+    check(ctrl.state.restoreCount == 1, "Final verification step must not double-count restoreCount")
+    check(ctrl.state.pendingRestoreSource == nil, "Pending restore cleared after final verification")
+
+    // Order B: ABC switches first, then Secure Input flips true 0.3s later (correlation window)
+    backend.selectCalls.removeAll()
+    backend.nowUptime += 10.0
+    backend.current = MockInputSourceGuardBackend.abc
+    backend.onInputSourceChanged?()
+    check(backend.selectCalls.isEmpty, "Must wait during correlation window without forcing switch")
+
+    backend.nowUptime += 0.3
+    backend.secureInputEnabled = true
+    ctrl.handlePollTick()
+    check(ctrl.state.pendingRestoreSource == MockInputSourceGuardBackend.wetype, "Correlation window must capture WeType")
+
+    backend.nowUptime += 1.0
+    backend.secureInputEnabled = false
+    ctrl.handlePollTick()
+    check(backend.current == MockInputSourceGuardBackend.wetype, "Must restore WeType after correlated Secure Input ends")
+    check(ctrl.state.restoreCount == 2, "restoreCount should be 2")
+}
+
+runTest("InputSourceGuard: strictly respects deliberate manual switch to ABC (even if later entering password field)") {
+    let backend = MockInputSourceGuardBackend()
+    let store = InMemoryInputSourceGuardStore(enabled: true)
+    let ctrl = InputSourceGuardController(backend: backend, store: store, scheduleTimers: false)
+    ctrl.start()
+
+    // User manually switches from WeType to ABC (no Secure Input)
+    backend.current = MockInputSourceGuardBackend.abc
+    backend.onInputSourceChanged?()
+    backend.nowUptime += 2.0
+    ctrl.handlePollTick()
+    check(backend.current == MockInputSourceGuardBackend.abc, "Deliberate switch to ABC must NEVER be overridden")
+    check(backend.selectCalls.isEmpty, "Zero select calls on deliberate switch to ABC")
+
+    // Later, user clicks into a password field while already on ABC, then leaves it
+    backend.nowUptime += 5.0
+    backend.secureInputEnabled = true
+    ctrl.handlePollTick()
+    check(ctrl.state.pendingRestoreSource == nil, "Entering password field from user-chosen ABC must NOT arm restore")
+
+    backend.nowUptime += 2.0
+    backend.secureInputEnabled = false
+    ctrl.handlePollTick()
+    check(backend.current == MockInputSourceGuardBackend.abc, "Leaving password field must keep user-chosen ABC")
+    check(backend.selectCalls.isEmpty, "Must still make zero select calls")
+}
+
+runTest("InputSourceGuard: handles multi-password Tab transition, TIS retry lag, system auto-restore, and user override") {
+    let backend = MockInputSourceGuardBackend()
+    let store = InMemoryInputSourceGuardStore(enabled: true)
+    let ctrl = InputSourceGuardController(backend: backend, store: store, scheduleTimers: false)
+    ctrl.start()
+
+    // Enter Password field A
+    backend.secureInputEnabled = true
+    backend.current = MockInputSourceGuardBackend.abc
+    backend.onInputSourceChanged?()
+
+    // Leave field A, first TISSelectInputSource is dropped by macOS lag
+    backend.dropNextSelectCount = 1
+    backend.secureInputEnabled = false
+    ctrl.handlePollTick()
+    check(backend.current == MockInputSourceGuardBackend.abc, "First dropped attempt leaves current at ABC")
+    check(ctrl.state.restoreCount == 0, "Failed first attempt must not increment restoreCount")
+
+    // Before retry finishes, user Tabs into Confirm Password field B (Secure Input re-engages)
+    backend.secureInputEnabled = true
+    ctrl.handleRestoreRetryStep(expectedTargetID: MockInputSourceGuardBackend.wetype.id, isFinalAttempt: false)
+    check(ctrl.state.pendingRestoreSource == MockInputSourceGuardBackend.wetype, "Re-entering Secure Input must preserve WeType target")
+
+    // Leave field B -> first attempt dropped again, retry succeeds
+    backend.dropNextSelectCount = 1
+    backend.secureInputEnabled = false
+    ctrl.handlePollTick()
+    check(backend.current == MockInputSourceGuardBackend.abc, "Dropped initial attempt after field B")
+
+    ctrl.handleRestoreRetryStep(expectedTargetID: MockInputSourceGuardBackend.wetype.id, isFinalAttempt: false)
+    check(backend.current == MockInputSourceGuardBackend.wetype, "Retry step must recover WeType")
+    check(ctrl.state.restoreCount == 1, "Successful retry increments restoreCount once")
+    ctrl.handleRestoreRetryStep(expectedTargetID: MockInputSourceGuardBackend.wetype.id, isFinalAttempt: true)
+    check(ctrl.state.restoreCount == 1, "Final check must not double-count")
+
+    // If macOS already restored a non-ASCII source (or user picked Pinyin) on exit, do not intervene
+    backend.selectCalls.removeAll()
+    backend.secureInputEnabled = true
+    backend.current = MockInputSourceGuardBackend.abc
+    backend.onInputSourceChanged?()
+    backend.secureInputEnabled = false
+    backend.current = MockInputSourceGuardBackend.pinyin
+    ctrl.handlePollTick()
+    check(backend.selectCalls.isEmpty, "Must not overwrite when non-ASCII source is already active on exit")
+    check(ctrl.state.restoreCount == 1, "No-op exit must not increment restoreCount")
+}
+
+runTest("InputSourceGuard: restores after lock/sleep session, respects toggle OFF, manual fallback, and removed target") {
+    let backend = MockInputSourceGuardBackend()
+    let store = InMemoryInputSourceGuardStore(enabled: true)
+    let ctrl = InputSourceGuardController(backend: backend, store: store, scheduleTimers: false)
+    ctrl.start()
+
+    // Lock screen while on WeType -> unlock leaves macOS on ABC -> auto-restore WeType
+    backend.onSessionWillResign?()
+    backend.current = MockInputSourceGuardBackend.abc
+    backend.onSessionDidBecomeActive?()
+    check(backend.current == MockInputSourceGuardBackend.wetype, "Unlocking session must restore pre-lock WeType")
+    ctrl.handleRestoreRetryStep(expectedTargetID: MockInputSourceGuardBackend.wetype.id, isFinalAttempt: true)
+
+    // Lock screen while deliberately on ABC -> unlock keeps ABC
+    backend.selectCalls.removeAll()
+    backend.current = MockInputSourceGuardBackend.abc
+    backend.onInputSourceChanged?()
+    backend.nowUptime += 2.0
+    ctrl.handlePollTick()
+    backend.onSessionWillResign?()
+    backend.onSessionDidBecomeActive?()
+    check(backend.current == MockInputSourceGuardBackend.abc && backend.selectCalls.isEmpty, "Unlocking from user-chosen ABC must stay ABC")
+
+    // Manual fallback works when on ABC & not in Secure Input, blocked during Secure Input
+    backend.secureInputEnabled = true
+    check(!ctrl.restoreLastNonASCIIManually(), "Manual restore must refuse while Secure Input is active")
+    backend.secureInputEnabled = false
+    check(ctrl.restoreLastNonASCIIManually(), "Manual restore should switch back to remembered WeType")
+    check(backend.current == MockInputSourceGuardBackend.wetype, "Current source should now be WeType")
+
+    // Disabled guard stops observing and ignores Secure Input transitions
+    ctrl.setEnabled(false)
+    check(!backend.observing && !store.enabled, "Disabling guard must stop observing and persist false")
+    backend.selectCalls.removeAll()
+    backend.secureInputEnabled = true
+    backend.current = MockInputSourceGuardBackend.abc
+    backend.onInputSourceChanged?()
+    backend.secureInputEnabled = false
+    ctrl.handlePollTick()
+    check(backend.selectCalls.isEmpty, "Disabled guard must never switch input source")
+
+    // Removed target input source fails gracefully without crashing
+    ctrl.setEnabled(true)
+    backend.current = MockInputSourceGuardBackend.wetype
+    backend.onInputSourceChanged?()
+    backend.secureInputEnabled = true
+    backend.current = MockInputSourceGuardBackend.abc
+    backend.onInputSourceChanged?()
+    backend.availableSources.removeValue(forKey: MockInputSourceGuardBackend.wetype.id)
+    backend.secureInputEnabled = false
+    ctrl.handlePollTick()
+    check(backend.current == MockInputSourceGuardBackend.abc && ctrl.state.pendingRestoreSource == nil, "Missing target source must clear cleanly")
+}
+
+// MARK: - Summary
+
+print("\nExecuted \(totalTests) checks, \(failedTests.count) failures.")
+if !failedTests.isEmpty {
+    exit(1)
+}
+    }
+}

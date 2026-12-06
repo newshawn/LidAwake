@@ -1,161 +1,12 @@
 import AppKit
 import Foundation
-import IOKit.ps
-
-// MARK: - Power & pmset Controller
-
-final class PowerManager {
-    enum PowerError: LocalizedError {
-        case commandFailed(String)
-        case verificationMismatch(expected: Bool, actual: Bool)
-        case cancelled
-
-        var errorDescription: String? {
-            switch self {
-            case .commandFailed(let msg):
-                return "命令执行失败：\(msg)"
-            case .verificationMismatch(let expected, let actual):
-                return "系统状态校验不一致（期望：\(expected ? "不休眠" : "正常休眠")，实际：\(actual ? "不休眠" : "正常休眠")）"
-            case .cancelled:
-                return "已取消管理员授权"
-            }
-        }
-    }
-
-    static let sudoersPath = "/etc/sudoers.d/lidawake"
-
-    /// Read actual `SleepDisabled` value from `pmset -g`
-    static func isSleepDisabled() -> Bool {
-        let result = runProcess("/usr/bin/pmset", arguments: ["-g"])
-        guard result.exitCode == 0 else { return false }
-        for line in result.stdout.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("SleepDisabled") {
-                let parts = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-                if parts.count >= 2, parts[1] == "1" {
-                    return true
-                }
-                return false
-            }
-        }
-        return false
-    }
-
-    /// Check if Mac is currently on AC power
-    static func isOnACPower() -> Bool {
-        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let type = IOPSGetProvidingPowerSourceType(snapshot)?.takeRetainedValue() as? String else {
-            return true
-        }
-        return type == kIOPSACPowerValue
-    }
-
-    /// Check if passwordless sudo rule for `pmset -a disablesleep` is active
-    static func isNoPasswdConfigured() -> Bool {
-        // `sudo -l -n` checks without prompting; verify both exact commands are allowed
-        let res = runProcess("/usr/bin/sudo", arguments: ["-n", "-l", "/usr/bin/pmset", "-a", "disablesleep", "0"])
-        return res.exitCode == 0
-    }
-
-    /// Toggle SleepDisabled using passwordless sudo first; falls back to macOS admin prompt if not configured
-    static func setSleepDisabled(_ disable: Bool, allowInteractivePrompt: Bool = true) -> Result<Bool, PowerError> {
-        let value = disable ? "1" : "0"
-
-        // 1. Try passwordless sudo
-        let sudoRes = runProcess("/usr/bin/sudo", arguments: ["-n", "/usr/bin/pmset", "-a", "disablesleep", value])
-        if sudoRes.exitCode != 0 {
-            if !allowInteractivePrompt {
-                return .failure(.commandFailed("未配置免密权限，无法后台自动切换。请点击菜单栏「配置免密切换…」。"))
-            }
-            // 2. Fallback to native macOS administrator authorization dialog
-            let script = "do shell script \"/usr/bin/pmset -a disablesleep \(value)\" with administrator privileges"
-            let osaRes = runProcess("/usr/bin/osascript", arguments: ["-e", script])
-            if osaRes.exitCode != 0 {
-                if osaRes.stderr.contains("-128") || osaRes.stderr.localizedCaseInsensitiveContains("User canceled") {
-                    return .failure(.cancelled)
-                }
-                let errMsg = osaRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                return .failure(.commandFailed(errMsg.isEmpty ? "授权或执行失败" : errMsg))
-            }
-        }
-
-        // 3. Verify actual system state
-        let actual = isSleepDisabled()
-        if actual != disable {
-            return .failure(.verificationMismatch(expected: disable, actual: actual))
-        }
-        return .success(actual)
-    }
-
-    /// Configure /etc/sudoers.d/lidawake with minimal scope and visudo validation
-    static func installNoPasswdRule() -> Result<Void, PowerError> {
-        let user = NSUserName()
-        let rule = "\(user) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
-        let cmd = """
-        set -e
-        TMP=$(mktemp /tmp/lidawake_sudoers.XXXXXX)
-        trap 'rm -f "$TMP"' EXIT
-        printf '%s\\n' '\(rule)' > "$TMP"
-        /usr/sbin/visudo -cf "$TMP" >/dev/null
-        /usr/bin/install -o root -g wheel -m 0440 "$TMP" '\(sudoersPath)'
-        """
-        let escapedCmd = cmd
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "do shell script \"\(escapedCmd)\" with administrator privileges"
-        let res = runProcess("/usr/bin/osascript", arguments: ["-e", script])
-        if res.exitCode != 0 {
-            if res.stderr.contains("-128") || res.stderr.localizedCaseInsensitiveContains("User canceled") {
-                return .failure(.cancelled)
-            }
-            let errMsg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            return .failure(.commandFailed(errMsg.isEmpty ? "写入免密配置失败" : errMsg))
-        }
-        return .success(())
-    }
-
-    /// Remove /etc/sudoers.d/lidawake
-    static func removeNoPasswdRule() -> Result<Void, PowerError> {
-        let script = "do shell script \"/bin/rm -f '\(sudoersPath)'\" with administrator privileges"
-        let res = runProcess("/usr/bin/osascript", arguments: ["-e", script])
-        if res.exitCode != 0 {
-            if res.stderr.contains("-128") || res.stderr.localizedCaseInsensitiveContains("User canceled") {
-                return .failure(.cancelled)
-            }
-            return .failure(.commandFailed(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)))
-        }
-        return .success(())
-    }
-
-    private static func runProcess(_ path: String, arguments: [String]) -> (exitCode: Int32, stdout: String, stderr: String) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = arguments
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch {
-            return (-1, "", error.localizedDescription)
-        }
-
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        let stdout = String(data: outData, encoding: .utf8) ?? ""
-        let stderr = String(data: errData, encoding: .utf8) ?? ""
-        return (process.terminationStatus, stdout, stderr)
-    }
-}
 
 // MARK: - LaunchAgent Helper
 
 final class LaunchAgentManager {
     static let label = "com.local.lidawake"
+    static let installedExecutablePath = "/Applications/LidAwake.app/Contents/MacOS/LidAwake"
+
     static var plistURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents/\(label).plist")
@@ -169,7 +20,12 @@ final class LaunchAgentManager {
         if enabled {
             let dir = plistURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let appExecutable = Bundle.main.executablePath ?? "/Applications/LidAwake.app/Contents/MacOS/LidAwake"
+            let appExecutable: String
+            if FileManager.default.isExecutableFile(atPath: installedExecutablePath) {
+                appExecutable = installedExecutablePath
+            } else {
+                appExecutable = Bundle.main.executablePath ?? installedExecutablePath
+            }
             let plist: [String: Any] = [
                 "Label": label,
                 "ProgramArguments": [appExecutable],
@@ -186,86 +42,270 @@ final class LaunchAgentManager {
     }
 }
 
+// MARK: - Single-Instance Lock
+
+final class SingleInstanceGuard {
+    private var lockFd: Int32 = -1
+
+    func acquire() -> Bool {
+        let cachesDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches", isDirectory: true)
+        try? FileManager.default.createDirectory(at: cachesDir, withIntermediateDirectories: true)
+
+        let lockPath: String
+        if FileManager.default.isWritableFile(atPath: cachesDir.path) {
+            lockPath = cachesDir.appendingPathComponent("com.local.lidawake.instance.lock").path
+        } else {
+            lockPath = "/tmp/com.local.lidawake.\(getuid()).instance.lock"
+        }
+
+        let fd = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return true }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let err = errno
+            close(fd)
+            if err == EWOULDBLOCK || err == EAGAIN {
+                return false
+            }
+            return true
+        }
+
+        _ = ftruncate(fd, 0)
+        let pidText = "\(getpid())\n"
+        _ = pidText.withCString { ptr in
+            write(fd, ptr, strlen(ptr))
+        }
+        lockFd = fd
+        return true
+    }
+
+    deinit {
+        if lockFd >= 0 {
+            flock(lockFd, LOCK_UN)
+            close(lockFd)
+            lockFd = -1
+        }
+    }
+}
+
 // MARK: - App Delegate
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let engineQueue = DispatchQueue(label: "com.local.lidawake.engine", qos: .userInitiated)
+    private let interactiveQueue = DispatchQueue(label: "com.local.lidawake.interactive", qos: .userInitiated)
+    private let toolsQueue = DispatchQueue(label: "com.local.lidawake.tools", qos: .userInitiated)
+
+    private let backend = LivePowerBackend()
+    private let storage = UserDefaultsLedgerStorage()
+    // Accessed strictly on engineQueue:
+    private var controller: SessionController?
+    private var eventMonitor: SystemEventMonitor?
+    private var backgroundTimer: DispatchSourceTimer?
+    private var caffeineGuardTimer: DispatchSourceTimer?
+
+    private let spacingService = MenuBarSpacingService()
+    private let trayItemsService = SystemTrayItemsService()
+    private var spacingWindowController: MenuBarSpacingWindowController?
+    private let keyboardCleaningController = KeyboardCleaningController()
+    private var keyboardCleaningHUDController: KeyboardCleaningHUDController?
+    private var keyboardCleaningState = KeyboardCleaningUIState()
+    private let inputSourceGuardController = InputSourceGuardController()
+    private var inputSourceGuardState = InputSourceGuardUIState()
+    private var isTogglingTrayItems = false
+    private let interactiveStateLock = NSLock()
+    private var isInteractiveActionInFlight = false
+
     private var statusItem: NSStatusItem!
     private var menu: NSMenu!
 
-    private var statusTitleItem: NSMenuItem!
-    private var powerInfoItem: NSMenuItem!
-    private var toggleItem: NSMenuItem!
+    // Single-line compact status header (+ optional alert/wake hint)
+    private var bannerItem: NSMenuItem!
+    private var detailStatusItem: NSMenuItem!
+    private var wakeHintItem: NSMenuItem!
+
+    // 2 Mutually Exclusive Modes
+    private var normalModeItem: NSMenuItem!
+    private var caffeineModeItem: NSMenuItem!
+
+    // Quick Utilities
     private var timerMenuItem: NSMenuItem!
-    private var autoRestoreOnUnplugItem: NSMenuItem!
+    private var sleepDisplayNowItem: NSMenuItem!
+    private var lowPowerModeItem: NSMenuItem!
+    private var cleanKeyboardItem: NSMenuItem!
+
+    // Grouped Settings Submenu
+    private var settingsMenuItem: NSMenuItem!
+    private var autoLowPowerItem: NSMenuItem!
+    private var criticalThermalProtectItem: NSMenuItem!
+    private var lowBatteryProtectItem: NSMenuItem!
     private var launchAtLoginItem: NSMenuItem!
-    private var noPasswdItem: NSMenuItem!
+    private var sudoersStatusItem: NSMenuItem!
+    private var sudoersActionItem: NSMenuItem!
+    private var sudoersRemoveItem: NSMenuItem!
+
+    // Grouped Menu Bar Appearance Submenu
+    private var toggleWifiBatteryItem: NSMenuItem!
     private var spacingStatusItem: NSMenuItem!
     private var spacingPresetItems: [SystemMenuBarSpacingPreset: NSMenuItem] = [:]
 
-    private let spacingService = MenuBarSpacingService()
-    private var spacingWindowController: MenuBarSpacingWindowController?
+    // Grouped Input Source Guard Submenu
+    private var inputSourceGuardStatusItem: NSMenuItem!
+    private var inputSourceGuardToggleItem: NSMenuItem!
+    private var inputSourceGuardRestoreNowItem: NSMenuItem!
 
-    private var sleepDisabled: Bool = false
-    private var lastOnACPower: Bool = true
-    private var autoRestoreOnUnplug: Bool {
-        get {
-            if UserDefaults.standard.object(forKey: "autoRestoreOnUnplug") == nil {
-                return true
-            }
-            return UserDefaults.standard.bool(forKey: "autoRestoreOnUnplug")
-        }
-        set {
-            UserDefaults.standard.set(newValue, forKey: "autoRestoreOnUnplug")
-        }
-    }
-
-    private var restoreDeadline: Date?
-    private var syncTimer: Timer?
-    private var powerRunLoopSource: CFRunLoopSource?
+    private var latestState: SessionUIState?
+    private var lastLaunchAtLoginState: Bool?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         setupMenu()
         statusItem.menu = menu
 
-        lastOnACPower = PowerManager.isOnACPower()
-        refreshState()
-        startPowerMonitoring()
+        keyboardCleaningController.onStateChanged = { [weak self] cleaningState in
+            self?.applyKeyboardCleaningState(cleaningState)
+        }
 
-        syncTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-            self?.tick()
+        inputSourceGuardController.onStateChanged = { [weak self] guardState in
+            self?.applyInputSourceGuardState(guardState)
+        }
+        inputSourceGuardController.start()
+        applyInputSourceGuardState(inputSourceGuardController.state)
+
+        engineQueue.async { [weak self] in
+            guard let self else { return }
+            let ctrl = SessionController(backend: self.backend, storage: self.storage)
+            ctrl.onStateChanged = { [weak self] state in
+                self?.updateCaffeineGuardTimerOnEngineQueue(active: state.mode == .caffeine && !state.protectionLocked)
+                DispatchQueue.main.async {
+                    self?.applyUIState(state)
+                }
+            }
+            self.controller = ctrl
+
+            let monitor = SystemEventMonitor(queue: self.engineQueue)
+            monitor.onRootDomainChanged = { [weak ctrl] in ctrl?.handleRootDomainChanged() }
+            monitor.onPowerSourceChanged = { [weak ctrl] in ctrl?.handlePowerSourceChanged() }
+            monitor.onThermalChanged = { [weak ctrl] pressure in ctrl?.handleThermalChanged(pressure) }
+            monitor.onLowPowerStateChanged = { [weak ctrl] in ctrl?.handleLowPowerStateChanged() }
+            monitor.onScreensDidWake = { [weak ctrl] in ctrl?.handleScreensDidWake() }
+            monitor.onSystemDidWake = { [weak ctrl] in ctrl?.handleSystemDidWake() }
+            monitor.start()
+            self.eventMonitor = monitor
+
+            let timer = DispatchSource.makeTimerSource(queue: self.engineQueue)
+            timer.schedule(deadline: .now() + 10.0, repeating: 10.0, leeway: .seconds(1))
+            timer.setEventHandler { [weak ctrl] in
+                ctrl?.tick()
+            }
+            timer.resume()
+            self.backgroundTimer = timer
+
+            let initial = ctrl.currentUIState()
+            self.updateCaffeineGuardTimerOnEngineQueue(active: initial.mode == .caffeine && !initial.protectionLocked)
+
+            DispatchQueue.main.async {
+                self.applyUIState(initial)
+                self.refreshMenuBarToolsUI()
+            }
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        syncTimer?.invalidate()
-        if let source = powerRunLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .defaultMode)
+        inputSourceGuardController.stop()
+        keyboardCleaningController.stop()
+        keyboardCleaningHUDController?.dismiss()
+        engineQueue.sync {
+            self.backgroundTimer?.cancel()
+            self.backgroundTimer = nil
+            self.caffeineGuardTimer?.cancel()
+            self.caffeineGuardTimer = nil
+            self.eventMonitor?.stop()
+            self.eventMonitor = nil
+        }
+    }
+
+    /// Runs strictly on engineQueue. Only schedules the 1s guard timer while in active caffeine mode
+    /// so Normal mode incurs zero 1s idle wakeups.
+    private func updateCaffeineGuardTimerOnEngineQueue(active: Bool) {
+        if active {
+            guard caffeineGuardTimer == nil else { return }
+            let guardTimer = DispatchSource.makeTimerSource(queue: engineQueue)
+            guardTimer.schedule(deadline: .now() + 1.0, repeating: 1.0, leeway: .milliseconds(100))
+            guardTimer.setEventHandler { [weak self] in
+                guard let self, let ctrl = self.controller,
+                      ctrl.ledger.mode == .caffeine,
+                      !ctrl.ledger.protectionLocked else {
+                    return
+                }
+                if HardwarePowerReader.readRootDomainBoolProperty("SleepDisabled") == .no {
+                    ctrl.handleRootDomainChanged()
+                }
+            }
+            guardTimer.resume()
+            caffeineGuardTimer = guardTimer
+        } else {
+            caffeineGuardTimer?.cancel()
+            caffeineGuardTimer = nil
         }
     }
 
     // MARK: - Menu Setup
 
+    private func menuIcon(_ symbolName: String) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+        img?.isTemplate = true
+        return img
+    }
+
     private func setupMenu() {
         menu = NSMenu()
         menu.delegate = self
 
-        statusTitleItem = NSMenuItem(title: "状态：读取中…", action: nil, keyEquivalent: "")
-        statusTitleItem.isEnabled = false
-        menu.addItem(statusTitleItem)
+        // 1. Compact Status Line
+        bannerItem = NSMenuItem(title: "", action: #selector(clearBannerAction), keyEquivalent: "")
+        bannerItem.target = self
+        bannerItem.isHidden = true
+        menu.addItem(bannerItem)
 
-        powerInfoItem = NSMenuItem(title: "电源：读取中…", action: nil, keyEquivalent: "")
-        powerInfoItem.isEnabled = false
-        menu.addItem(powerInfoItem)
+        detailStatusItem = NSMenuItem(title: "读取电源与热压力中…", action: nil, keyEquivalent: "")
+        detailStatusItem.isEnabled = false
+        menu.addItem(detailStatusItem)
+
+        wakeHintItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        wakeHintItem.isEnabled = false
+        wakeHintItem.isHidden = true
+        menu.addItem(wakeHintItem)
 
         menu.addItem(.separator())
 
-        toggleItem = NSMenuItem(title: "开启合盖不休眠", action: #selector(toggleSleepDisabled), keyEquivalent: "t")
-        toggleItem.target = self
-        menu.addItem(toggleItem)
+        // 2. Two Core Modes (Radio-style)
+        normalModeItem = NSMenuItem(
+            title: "正常模式（合盖即睡）",
+            action: #selector(selectNormalMode),
+            keyEquivalent: ""
+        )
+        normalModeItem.target = self
+        normalModeItem.image = menuIcon("moon.zzz.fill")
+        menu.addItem(normalModeItem)
 
-        // Timed keep-awake submenu
-        timerMenuItem = NSMenuItem(title: "定时合盖不休眠", action: nil, keyEquivalent: "")
+        caffeineModeItem = NSMenuItem(
+            title: "咖啡因模式（开盖不休眠 · 合盖低功耗熄屏）",
+            action: #selector(selectCaffeineMode),
+            keyEquivalent: "t"
+        )
+        caffeineModeItem.target = self
+        caffeineModeItem.image = menuIcon("cup.and.saucer.fill")
+        menu.addItem(caffeineModeItem)
+
+        menu.addItem(.separator())
+
+        // 3. Quick Utilities
+        timerMenuItem = NSMenuItem(title: "定时咖啡因", action: nil, keyEquivalent: "")
+        timerMenuItem.image = menuIcon("timer")
         let timerSubmenu = NSMenu()
         let durations: [(String, TimeInterval)] = [
             ("保持 1 小时", 3600),
@@ -275,7 +315,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ("一直保持（取消定时）", 0)
         ]
         for (title, seconds) in durations {
-            let item = NSMenuItem(title: title, action: #selector(startTimedAwake(_:)), keyEquivalent: "")
+            let item = NSMenuItem(title: title, action: #selector(startTimedCaffeine(_:)), keyEquivalent: "")
             item.target = self
             item.tag = Int(seconds)
             timerSubmenu.addItem(item)
@@ -283,61 +323,166 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timerMenuItem.submenu = timerSubmenu
         menu.addItem(timerMenuItem)
 
-        menu.addItem(.separator())
+        sleepDisplayNowItem = NSMenuItem(
+            title: "立即熄屏",
+            action: #selector(sleepDisplayNow),
+            keyEquivalent: "d"
+        )
+        sleepDisplayNowItem.target = self
+        sleepDisplayNowItem.image = menuIcon("display")
+        menu.addItem(sleepDisplayNowItem)
 
-        autoRestoreOnUnplugItem = NSMenuItem(
-            title: "拔掉电源时自动恢复休眠",
-            action: #selector(toggleAutoRestoreOnUnplug),
+        lowPowerModeItem = NSMenuItem(
+            title: "低电量模式",
+            action: #selector(toggleSystemLowPowerMode),
             keyEquivalent: ""
         )
-        autoRestoreOnUnplugItem.target = self
-        menu.addItem(autoRestoreOnUnplugItem)
+        lowPowerModeItem.target = self
+        lowPowerModeItem.image = menuIcon("battery.25")
+        menu.addItem(lowPowerModeItem)
+
+        cleanKeyboardItem = NSMenuItem(
+            title: "清理键盘模式",
+            action: #selector(toggleKeyboardCleaningMode),
+            keyEquivalent: ""
+        )
+        cleanKeyboardItem.target = self
+        cleanKeyboardItem.image = menuIcon("keyboard")
+        menu.addItem(cleanKeyboardItem)
+
+        menu.addItem(.separator())
+
+        // 4. Settings & Protection Submenu
+        settingsMenuItem = NSMenuItem(title: "设置与保护", action: nil, keyEquivalent: "")
+        settingsMenuItem.image = menuIcon("gearshape")
+        let settingsSubmenu = NSMenu()
+
+        autoLowPowerItem = NSMenuItem(
+            title: "合盖时自动开启低功耗（开盖自动恢复）",
+            action: #selector(toggleAutoLowPower),
+            keyEquivalent: ""
+        )
+        autoLowPowerItem.target = self
+        settingsSubmenu.addItem(autoLowPowerItem)
+
+        criticalThermalProtectItem = NSMenuItem(
+            title: "危急过热时自动休眠保命",
+            action: #selector(toggleCriticalThermalProtect),
+            keyEquivalent: ""
+        )
+        criticalThermalProtectItem.target = self
+        settingsSubmenu.addItem(criticalThermalProtectItem)
+
+        lowBatteryProtectItem = NSMenuItem(
+            title: "电池低于 20% 时自动休眠",
+            action: #selector(toggleLowBatteryProtect),
+            keyEquivalent: ""
+        )
+        lowBatteryProtectItem.target = self
+        settingsSubmenu.addItem(lowBatteryProtectItem)
+
+        settingsSubmenu.addItem(.separator())
 
         launchAtLoginItem = NSMenuItem(
-            title: "登录时自动启动",
+            title: "开机登录后自动启动",
             action: #selector(toggleLaunchAtLogin),
             keyEquivalent: ""
         )
         launchAtLoginItem.target = self
-        menu.addItem(launchAtLoginItem)
+        settingsSubmenu.addItem(launchAtLoginItem)
 
-        menu.addItem(.separator())
+        let sudoersMenuItem = NSMenuItem(title: "免密切换权限", action: nil, keyEquivalent: "")
+        let sudoersSubmenu = NSMenu()
+        sudoersStatusItem = NSMenuItem(title: "当前：读取中…", action: nil, keyEquivalent: "")
+        sudoersStatusItem.isEnabled = false
+        sudoersSubmenu.addItem(sudoersStatusItem)
+        sudoersSubmenu.addItem(.separator())
 
-        noPasswdItem = NSMenuItem(
-            title: "配置一键免密切换…",
-            action: #selector(configureNoPasswd),
+        sudoersActionItem = NSMenuItem(title: "配置一键免密规则…", action: #selector(installOrUpgradeSudoers), keyEquivalent: "")
+        sudoersActionItem.target = self
+        sudoersSubmenu.addItem(sudoersActionItem)
+
+        sudoersRemoveItem = NSMenuItem(title: "移除一键免密规则…", action: #selector(removeSudoers), keyEquivalent: "")
+        sudoersRemoveItem.target = self
+        sudoersSubmenu.addItem(sudoersRemoveItem)
+        sudoersMenuItem.submenu = sudoersSubmenu
+        settingsSubmenu.addItem(sudoersMenuItem)
+
+        settingsMenuItem.submenu = settingsSubmenu
+        menu.addItem(settingsMenuItem)
+
+        // 5. Menu Bar Appearance Submenu
+        let appearanceMenuItem = NSMenuItem(title: "菜单栏外观", action: nil, keyEquivalent: "")
+        appearanceMenuItem.image = menuIcon("menubar.rectangle")
+        let appearanceSubmenu = NSMenu()
+
+        toggleWifiBatteryItem = NSMenuItem(
+            title: "隐藏系统 Wi-Fi 与电池",
+            action: #selector(toggleWifiAndBattery),
             keyEquivalent: ""
         )
-        noPasswdItem.target = self
-        menu.addItem(noPasswdItem)
+        toggleWifiBatteryItem.target = self
+        appearanceSubmenu.addItem(toggleWifiBatteryItem)
 
-        let spacingMenuItem = NSMenuItem(title: "菜单栏间距", action: nil, keyEquivalent: "")
-        let spacingSubmenu = NSMenu()
-        spacingStatusItem = NSMenuItem(title: "当前：读取中…", action: nil, keyEquivalent: "")
+        appearanceSubmenu.addItem(.separator())
+
+        spacingStatusItem = NSMenuItem(title: "当前间距：读取中…", action: nil, keyEquivalent: "")
         spacingStatusItem.isEnabled = false
-        spacingSubmenu.addItem(spacingStatusItem)
-        spacingSubmenu.addItem(.separator())
+        appearanceSubmenu.addItem(spacingStatusItem)
 
         for preset in SystemMenuBarSpacingPreset.allCases {
             let item = NSMenuItem(title: preset.menuTitle, action: #selector(selectSpacingPreset(_:)), keyEquivalent: "")
             item.target = self
             item.tag = preset.rawValue
             spacingPresetItems[preset] = item
-            spacingSubmenu.addItem(item)
+            appearanceSubmenu.addItem(item)
         }
 
-        spacingSubmenu.addItem(.separator())
-        let customSpacingItem = NSMenuItem(title: "自定义调节…", action: #selector(openSpacingWindow), keyEquivalent: "")
+        appearanceSubmenu.addItem(.separator())
+        let customSpacingItem = NSMenuItem(title: "自定义间距滑块…", action: #selector(openSpacingWindow), keyEquivalent: "")
         customSpacingItem.target = self
-        spacingSubmenu.addItem(customSpacingItem)
-        spacingMenuItem.submenu = spacingSubmenu
-        menu.addItem(spacingMenuItem)
+        appearanceSubmenu.addItem(customSpacingItem)
 
-        let refreshItem = NSMenuItem(title: "立即刷新状态", action: #selector(manualRefresh), keyEquivalent: "r")
-        refreshItem.target = self
-        menu.addItem(refreshItem)
+        appearanceMenuItem.submenu = appearanceSubmenu
+        menu.addItem(appearanceMenuItem)
+
+        // 5b. Input Source Guard Submenu
+        let inputGuardMenuItem = NSMenuItem(title: "输入法保护", action: nil, keyEquivalent: "")
+        inputGuardMenuItem.image = menuIcon("globe")
+        let inputGuardSubmenu = NSMenu()
+
+        inputSourceGuardStatusItem = NSMenuItem(title: "当前输入法：读取中…", action: nil, keyEquivalent: "")
+        inputSourceGuardStatusItem.isEnabled = false
+        inputGuardSubmenu.addItem(inputSourceGuardStatusItem)
+
+        inputGuardSubmenu.addItem(.separator())
+
+        inputSourceGuardToggleItem = NSMenuItem(
+            title: "密码框 / 锁屏后自动切回原输入法",
+            action: #selector(toggleInputSourceGuard),
+            keyEquivalent: ""
+        )
+        inputSourceGuardToggleItem.target = self
+        inputGuardSubmenu.addItem(inputSourceGuardToggleItem)
+
+        inputSourceGuardRestoreNowItem = NSMenuItem(
+            title: "立即切回最近中文输入法",
+            action: #selector(restoreLastNonASCIIInputSource),
+            keyEquivalent: ""
+        )
+        inputSourceGuardRestoreNowItem.target = self
+        inputGuardSubmenu.addItem(inputSourceGuardRestoreNowItem)
+
+        inputGuardMenuItem.submenu = inputGuardSubmenu
+        menu.addItem(inputGuardMenuItem)
 
         menu.addItem(.separator())
+
+        // 6. Guide & Quit
+        let guideItem = NSMenuItem(title: "使用说明…", action: #selector(showUsageGuide), keyEquivalent: "")
+        guideItem.target = self
+        guideItem.image = menuIcon("questionmark.circle")
+        menu.addItem(guideItem)
 
         let quitItem = NSMenuItem(title: "退出 LidAwake", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
@@ -345,178 +490,536 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        refreshState()
-    }
-
-    // MARK: - State & UI
-
-    private func tick() {
-        if let deadline = restoreDeadline, Date() >= deadline {
-            restoreDeadline = nil
-            if PowerManager.isSleepDisabled() {
-                let result = PowerManager.setSleepDisabled(false, allowInteractivePrompt: false)
-                if case .failure(let err) = result {
-                    showAlert(title: "定时恢复休眠失败", message: err.localizedDescription)
-                }
-            }
+        inputSourceGuardController.refresh()
+        refreshMenuBarToolsUI()
+        engineQueue.async { [weak self] in
+            self?.controller?.refresh(includeCustomPmset: true)
         }
-        refreshState()
     }
 
-    private func refreshState() {
-        sleepDisabled = PowerManager.isSleepDisabled()
-        if !sleepDisabled {
-            restoreDeadline = nil
+    // MARK: - UI State Binding
+
+    private func applyUIState(_ state: SessionUIState) {
+        let launchAtLogin = LaunchAgentManager.isEnabled()
+        if latestState == state && lastLaunchAtLoginState == launchAtLogin {
+            return
         }
-
-        let onAC = PowerManager.isOnACPower()
-        lastOnACPower = onAC
-
-        updateStatusButton()
-        updateMenuItems(onAC: onAC)
+        latestState = state
+        lastLaunchAtLoginState = launchAtLogin
+        updateStatusButton(state)
+        updateMenuItems(state, launchAtLogin: launchAtLogin)
     }
 
-    private func updateStatusButton() {
+    private func updateStatusButton(_ state: SessionUIState) {
         guard let button = statusItem.button else { return }
 
-        if sleepDisabled {
-            let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
-            if let img = NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: "合盖不休眠中")?
-                .withSymbolConfiguration(config) {
-                img.isTemplate = true
-                button.image = img
-                button.title = ""
-            } else {
-                button.title = "☕"
-            }
-            button.alphaValue = 1.0
-            button.toolTip = "LidAwake：合盖不休眠已开启"
+        let symbolName: String
+        let pointSize: CGFloat
+        let tooltip: String
+
+        if state.isAlertVisual {
+            symbolName = "exclamationmark.triangle.fill"
+            pointSize = 14
+            tooltip = "LidAwake：\(state.bannerText ?? "热压力或电量告警")"
+        } else if keyboardCleaningState.isActive {
+            symbolName = "keyboard"
+            pointSize = 15
+            tooltip = "LidAwake：清理键盘模式（键盘已锁定 · 触控板可用）"
+        } else if state.mode == .caffeine {
+            symbolName = "cup.and.saucer.fill"
+            pointSize = 15
+            tooltip = "LidAwake：咖啡因模式（开盖满血 · 合盖低功耗熄屏）"
+        } else if state.externalSleepDisabledDetected {
+            symbolName = "exclamationmark.circle.fill"
+            pointSize = 14
+            tooltip = "LidAwake：检测到外部程序开启合盖不休眠（未受咖啡因保护）"
         } else {
-            let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
-            if let img = NSImage(systemSymbolName: "cup.and.saucer", accessibilityDescription: "正常休眠")?
-                .withSymbolConfiguration(config) {
-                img.isTemplate = true
-                button.image = img
-                button.title = ""
+            symbolName = "moon.zzz.fill"
+            pointSize = 14
+            tooltip = "LidAwake：正常模式（合盖即睡）"
+        }
+
+        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip)?
+            .withSymbolConfiguration(config) {
+            img.isTemplate = true
+            button.image = img
+            button.title = ""
+        } else {
+            if keyboardCleaningState.isActive {
+                button.title = "⌨"
+            } else if state.mode == .caffeine {
+                button.title = "☕"
+            } else if state.externalSleepDisabledDetected {
+                button.title = "!"
             } else {
                 button.title = "🌙"
             }
-            button.alphaValue = 1.0
-            button.toolTip = "LidAwake：正常休眠模式"
         }
+        button.alphaValue = 1.0
+        button.toolTip = tooltip
     }
 
-    private func updateMenuItems(onAC: Bool) {
-        if sleepDisabled {
-            if let deadline = restoreDeadline {
-                let remaining = max(0, Int(deadline.timeIntervalSinceNow))
-                let hours = remaining / 3600
-                let mins = (remaining % 3600) / 60
-                let timeStr = hours > 0 ? "\(hours)小时\(mins)分" : "\(max(1, mins))分钟"
-                statusTitleItem.title = "状态：合盖不休眠中（剩余 \(timeStr)）"
-            } else {
-                statusTitleItem.title = "状态：合盖不休眠中（一直保持）"
-            }
-            toggleItem.title = "关闭合盖不休眠（恢复正常）"
+    private func updateMenuItems(_ state: SessionUIState, launchAtLogin: Bool) {
+        if let banner = state.bannerText, !banner.isEmpty {
+            bannerItem.title = "⚠️ \(banner)"
+            bannerItem.isHidden = false
+            bannerItem.isEnabled = !state.protectionLocked
         } else {
-            statusTitleItem.title = "状态：正常休眠（合盖即睡）"
-            toggleItem.title = "开启合盖不休眠"
+            bannerItem.isHidden = true
         }
 
-        powerInfoItem.title = onAC ? "电源：已接通电源（AC）" : "电源：使用电池"
-        autoRestoreOnUnplugItem.state = autoRestoreOnUnplug ? .on : .off
-        launchAtLoginItem.state = LaunchAgentManager.isEnabled() ? .on : .off
-
-        let noPasswd = PowerManager.isNoPasswdConfigured()
-        noPasswdItem.title = noPasswd ? "免密切换：已启用（点此移除）" : "配置一键免密切换…"
-
-        updateSpacingMenuItems()
-    }
-
-    private func updateSpacingMenuItems() {
-        let current = spacingService.current()
-        spacingStatusItem.title = "当前：\(current.summaryText)"
-        let matched = current.matchingPreset
-        for (preset, item) in spacingPresetItems {
-            item.state = (preset == matched) ? .on : .off
+        // Never disguise unmanaged external SleepDisabled=1 or unrestored SleepDisabled=1 as active Normal/Caffeine mode
+        normalModeItem.state = (state.mode == .normal && !state.externalSleepDisabledDetected && !state.sleepDisabledPendingClear) ? .on : .off
+        if state.sleepDisabledPendingClear {
+            normalModeItem.title = "正常模式（重试关闭禁睡，恢复合盖即睡）"
+        } else if state.externalSleepDisabledDetected {
+            normalModeItem.title = "正常模式（关闭外部禁睡，恢复合盖即睡）"
+        } else {
+            normalModeItem.title = "正常模式（合盖即睡）"
         }
-    }
+        caffeineModeItem.state = (state.mode == .caffeine) ? .on : .off
 
-    // MARK: - Power Change Monitoring
+        if state.mode == .caffeine, let remaining = state.remainingSeconds {
+            let hours = remaining / 3600
+            let mins = (remaining % 3600) / 60
+            let timeStr = hours > 0 ? "\(hours)小时\(mins)分" : "\(max(1, mins))分钟"
+            caffeineModeItem.title = "咖啡因模式（剩余 \(timeStr)）"
+        } else if state.externalSleepDisabledDetected {
+            caffeineModeItem.title = "接管为咖啡因模式（开启温控与低电保护）"
+        } else {
+            caffeineModeItem.title = "咖啡因模式（开盖不休眠 · 合盖低功耗熄屏）"
+        }
 
-    private func startPowerMonitoring() {
-        let context = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-        if let source = IOPSNotificationCreateRunLoopSource({ ctx in
-            guard let ctx = ctx else { return }
-            let appDelegate = Unmanaged<AppDelegate>.fromOpaque(ctx).takeUnretainedValue()
-            DispatchQueue.main.async {
-                appDelegate.handlePowerSourceChanged()
+        let powerLabel: String
+        switch state.snapshot.powerSource {
+        case .ac:
+            if let pct = state.snapshot.batteryPercent {
+                powerLabel = (state.snapshot.isCharging == true) ? "插电 \(pct)%（充电中）" : "插电 \(pct)%"
+            } else {
+                powerLabel = "已插电"
             }
-        }, context)?.takeRetainedValue() {
-            powerRunLoopSource = source
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+        case .battery:
+            powerLabel = state.snapshot.batteryPercent.map { "电池 \($0)%" } ?? "使用电池"
+        case .ups:
+            powerLabel = "UPS 供电"
+        case .unknown:
+            powerLabel = "电源未知"
+        }
+        let lpmText = state.snapshot.activeLowPowerMode ? "低功耗已开" : "低功耗关闭"
+        detailStatusItem.title = "\(powerLabel) · 热压力\(state.snapshot.thermalPressure.displayText) · \(lpmText)"
+
+        lowPowerModeItem.state = state.snapshot.activeLowPowerMode ? .on : .off
+        if state.snapshot.activeLowPowerMode {
+            switch state.snapshot.powerSource {
+            case .battery:
+                lowPowerModeItem.title = "低电量模式（电池已开）"
+            case .ac:
+                lowPowerModeItem.title = "低电量模式（插电已开）"
+            case .ups, .unknown:
+                lowPowerModeItem.title = "低电量模式（已开）"
+            }
+        } else {
+            lowPowerModeItem.title = "低电量模式"
+        }
+
+        if let hint = state.lastDisplayWakeHint, !hint.isEmpty {
+            wakeHintItem.title = "ℹ️ \(hint)"
+            wakeHintItem.isHidden = false
+        } else {
+            wakeHintItem.isHidden = true
+        }
+
+        autoLowPowerItem.state = state.preferences.autoLowPower ? .on : .off
+        criticalThermalProtectItem.state = state.preferences.protectOnCriticalThermal ? .on : .off
+        lowBatteryProtectItem.state = state.preferences.protectOnLowBattery ? .on : .off
+        launchAtLoginItem.state = launchAtLogin ? .on : .off
+
+        switch state.sudoers.state {
+        case .notConfigured:
+            settingsMenuItem.title = "设置与保护（待配置免密）"
+            sudoersStatusItem.title = "当前：未配置"
+            sudoersActionItem.title = "配置一键免密规则（6 条最小权限）…"
+            sudoersActionItem.isHidden = false
+            sudoersActionItem.isEnabled = true
+            sudoersRemoveItem.isHidden = true
+        case .legacyNeedsUpgrade, .partial:
+            settingsMenuItem.title = "设置与保护（待升级免密）"
+            sudoersStatusItem.title = "当前：\(state.sudoers.state.summaryText)"
+            sudoersActionItem.title = "升级一键免密规则（补齐低功耗免密）…"
+            sudoersActionItem.isHidden = false
+            sudoersActionItem.isEnabled = true
+            sudoersRemoveItem.isHidden = !state.sudoers.managedEntryPresent
+            sudoersRemoveItem.isEnabled = state.canRemoveSudoers
+            sudoersRemoveItem.title = state.canRemoveSudoers
+                ? "移除一键免密规则…"
+                : "移除一键免密规则（请先切回正常模式）"
+        case .configured:
+            settingsMenuItem.title = "设置与保护"
+            sudoersStatusItem.title = "当前：已完整配置（6 条规则）"
+            sudoersActionItem.isHidden = true
+            sudoersRemoveItem.isHidden = false
+            sudoersRemoveItem.isEnabled = state.canRemoveSudoers
+            sudoersRemoveItem.title = state.canRemoveSudoers
+                ? "移除一键免密规则…"
+                : "移除一键免密规则（请先切回正常模式）"
+        case .externallyManaged:
+            settingsMenuItem.title = "设置与保护"
+            sudoersStatusItem.title = state.sudoers.managedEntryPresent
+                ? "当前：由外部 sudoers 放行（存在残留规则文件）"
+                : "当前：由外部 sudoers 放行"
+            sudoersActionItem.isHidden = true
+            sudoersRemoveItem.isHidden = !state.sudoers.managedEntryPresent
+            sudoersRemoveItem.isEnabled = state.canRemoveSudoers
+            sudoersRemoveItem.title = state.canRemoveSudoers
+                ? "移除残留的 LidAwake 免密文件…"
+                : "移除残留免密文件（请先切回正常模式）"
         }
     }
 
-    private func handlePowerSourceChanged() {
-        let nowOnAC = PowerManager.isOnACPower()
-        let wasOnAC = lastOnACPower
-        lastOnACPower = nowOnAC
-
-        // Trigger only on AC -> Battery transition
-        if wasOnAC && !nowOnAC && autoRestoreOnUnplug && PowerManager.isSleepDisabled() {
-            restoreDeadline = nil
-            let result = PowerManager.setSleepDisabled(false, allowInteractivePrompt: false)
-            if case .failure(let err) = result {
-                showAlert(title: "拔电自动恢复休眠失败", message: err.localizedDescription)
+    private func refreshMenuBarToolsUI() {
+        let traySvc = trayItemsService
+        let spacingSvc = spacingService
+        toolsQueue.async { [weak self] in
+            let wifiBatteryHidden = traySvc.isWifiAndBatteryHidden()
+            let current = spacingSvc.current()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.toggleWifiBatteryItem.title = wifiBatteryHidden ? "复原系统 Wi-Fi 与电池" : "隐藏系统 Wi-Fi 与电池"
+                self.spacingStatusItem.title = "当前间距：\(current.summaryText)"
+                let matched = current.matchingPreset
+                for (preset, item) in self.spacingPresetItems {
+                    item.state = (preset == matched) ? .on : .off
+                }
             }
         }
-        refreshState()
     }
 
     // MARK: - Actions
 
-    @objc private func toggleSleepDisabled() {
-        let target = !sleepDisabled
-        if !target {
-            restoreDeadline = nil
-        }
-        switch PowerManager.setSleepDisabled(target, allowInteractivePrompt: true) {
-        case .success:
-            refreshState()
-        case .failure(let err):
-            if case .cancelled = err { return }
-            showAlert(title: "切换失败", message: err.localizedDescription)
-            refreshState()
+    @objc private func clearBannerAction() {
+        engineQueue.async { [weak self] in
+            self?.controller?.clearBanner()
         }
     }
 
-    @objc private func startTimedAwake(_ sender: NSMenuItem) {
+    private func beginInteractiveAction() -> Bool {
+        interactiveStateLock.lock()
+        defer { interactiveStateLock.unlock() }
+        guard !isInteractiveActionInFlight else { return false }
+        isInteractiveActionInFlight = true
+        return true
+    }
+
+    private func endInteractiveAction() {
+        interactiveStateLock.lock()
+        isInteractiveActionInFlight = false
+        interactiveStateLock.unlock()
+    }
+
+    @objc private func selectNormalMode() {
+        guard beginInteractiveAction() else { return }
+        interactiveQueue.async { [weak self] in
+            guard let self else { return }
+            defer { self.endInteractiveAction() }
+
+            let firstRes: Result<Void, PowerEngineError>? = self.engineQueue.sync {
+                self.controller?.stopToNormal(allowInteractivePrompt: false)
+            }
+            guard let firstRes else { return }
+
+            var finalRes = firstRes
+            if case .failure(.permissionMissing) = firstRes {
+                let needsDisableSleepOff: Bool = self.engineQueue.sync {
+                    self.controller?.needsInteractiveSleepDisableOff() ?? false
+                }
+                if needsDisableSleepOff {
+                    let authRes = NativeSystemActions.executePowerCommand(.disableSleepOff, allowInteractivePrompt: true)
+                    switch authRes {
+                    case .success:
+                        finalRes = self.engineQueue.sync {
+                            self.controller?.recordInteractiveCommandSuccess(.disableSleepOff)
+                            return self.controller?.stopToNormal(allowInteractivePrompt: false) ?? .success(())
+                        }
+                    case .failure(let err):
+                        let reconciled: Result<Void, PowerEngineError> = self.engineQueue.sync {
+                            guard let ctrl = self.controller else { return .failure(err) }
+                            let rec = ctrl.reconcileInteractiveCommandFailure(.disableSleepOff, error: err)
+                            if case .success = rec {
+                                return ctrl.stopToNormal(allowInteractivePrompt: false)
+                            }
+                            return rec
+                        }
+                        finalRes = reconciled
+                    }
+                }
+            }
+
+            if case .success = finalRes {
+                let pendingLpm: [PowerCommand] = self.engineQueue.sync {
+                    self.controller?.pendingInteractiveLowPowerRestoreCommands() ?? []
+                }
+                for cmd in pendingLpm {
+                    let lpmRes = NativeSystemActions.executePowerCommand(cmd, allowInteractivePrompt: true)
+                    switch lpmRes {
+                    case .success:
+                        self.engineQueue.sync {
+                            self.controller?.recordInteractiveCommandSuccess(cmd)
+                        }
+                    case .failure(.cancelled):
+                        break
+                    case .failure(let err):
+                        let reconciled: Result<Void, PowerEngineError> = self.engineQueue.sync {
+                            self.controller?.reconcileInteractiveCommandFailure(cmd, error: err) ?? .failure(err)
+                        }
+                        if case .failure(let realErr) = reconciled {
+                            finalRes = .failure(realErr)
+                        }
+                    }
+                    if case .failure(.cancelled) = lpmRes {
+                        break
+                    }
+                }
+            }
+
+            self.handleActionError(finalRes, title: "切回正常模式失败")
+        }
+    }
+
+    @objc private func selectCaffeineMode() {
+        runCaffeineActivation(duration: nil, preserveExistingTimer: true, errorTitle: "开启咖啡因模式失败")
+    }
+
+    @objc private func startTimedCaffeine(_ sender: NSMenuItem) {
         let seconds = TimeInterval(sender.tag)
-        if seconds > 0 {
-            restoreDeadline = Date().addingTimeInterval(seconds)
-        } else {
-            restoreDeadline = nil
+        let duration: TimeInterval? = (seconds > 0) ? seconds : nil
+        runCaffeineActivation(duration: duration, preserveExistingTimer: false, errorTitle: "设置定时咖啡因失败")
+    }
+
+    /// Runs passwordless attempt on engineQueue first; only falls back to interactive osascript
+    /// on interactiveQueue so engineQueue (thermal/battery protection & tick) is never blocked.
+    private func runCaffeineActivation(
+        duration: TimeInterval?,
+        preserveExistingTimer: Bool,
+        errorTitle: String
+    ) {
+        guard beginInteractiveAction() else { return }
+        interactiveQueue.async { [weak self] in
+            guard let self else { return }
+            defer { self.endInteractiveAction() }
+
+            let firstRes: Result<Void, PowerEngineError>? = self.engineQueue.sync {
+                self.controller?.startCaffeine(
+                    durationSeconds: duration,
+                    preserveExistingTimerIfActive: preserveExistingTimer,
+                    allowInteractivePrompt: false
+                )
+            }
+            guard let firstRes else { return }
+
+            var finalRes = firstRes
+            if case .failure(.permissionMissing) = firstRes {
+                let needsInteractive: Bool = self.engineQueue.sync {
+                    self.controller?.needsInteractiveSleepDisableOn() ?? false
+                }
+                if needsInteractive {
+                    let authRes = NativeSystemActions.executePowerCommand(.disableSleepOn, allowInteractivePrompt: true)
+                    switch authRes {
+                    case .success:
+                        finalRes = self.engineQueue.sync {
+                            self.controller?.startCaffeine(
+                                durationSeconds: duration,
+                                preserveExistingTimerIfActive: preserveExistingTimer,
+                                allowInteractivePrompt: false,
+                                preauthorizedSleepDisabledOn: true
+                            ) ?? .success(())
+                        }
+                    case .failure(let err):
+                        finalRes = self.engineQueue.sync {
+                            self.controller?.reconcileInteractiveCommandFailure(.disableSleepOn, error: err) ?? .failure(err)
+                        }
+                    }
+                }
+            }
+
+            self.handleActionError(finalRes, title: errorTitle)
+        }
+    }
+
+    @objc private func sleepDisplayNow() {
+        engineQueue.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, let ctrl = self.controller else { return }
+            let result = ctrl.requestDisplaySleepNow()
+            self.handleActionError(result, title: "熄屏失败")
+        }
+    }
+
+    @objc private func toggleSystemLowPowerMode() {
+        guard beginInteractiveAction() else { return }
+        interactiveQueue.async { [weak self] in
+            guard let self else { return }
+            defer { self.endInteractiveAction() }
+
+            let attempt: (targetEnabled: Bool, command: PowerCommand?, result: Result<Void, PowerEngineError>)? = self.engineQueue.sync {
+                self.controller?.toggleSystemLowPowerMode(allowInteractivePrompt: false)
+            }
+            guard let attempt else { return }
+
+            var finalRes = attempt.result
+            if case .failure(.permissionMissing) = attempt.result, let cmd = attempt.command {
+                let authRes = NativeSystemActions.executePowerCommand(cmd, allowInteractivePrompt: true)
+                switch authRes {
+                case .success:
+                    self.engineQueue.sync {
+                        self.controller?.recordManualLowPowerCommandSuccess(cmd)
+                    }
+                    finalRes = .success(())
+                case .failure(let err):
+                    finalRes = self.engineQueue.sync {
+                        self.controller?.reconcileManualLowPowerCommandFailure(cmd, error: err) ?? .failure(err)
+                    }
+                }
+            }
+
+            self.handleActionError(
+                finalRes,
+                title: attempt.targetEnabled ? "开启低电量模式失败" : "关闭低电量模式失败"
+            )
+        }
+    }
+
+    @objc private func toggleKeyboardCleaningMode() {
+        if keyboardCleaningState.isActive {
+            keyboardCleaningController.stop()
+            return
         }
 
-        if !sleepDisabled {
-            switch PowerManager.setSleepDisabled(true, allowInteractivePrompt: true) {
-            case .success:
-                refreshState()
-            case .failure(let err):
-                restoreDeadline = nil
-                if case .cancelled = err { return }
-                showAlert(title: "开启失败", message: err.localizedDescription)
-                refreshState()
+        switch keyboardCleaningController.start() {
+        case .success:
+            break
+        case .failure(.accessibilityPermissionDenied):
+            presentAccessibilityPermissionAlert()
+        case .failure(let error):
+            showAlert(title: "无法开启清理键盘模式", message: error.localizedDescription)
+        }
+    }
+
+    private func applyKeyboardCleaningState(_ newState: KeyboardCleaningUIState) {
+        let wasActive = keyboardCleaningState.isActive
+        keyboardCleaningState = newState
+
+        cleanKeyboardItem.state = newState.isActive ? .on : .off
+        cleanKeyboardItem.title = newState.isActive ? "退出清理键盘模式（键盘已锁定）" : "清理键盘模式"
+
+        if let state = latestState {
+            updateStatusButton(state)
+        }
+
+        if newState.isActive {
+            let hud: KeyboardCleaningHUDController
+            if let existing = keyboardCleaningHUDController {
+                hud = existing
+            } else {
+                let created = KeyboardCleaningHUDController(onExitRequested: { [weak self] in
+                    self?.keyboardCleaningController.stop()
+                })
+                keyboardCleaningHUDController = created
+                hud = created
+            }
+
+            if !wasActive {
+                hud.present(state: newState)
+                DispatchQueue.main.async { [weak self] in
+                    self?.keyboardCleaningController.refreshSecureInputStatus()
+                }
+            } else {
+                hud.update(state: newState)
             }
         } else {
-            refreshState()
+            keyboardCleaningHUDController?.dismiss()
         }
     }
 
-    @objc private func toggleAutoRestoreOnUnplug() {
-        autoRestoreOnUnplug.toggle()
-        refreshState()
+    private func presentAccessibilityPermissionAlert() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "需要授予「辅助功能」权限"
+        alert.informativeText = "清理键盘模式需要系统「辅助功能」权限来临时拦截按键（仅在清理期间生效，不会记录任何按键内容）。\n\n点击「打开系统设置」后，在「隐私与安全性 → 辅助功能」中勾选 LidAwake，然后再次点击「清理键盘模式」即可。"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "取消")
+        if alert.runModal() == .alertFirstButtonReturn {
+            _ = keyboardCleaningController.isAccessibilityTrusted(prompt: true)
+            LiveKeyboardBlockerBackend.openAccessibilitySettings()
+        }
+    }
+
+    @objc private func toggleInputSourceGuard() {
+        inputSourceGuardController.setEnabled(!inputSourceGuardState.isEnabled)
+    }
+
+    @objc private func restoreLastNonASCIIInputSource() {
+        _ = inputSourceGuardController.restoreLastNonASCIIManually()
+    }
+
+    private func applyInputSourceGuardState(_ newState: InputSourceGuardUIState) {
+        inputSourceGuardState = newState
+        inputSourceGuardToggleItem.state = newState.isEnabled ? .on : .off
+
+        let currentName = newState.currentSource?.localizedName ?? "未知"
+        if newState.secureInputActive {
+            let ownerDesc: String
+            if let name = newState.secureInputOwnerName, !name.isEmpty {
+                ownerDesc = "（占用：\(name)）"
+            } else if let pid = newState.secureInputOwnerPID {
+                ownerDesc = "（占用 PID \(pid)）"
+            } else {
+                ownerDesc = "（密码框）"
+            }
+            if newState.isEnabled, let target = newState.pendingRestoreSource {
+                inputSourceGuardStatusItem.title = "⚠️ 安全输入锁定中\(ownerDesc) · 离开后切回\(target.localizedName)"
+            } else {
+                inputSourceGuardStatusItem.title = "⚠️ 安全输入锁定中\(ownerDesc)"
+            }
+        } else if !newState.isEnabled {
+            inputSourceGuardStatusItem.title = "当前：\(currentName)（自动切回已关闭）"
+        } else if newState.restoreCount > 0 {
+            inputSourceGuardStatusItem.title = "当前：\(currentName) · 已自动切回 \(newState.restoreCount) 次"
+        } else {
+            inputSourceGuardStatusItem.title = "当前：\(currentName) · 平时手动切 ABC 不干预"
+        }
+
+        if newState.secureInputActive {
+            inputSourceGuardRestoreNowItem.title = "安全输入锁定中（暂不可切换）"
+            inputSourceGuardRestoreNowItem.isEnabled = false
+        } else if let target = newState.lastNonASCIISource, newState.currentSource?.isASCIICapable == true {
+            inputSourceGuardRestoreNowItem.title = "立即切回 \(target.localizedName)"
+            inputSourceGuardRestoreNowItem.isEnabled = true
+        } else if let current = newState.currentSource, !current.isASCIICapable {
+            inputSourceGuardRestoreNowItem.title = "当前已是 \(current.localizedName)"
+            inputSourceGuardRestoreNowItem.isEnabled = false
+        } else {
+            inputSourceGuardRestoreNowItem.title = "立即切回最近中文输入法（暂无记录）"
+            inputSourceGuardRestoreNowItem.isEnabled = false
+        }
+    }
+
+    @objc private func toggleAutoLowPower() {
+        engineQueue.async { [weak self] in
+            self?.controller?.updatePreferences { $0.autoLowPower.toggle() }
+        }
+    }
+
+    @objc private func toggleCriticalThermalProtect() {
+        engineQueue.async { [weak self] in
+            self?.controller?.updatePreferences { $0.protectOnCriticalThermal.toggle() }
+        }
+    }
+
+    @objc private func toggleLowBatteryProtect() {
+        engineQueue.async { [weak self] in
+            self?.controller?.updatePreferences { $0.protectOnLowBattery.toggle() }
+        }
     }
 
     @objc private func toggleLaunchAtLogin() {
@@ -526,36 +1029,99 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } catch {
             showAlert(title: "设置登录自启失败", message: error.localizedDescription)
         }
-        refreshState()
+        let nowEnabled = LaunchAgentManager.isEnabled()
+        lastLaunchAtLoginState = nowEnabled
+        launchAtLoginItem.state = nowEnabled ? .on : .off
     }
 
-    @objc private func configureNoPasswd() {
-        if PowerManager.isNoPasswdConfigured() {
-            let alert = NSAlert()
-            alert.messageText = "移除免密切换配置？"
-            alert.informativeText = "移除后将删除 \(PowerManager.sudoersPath)，以后每次切换休眠状态需要输入管理员密码。"
-            alert.addButton(withTitle: "移除")
-            alert.addButton(withTitle: "取消")
-            if alert.runModal() == .alertFirstButtonReturn {
-                switch PowerManager.removeNoPasswdRule() {
+    @objc private func installOrUpgradeSudoers() {
+        guard beginInteractiveAction() else { return }
+        interactiveQueue.async { [weak self] in
+            guard let self else { return }
+            defer { self.endInteractiveAction() }
+            let result = SudoersInspector.installManagedRule()
+            self.engineQueue.async { [weak self] in
+                self?.controller?.refresh(includeCustomPmset: true)
+            }
+            DispatchQueue.main.async {
+                switch result {
                 case .success:
-                    refreshState()
+                    self.showAlert(
+                        title: "免密切换已就绪",
+                        message: "已写入 6 条最小权限规则到 \(SudoersInspector.managedPath)（仅放行 disablesleep 0/1 与 -b/-c lowpowermode 0/1），之后切换与合盖自动低功耗均免输密码。"
+                    )
                 case .failure(let err):
                     if case .cancelled = err { return }
-                    showAlert(title: "移除失败", message: err.localizedDescription)
+                    self.showAlert(title: "配置免密失败", message: err.localizedDescription)
                 }
             }
-        } else {
-            switch PowerManager.installNoPasswdRule() {
-            case .success:
-                refreshState()
-                showAlert(
-                    title: "免密切换已启用",
-                    message: "已写入最小权限规则到 \(PowerManager.sudoersPath)（仅放行 pmset -a disablesleep 0/1）。现在点一下即可秒切，且支持拔电/定时自动恢复休眠。"
-                )
-            case .failure(let err):
-                if case .cancelled = err { return }
-                showAlert(title: "配置免密失败", message: err.localizedDescription)
+        }
+    }
+
+    @objc private func removeSudoers() {
+        guard latestState?.canRemoveSudoers == true else {
+            showAlert(title: "无法移除免密规则", message: "请先切回正常模式并完成系统设置恢复，再移除免密规则。")
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "移除一键免密规则？"
+        alert.informativeText = "移除后将删除 \(SudoersInspector.managedPath)，以后切换咖啡因模式与合盖自动低功耗需要手动输入管理员密码。"
+        alert.addButton(withTitle: "移除")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        guard beginInteractiveAction() else { return }
+        interactiveQueue.async { [weak self] in
+            guard let self else { return }
+            defer { self.endInteractiveAction() }
+            // Re-validate atomically on engineQueue right before deleting sudoers (prevents TOCTOU)
+            let allowed: Bool = self.engineQueue.sync {
+                self.controller?.beginSudoersRemoval() ?? false
+            }
+            guard allowed else {
+                DispatchQueue.main.async {
+                    self.showAlert(title: "无法移除免密规则", message: "当前状态已变化，请先切回正常模式并完成系统设置恢复后再移除。")
+                }
+                return
+            }
+
+            let result = SudoersInspector.removeManagedRule()
+            self.engineQueue.async { [weak self] in
+                self?.controller?.endSudoersRemoval()
+                self?.controller?.refresh(includeCustomPmset: false)
+            }
+            DispatchQueue.main.async {
+                if case .failure(let err) = result {
+                    if case .cancelled = err { return }
+                    self.showAlert(title: "移除失败", message: err.localizedDescription)
+                }
+            }
+        }
+    }
+
+    @objc private func toggleWifiAndBattery() {
+        guard !isTogglingTrayItems else { return }
+        isTogglingTrayItems = true
+        let service = trayItemsService
+        toolsQueue.async { [weak self] in
+            let targetHidden = !service.isWifiAndBatteryHidden()
+            let result: Result<Void, Error>
+            do {
+                try service.setWifiAndBatteryHidden(targetHidden)
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isTogglingTrayItems = false
+                self.refreshMenuBarToolsUI()
+                if case .failure(let error) = result {
+                    self.showAlert(
+                        title: targetHidden ? "隐藏系统 Wi-Fi 与电池失败" : "复原系统 Wi-Fi 与电池失败",
+                        message: error.localizedDescription
+                    )
+                }
             }
         }
     }
@@ -563,7 +1129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func selectSpacingPreset(_ sender: NSMenuItem) {
         guard let preset = SystemMenuBarSpacingPreset(rawValue: sender.tag) else { return }
         let service = spacingService
-        DispatchQueue.global(qos: .userInitiated).async {
+        toolsQueue.async { [weak self] in
             let result: Result<SystemMenuBarSpacing, Error>
             do {
                 result = .success(try service.apply(preset.value))
@@ -572,7 +1138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.updateSpacingMenuItems()
+                self.refreshMenuBarToolsUI()
                 if case .failure(let error) = result {
                     self.showAlert(title: "调整菜单栏间距失败", message: error.localizedDescription)
                 }
@@ -588,7 +1154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let controller = MenuBarSpacingWindowController(
             service: spacingService,
             onApplied: { [weak self] in
-                self?.updateSpacingMenuItems()
+                self?.refreshMenuBarToolsUI()
             },
             onClosed: { [weak self] in
                 self?.spacingWindowController = nil
@@ -598,12 +1164,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         controller.present()
     }
 
-    @objc private func manualRefresh() {
-        refreshState()
+    @objc private func showUsageGuide() {
+        showAlert(
+            title: "LidAwake 极简使用说明",
+            message: """
+            【只有 2 种模式】
+            • 月亮（正常模式）：系统默认，合盖就睡。
+            • 咖啡杯（咖啡因模式）：
+              - 开盖时：不休眠、保持满血正常用（放桌面想黑屏可点「立即熄屏」，摸触控板即亮）。
+              - 合盖时：无论插电还是用电池，自动进入「不亮屏 + 不休眠 + 低功耗」跑任意后台；重新开盖瞬间自动恢复满血。
+
+            【快捷按钮】
+            • 定时咖啡因：保持 1/2/4/8 小时，到点自动切回正常模式。
+            • 立即熄屏：开盖放桌面时点一下黑屏省电，摸触控板或按任意键即亮。
+            • 低电量模式：直接切换当前电源（电池或插电）对应的 macOS 系统低电量模式，与系统设置双向同步。
+            • 清理键盘模式：临时屏蔽键盘与顶部功能键，仅保留触控板可用，擦完后用触控板点悬浮条按钮或菜单栏一键恢复（首次使用需授予「辅助功能」权限）。
+            • 输入法保护：在密码框或锁屏触发系统强制切到 ABC 且未自动切回时，离开后立即自动恢复原输入法；平时手动切 ABC 绝不干预。
+
+            【安全底线】
+            拔电不会中断咖啡因模式；仅在危急过热或电池 ≤ 20% 时才会自动保护休眠。
+
+            【免密设置（只需 1 次）】
+            点「设置与保护 → 免密切换权限」升级 6 条最小权限规则，之后全自动免输密码。
+            """
+        )
     }
 
     @objc private func quitApp() {
         NSApplication.shared.terminate(nil)
+    }
+
+    private func handleActionError(_ result: Result<Void, PowerEngineError>, title: String) {
+        if case .failure(let err) = result {
+            if case .cancelled = err { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.showAlert(title: title, message: err.localizedDescription)
+            }
+        }
     }
 
     private func showAlert(title: String, message: String) {
@@ -621,8 +1218,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 @main
 enum LidAwakeMain {
     private static var delegate: AppDelegate?
+    private static let instanceGuard = SingleInstanceGuard()
 
     static func main() {
+        guard instanceGuard.acquire() else {
+            exit(0)
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let appDelegate = AppDelegate()
