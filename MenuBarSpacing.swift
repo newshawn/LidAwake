@@ -125,10 +125,6 @@ struct MenuBarSpacingService {
         try store.refreshMenuBar()
         return store.read()
     }
-
-    func resetToDefault() throws -> SystemMenuBarSpacing {
-        try apply(.systemDefault)
-    }
 }
 
 struct CFMenuBarSpacingStore: MenuBarSpacingStore {

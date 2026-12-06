@@ -242,8 +242,11 @@ final class SessionController {
             storage.saveLedger(ledger)
         }
 
-        // If lid is currently open and we aren't waiting for thermal cooldown, restore any leftover lid-closed LPM
-        if snapshot.clamshellClosed == .no && !ledger.pendingCooldownLowPowerRestore {
+        // If we are not supposed to hold LPM (normal mode, open lid, or autoLowPower off) and not waiting for cooldown,
+        // restore any leftover app-owned or pending-restore LPM immediately on cold start.
+        let shouldHoldLowPower = ledger.pendingCooldownLowPowerRestore
+            || (ledger.mode == .caffeine && snapshot.clamshellClosed == .yes && preferences.autoLowPower)
+        if !shouldHoldLowPower {
             if ledger.batteryLowPower.ownedByApp || ledger.batteryLowPower.pendingRestore
                 || ledger.acLowPower.ownedByApp || ledger.acLowPower.pendingRestore {
                 _ = restoreManagedLowPowerModes(allowInteractivePrompt: false)
@@ -254,12 +257,16 @@ final class SessionController {
         if ledger.protectionLocked {
             if ledger.sleepDisabled.ownedByApp || ledger.sleepDisabled.pendingRestore || snapshot.sleepDisabled == .yes {
                 let clearRes = clearOwnedSleepDisabled(allowInteractivePrompt: false, forceIfExternal: true)
+                storage.saveLedger(ledger)
                 if case .success = clearRes {
                     retryPendingEmergencySleepIfNeeded()
                 }
             } else if ledger.pendingEmergencySleep && snapshot.sleepDisabled == .no {
                 retryPendingEmergencySleepIfNeeded()
             }
+        } else if ledger.mode == .normal && (ledger.sleepDisabled.ownedByApp || ledger.sleepDisabled.pendingRestore) {
+            _ = clearOwnedSleepDisabled(allowInteractivePrompt: false, forceIfExternal: true)
+            storage.saveLedger(ledger)
         } else if let deadline = ledger.deadlineEpoch, backend.nowDate().timeIntervalSince1970 >= deadline {
             handleDeadlineExpired()
         }
@@ -330,13 +337,13 @@ final class SessionController {
                 ledger.cooldownStartedEpoch = nil
                 ledger.pendingEmergencySleep = false
             }
-            let hasUnexpiredTimer: Bool = {
-                let expiredByMono = monotonicDeadline.map { backend.monotonicUptime() >= $0 } ?? false
-                let expiredByWall = ledger.deadlineEpoch.map { backend.nowDate().timeIntervalSince1970 >= $0 } ?? false
-                return (monotonicDeadline != nil || ledger.deadlineEpoch != nil) && !expiredByMono && !expiredByWall
-            }()
+            let hasUnexpiredTimer = (monotonicDeadline != nil || ledger.deadlineEpoch != nil) && !isCurrentDeadlineExpired()
             if !preserveExistingTimerIfActive || durationSeconds != nil || !hasUnexpiredTimer {
                 updateDeadline(durationSeconds: durationSeconds)
+            }
+            if !isCurrentDeadlineExpired() {
+                ledger.sleepDisabled.pendingRestore = false
+                ledger.pendingEmergencySleep = false
             }
             if snapshot.clamshellClosed == .yes && preferences.autoLowPower {
                 _ = ensureLowPowerForCurrentSource(allowInteractivePrompt: allowInteractivePrompt)
@@ -367,6 +374,8 @@ final class SessionController {
                 lastVerifiedValue: preauthorizedSleepDisabledOn ? true : nil,
                 pendingRestore: false
             )
+        } else {
+            ledger.sleepDisabled.pendingRestore = false
         }
         storage.saveLedger(ledger)
 
@@ -428,8 +437,16 @@ final class SessionController {
         refreshSnapshot(includeCustomPmset: true)
 
         if ledger.sleepDisabled.ownedByApp || ledger.sleepDisabled.pendingRestore || snapshot.sleepDisabled == .yes {
+            let wasPendingRestore = ledger.sleepDisabled.pendingRestore
             let clearRes = clearOwnedSleepDisabled(allowInteractivePrompt: allowInteractivePrompt, forceIfExternal: true)
             if case .failure(let err) = clearRes {
+                // If we remain in active unexpired caffeine (e.g., user cancelled stop or sudoers missing),
+                // do not poison sleepDisabled.pendingRestore or tick() will silently kill SleepDisabled mid-session.
+                if ledger.mode == .caffeine && !isCurrentDeadlineExpired() {
+                    ledger.sleepDisabled.pendingRestore = wasPendingRestore
+                } else if ledger.mode == .normal && !ledger.sleepDisabled.ownedByApp && !wasPendingRestore && err == .cancelled {
+                    ledger.sleepDisabled.pendingRestore = false
+                }
                 storage.saveLedger(ledger)
                 emitState()
                 return .failure(err)
@@ -894,9 +911,7 @@ final class SessionController {
         var attemptedSleepDisabledClearThisTick = false
 
         if ledger.mode == .caffeine {
-            let expiredByMono = monotonicDeadline.map { backend.monotonicUptime() >= $0 } ?? false
-            let expiredByWall = ledger.deadlineEpoch.map { backend.nowDate().timeIntervalSince1970 >= $0 } ?? false
-            if expiredByMono || expiredByWall {
+            if isCurrentDeadlineExpired() {
                 attemptedSleepDisabledClearThisTick = true
                 handleDeadlineExpired()
             } else {
@@ -904,7 +919,9 @@ final class SessionController {
             }
         }
 
-        if !attemptedSleepDisabledClearThisTick && (ledger.sleepDisabled.pendingRestore || (ledger.protectionLocked && snapshot.sleepDisabled == .yes)) {
+        let canAutoClearSleepDisabled = (ledger.mode != .caffeine || isCurrentDeadlineExpired())
+        if !attemptedSleepDisabledClearThisTick && canAutoClearSleepDisabled
+            && (ledger.sleepDisabled.pendingRestore || (ledger.protectionLocked && snapshot.sleepDisabled == .yes)) {
             let clearRes = clearOwnedSleepDisabled(allowInteractivePrompt: false, forceIfExternal: true)
             if case .success = clearRes {
                 retryPendingEmergencySleepIfNeeded()
@@ -936,7 +953,8 @@ final class SessionController {
 
         let shouldHoldLowPower = ledger.pendingCooldownLowPowerRestore
             || (ledger.mode == .caffeine && snapshot.clamshellClosed == .yes && preferences.autoLowPower)
-        if !shouldHoldLowPower && (ledger.batteryLowPower.pendingRestore || ledger.acLowPower.pendingRestore) {
+        if !shouldHoldLowPower && (ledger.batteryLowPower.ownedByApp || ledger.batteryLowPower.pendingRestore
+            || ledger.acLowPower.ownedByApp || ledger.acLowPower.pendingRestore) {
             _ = restoreManagedLowPowerModes(allowInteractivePrompt: false)
         }
 
@@ -954,9 +972,7 @@ final class SessionController {
         }
 
         // Do not heal if timed session already expired
-        let expiredByMono = monotonicDeadline.map { backend.monotonicUptime() >= $0 } ?? false
-        let expiredByWall = ledger.deadlineEpoch.map { backend.nowDate().timeIntervalSince1970 >= $0 } ?? false
-        if expiredByMono || expiredByWall {
+        if isCurrentDeadlineExpired() {
             handleDeadlineExpired()
             return
         }
@@ -1160,6 +1176,10 @@ final class SessionController {
                 return .success(())
             }
             if ledger.batteryLowPower.ownedByApp && ledger.batteryLowPower.lastVerifiedValue == true && orig == true {
+                if ledger.batteryLowPower.pendingRestore {
+                    ledger.batteryLowPower.pendingRestore = false
+                    storage.saveLedger(ledger)
+                }
                 return .success(())
             }
             if !ledger.batteryLowPower.ownedByApp {
@@ -1176,6 +1196,7 @@ final class SessionController {
             switch res {
             case .success:
                 ledger.batteryLowPower.lastVerifiedValue = true
+                ledger.batteryLowPower.pendingRestore = false
                 var cfg = snapshot.customConfig ?? PmsetCustomConfig()
                 cfg.batteryLowPowerMode = true
                 snapshot.customConfig = cfg
@@ -1186,6 +1207,7 @@ final class SessionController {
                     let actual = snapshot.customConfig?.batteryLowPowerMode
                     if actual == true {
                         ledger.batteryLowPower.lastVerifiedValue = true
+                        ledger.batteryLowPower.pendingRestore = false
                         storage.saveLedger(ledger)
                     } else if actual == nil {
                         ledger.batteryLowPower.pendingRestore = true
@@ -1207,6 +1229,10 @@ final class SessionController {
                 return .success(())
             }
             if ledger.acLowPower.ownedByApp && ledger.acLowPower.lastVerifiedValue == true && orig == true {
+                if ledger.acLowPower.pendingRestore {
+                    ledger.acLowPower.pendingRestore = false
+                    storage.saveLedger(ledger)
+                }
                 return .success(())
             }
             if !ledger.acLowPower.ownedByApp {
@@ -1223,6 +1249,7 @@ final class SessionController {
             switch res {
             case .success:
                 ledger.acLowPower.lastVerifiedValue = true
+                ledger.acLowPower.pendingRestore = false
                 var cfg = snapshot.customConfig ?? PmsetCustomConfig()
                 cfg.acLowPowerMode = true
                 snapshot.customConfig = cfg
@@ -1233,6 +1260,7 @@ final class SessionController {
                     let actual = snapshot.customConfig?.acLowPowerMode
                     if actual == true {
                         ledger.acLowPower.lastVerifiedValue = true
+                        ledger.acLowPower.pendingRestore = false
                         storage.saveLedger(ledger)
                     } else if actual == nil {
                         ledger.acLowPower.pendingRestore = true
@@ -1362,6 +1390,12 @@ final class SessionController {
             ledger.sleepDisabled.pendingRestore = true
             return .failure(err)
         }
+    }
+
+    private func isCurrentDeadlineExpired() -> Bool {
+        let expiredByMono = monotonicDeadline.map { backend.monotonicUptime() >= $0 } ?? false
+        let expiredByWall = ledger.deadlineEpoch.map { backend.nowDate().timeIntervalSince1970 >= $0 } ?? false
+        return expiredByMono || expiredByWall
     }
 
     private func updateDeadline(durationSeconds: TimeInterval?) {

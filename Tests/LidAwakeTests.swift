@@ -1720,6 +1720,700 @@ runTest("InputSourceGuard: restores after lock/sleep session, respects toggle OF
     check(backend.current == MockInputSourceGuardBackend.abc && ctrl.state.pendingRestoreSource == nil, "Missing target source must clear cleanly")
 }
 
+// MARK: - 6. Deterministic Fixed-Seed State-Machine Fuzz Suite
+
+struct SplitMix64 {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        self.state = seed
+    }
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9e3779b97f4a7c15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9
+        z = (z ^ (z >> 27)) &* 0x94d049bb133111eb
+        return z ^ (z >> 31)
+    }
+
+    mutating func nextInt(_ upperBound: Int) -> Int {
+        precondition(upperBound > 0)
+        return Int(next() % UInt64(upperBound))
+    }
+
+    mutating func nextBool(probabilityPercent: Int = 50) -> Bool {
+        nextInt(100) < probabilityPercent
+    }
+}
+
+final class JSONRoundTripLedgerStorage: LedgerStorage {
+    var ledgerData: Data?
+    var prefsData: Data?
+    var saveCount = 0
+
+    func loadLedger() -> SessionLedger? {
+        guard let ledgerData else { return nil }
+        return try? JSONDecoder().decode(SessionLedger.self, from: ledgerData)
+    }
+
+    func saveLedger(_ ledger: SessionLedger) {
+        saveCount += 1
+        ledgerData = try? JSONEncoder().encode(ledger)
+    }
+
+    func loadPreferences() -> LidAwakePreferences? {
+        guard let prefsData else { return nil }
+        return try? JSONDecoder().decode(LidAwakePreferences.self, from: prefsData)
+    }
+
+    func savePreferences(_ prefs: LidAwakePreferences) {
+        prefsData = try? JSONEncoder().encode(prefs)
+    }
+}
+
+runTest("Fuzz: 10,000-step fixed-seed SessionController/PowerEngine state-machine invariants") {
+    var rng = SplitMix64(seed: 0x51D_A11A_CAFE_2026)
+    let backend = MockPowerBackend()
+    let storage = JSONRoundTripLedgerStorage()
+    var ctrl = SessionController(backend: backend, storage: storage)
+
+    // Shadow model of the user's true LPM preferences (independent of app-owned closed-lid LPM)
+    var expectedUserBatteryLPM = false
+    var expectedUserACLPM = false
+    var externalSleepDisabledSetByOtherApp = false
+
+    func syncActiveLPMFromCustom() {
+        let cfg = backend.snapshot.customConfig ?? PmsetCustomConfig(batteryLowPowerMode: false, acLowPowerMode: false)
+        switch backend.snapshot.powerSource {
+        case .battery:
+            backend.snapshot.activeLowPowerMode = cfg.batteryLowPowerMode ?? false
+        case .ac:
+            backend.snapshot.activeLowPowerMode = cfg.acLowPowerMode ?? false
+        case .ups, .unknown:
+            break
+        }
+    }
+
+    var fuzzFailures = 0
+    func fuzzCheck(_ condition: Bool, _ msg: String) {
+        if !condition {
+            fuzzFailures += 1
+            if fuzzFailures <= 15 {
+                check(false, msg)
+            }
+        }
+    }
+
+    func verifyStepInvariants(step: Int, action: String) {
+        let ui = ctrl.currentUIState()
+
+        // 1. canRemoveSudoers must ALWAYS be false when in caffeine or any restore is pending
+        if ctrl.ledger.mode == .caffeine || ctrl.ledger.hasAnyPendingRestore {
+            fuzzCheck(!ui.canRemoveSudoers, "step \(step) (\(action)): canRemoveSudoers must be false while active/pending")
+        }
+
+        // 2. If user's original baseline LPM is true, LidAwake must NEVER turn it off
+        if expectedUserBatteryLPM {
+            fuzzCheck(
+                backend.snapshot.customConfig?.batteryLowPowerMode == true,
+                "step \(step) (\(action)): user's original Battery LPM=true was clobbered to false!"
+            )
+        }
+        if expectedUserACLPM {
+            fuzzCheck(
+                backend.snapshot.customConfig?.acLowPowerMode == true,
+                "step \(step) (\(action)): user's original AC LPM=true was clobbered to false!"
+            )
+        }
+
+        // 3. Active unexpired caffeine mode must NEVER carry a stale sleepDisabled.pendingRestore=true
+        if ctrl.ledger.mode == .caffeine {
+            let expiredByWall = ctrl.ledger.deadlineEpoch.map { backend.nowDate().timeIntervalSince1970 >= $0 } ?? false
+            if !expiredByWall {
+                fuzzCheck(
+                    !ctrl.ledger.sleepDisabled.pendingRestore,
+                    "step \(step) (\(action)): active unexpired caffeine has stale sleepDisabled.pendingRestore=true"
+                )
+            }
+        }
+
+        // 4. In Normal mode with no pending restore and no external SleepDisabled, SleepDisabled MUST be .no
+        if ctrl.ledger.mode == .normal
+            && !ctrl.ledger.sleepDisabled.ownedByApp
+            && !ctrl.ledger.sleepDisabled.pendingRestore
+            && !externalSleepDisabledSetByOtherApp {
+            fuzzCheck(
+                backend.snapshot.sleepDisabled == .no,
+                "step \(step) (\(action)): Normal mode without pendingRestore/external has orphaned SleepDisabled=\(backend.snapshot.sleepDisabled)"
+            )
+        }
+
+        // 5. In Normal mode with no app-owned/pending LPM and no cooldown hold, hardware LPM MUST match user's baseline
+        if ctrl.ledger.mode == .normal
+            && !ctrl.ledger.pendingCooldownLowPowerRestore
+            && !ctrl.ledger.batteryLowPower.ownedByApp
+            && !ctrl.ledger.batteryLowPower.pendingRestore {
+            fuzzCheck(
+                backend.snapshot.customConfig?.batteryLowPowerMode == expectedUserBatteryLPM,
+                "step \(step) (\(action)): Battery LPM mismatch in clean normal mode (actual=\(String(describing: backend.snapshot.customConfig?.batteryLowPowerMode)), expected=\(expectedUserBatteryLPM))"
+            )
+        }
+        if ctrl.ledger.mode == .normal
+            && !ctrl.ledger.pendingCooldownLowPowerRestore
+            && !ctrl.ledger.acLowPower.ownedByApp
+            && !ctrl.ledger.acLowPower.pendingRestore {
+            fuzzCheck(
+                backend.snapshot.customConfig?.acLowPowerMode == expectedUserACLPM,
+                "step \(step) (\(action)): AC LPM mismatch in clean normal mode (actual=\(String(describing: backend.snapshot.customConfig?.acLowPowerMode)), expected=\(expectedUserACLPM))"
+            )
+        }
+    }
+
+    func verifyFullNormalSteadyState(step: Int, reason: String) {
+        // Clear any transient faults & hazards, bring to clean Normal steady state, and assert ALL invariants
+        backend.failingCommands.removeAll()
+        backend.applyHardwareBeforeFailure.removeAll()
+        backend.snapshot.thermalPressure = .nominal
+        backend.snapshot.batteryPercent = 80
+        externalSleepDisabledSetByOtherApp = false
+
+        let stopRes = ctrl.stopToNormal(allowInteractivePrompt: false)
+        fuzzCheck((try? stopRes.get()) != nil, "step \(step) (\(reason)): stopToNormal failed with no faults: \(stopRes)")
+
+        fuzzCheck(ctrl.ledger.mode == .normal, "step \(step) (\(reason)): expected normal mode")
+        fuzzCheck(backend.snapshot.sleepDisabled == .no, "step \(step) (\(reason)): SleepDisabled MUST be .no in Normal steady state")
+        fuzzCheck(!ctrl.ledger.sleepDisabled.ownedByApp && !ctrl.ledger.sleepDisabled.pendingRestore, "step \(step) (\(reason)): dangling sleepDisabled ledger record")
+        fuzzCheck(!ctrl.ledger.batteryLowPower.ownedByApp && !ctrl.ledger.batteryLowPower.pendingRestore, "step \(step) (\(reason)): dangling batteryLowPower ledger record")
+        fuzzCheck(!ctrl.ledger.acLowPower.ownedByApp && !ctrl.ledger.acLowPower.pendingRestore, "step \(step) (\(reason)): dangling acLowPower ledger record")
+        fuzzCheck(!ctrl.ledger.pendingCooldownLowPowerRestore, "step \(step) (\(reason)): dangling cooldown LPM hold")
+        fuzzCheck(!ctrl.ledger.pendingEmergencySleep, "step \(step) (\(reason)): dangling pendingEmergencySleep")
+        fuzzCheck(
+            backend.snapshot.customConfig?.batteryLowPowerMode == expectedUserBatteryLPM,
+            "step \(step) (\(reason)): Battery LPM not restored to user baseline \(expectedUserBatteryLPM) (actual=\(String(describing: backend.snapshot.customConfig?.batteryLowPowerMode)))"
+        )
+        fuzzCheck(
+            backend.snapshot.customConfig?.acLowPowerMode == expectedUserACLPM,
+            "step \(step) (\(reason)): AC LPM not restored to user baseline \(expectedUserACLPM) (actual=\(String(describing: backend.snapshot.customConfig?.acLowPowerMode)))"
+        )
+    }
+
+    var crashRecoveryCount = 0
+    var normalSteadyChecks = 0
+
+    for step in 1...10_000 {
+        let op = rng.nextInt(100)
+        var actionName = ""
+
+        if op < 10 {
+            // Lid open/close transition
+            backend.snapshot.clamshellClosed = rng.nextBool() ? .yes : .no
+            actionName = "lid(\(backend.snapshot.clamshellClosed))"
+            ctrl.handleRootDomainChanged()
+        } else if op < 20 {
+            // Power source AC/battery transition + battery %
+            backend.snapshot.powerSource = rng.nextBool() ? .ac : .battery
+            backend.snapshot.isCharging = (backend.snapshot.powerSource == .ac)
+            syncActiveLPMFromCustom()
+            actionName = "powerSource(\(backend.snapshot.powerSource))"
+            ctrl.handlePowerSourceChanged()
+        } else if op < 30 {
+            // startCaffeine (indefinite or timed)
+            let timed = rng.nextBool()
+            let duration: TimeInterval? = timed ? TimeInterval([30, 120, 600, 1800][rng.nextInt(4)]) : nil
+            let preserve = rng.nextBool()
+            actionName = "startCaffeine(dur=\(String(describing: duration)),preserve=\(preserve))"
+            let res = ctrl.startCaffeine(durationSeconds: duration, preserveExistingTimerIfActive: preserve, allowInteractivePrompt: false)
+            if case .success = res {
+                externalSleepDisabledSetByOtherApp = false
+            }
+        } else if op < 38 {
+            // stopToNormal (cancelCaffeine)
+            actionName = "stopToNormal"
+            let res = ctrl.stopToNormal(allowInteractivePrompt: false)
+            if case .success = res {
+                externalSleepDisabledSetByOtherApp = false
+            }
+        } else if op < 48 {
+            // Advance clock & tick() (may expire countdown or finish cooldown)
+            let dt = TimeInterval([1, 5, 10, 60, 305, 900][rng.nextInt(6)])
+            backend.currentDate = backend.currentDate.addingTimeInterval(dt)
+            backend.currentUptime += dt
+            actionName = "tick(+\(Int(dt))s)"
+            ctrl.tick()
+            if backend.snapshot.sleepDisabled == .no {
+                externalSleepDisabledSetByOtherApp = false
+            }
+        } else if op < 56 {
+            // Battery level drop (<= 20%, warning, or recovery)
+            let pct = [12, 18, 20, 23, 25, 50, 85][rng.nextInt(7)]
+            backend.snapshot.batteryPercent = pct
+            actionName = "battery(\(pct)%)"
+            ctrl.handlePowerSourceChanged()
+            if backend.snapshot.sleepDisabled == .no {
+                externalSleepDisabledSetByOtherApp = false
+            }
+        } else if op < 64 {
+            // Thermal pressure spike or cooldown (+ optional wake)
+            let pressures: [ThermalPressure] = [.nominal, .fair, .serious, .critical]
+            let p = pressures[rng.nextInt(pressures.count)]
+            backend.snapshot.thermalPressure = p
+            actionName = "thermal(\(p))"
+            ctrl.handleThermalChanged(p)
+            if p <= .fair && rng.nextBool(probabilityPercent: 40) {
+                ctrl.handleSystemDidWake()
+            }
+            if backend.snapshot.sleepDisabled == .no {
+                externalSleepDisabledSetByOtherApp = false
+            }
+        } else if op < 72 {
+            // User manual System Low Power Mode toggle via LidAwake
+            syncActiveLPMFromCustom()
+            let targetOn = rng.nextBool()
+            actionName = "userSetLPM(\(targetOn),\(backend.snapshot.powerSource))"
+            let res = ctrl.setSystemLowPowerMode(targetOn, allowInteractivePrompt: false)
+            if case .success = res {
+                if backend.snapshot.powerSource == .battery {
+                    expectedUserBatteryLPM = targetOn
+                } else if backend.snapshot.powerSource == .ac {
+                    expectedUserACLPM = targetOn
+                }
+            }
+        } else if op < 77 {
+            // External System Settings LPM toggle (must actually change hardware value, since a no-op 1->1 is unobservable)
+            let isBat = rng.nextBool()
+            var cfg = backend.snapshot.customConfig ?? PmsetCustomConfig(batteryLowPowerMode: false, acLowPowerMode: false)
+            let newVal: Bool
+            if isBat {
+                newVal = !(cfg.batteryLowPowerMode ?? false)
+                cfg.batteryLowPowerMode = newVal
+                expectedUserBatteryLPM = newVal
+            } else {
+                newVal = !(cfg.acLowPowerMode ?? false)
+                cfg.acLowPowerMode = newVal
+                expectedUserACLPM = newVal
+            }
+            backend.snapshot.customConfig = cfg
+            syncActiveLPMFromCustom()
+            actionName = "externalLPM(\(isBat ? "bat" : "ac")=\(newVal))"
+            ctrl.handleLowPowerStateChanged()
+        } else if op < 83 {
+            // Inject or clear command failures / permission missing / verificationMismatch
+            if rng.nextBool(probabilityPercent: 55) {
+                backend.failingCommands.removeAll()
+                backend.applyHardwareBeforeFailure.removeAll()
+                actionName = "clearFaults"
+            } else {
+                let cmd = PowerCommand.allCases[rng.nextInt(PowerCommand.allCases.count)]
+                let kind = rng.nextInt(4)
+                let err: PowerEngineError
+                switch kind {
+                case 0: err = .permissionMissing("fuzz no sudoers")
+                case 1: err = .cancelled
+                case 2: err = .commandFailed(command: cmd.rawValue, exitCode: 1, detail: "fuzz")
+                default:
+                    err = .verificationMismatch(field: cmd.rawValue, expected: "1", actual: "0")
+                    if rng.nextBool() {
+                        backend.applyHardwareBeforeFailure.insert(cmd)
+                    } else {
+                        backend.applyHardwareBeforeFailure.remove(cmd)
+                    }
+                }
+                backend.failingCommands[cmd] = err
+                actionName = "injectFault(\(cmd),\(kind))"
+            }
+        } else if op < 87 {
+            // External daemon flips SleepDisabled (e.g. UURemote reset to .no, or external tool sets .yes)
+            let toYes = rng.nextBool(probabilityPercent: 30)
+            if toYes {
+                if backend.snapshot.sleepDisabled == .no {
+                    backend.snapshot.sleepDisabled = .yes
+                    if ctrl.ledger.mode == .normal && !ctrl.ledger.sleepDisabled.ownedByApp {
+                        externalSleepDisabledSetByOtherApp = true
+                    }
+                }
+                actionName = "externalSleepDisabled(.yes)"
+            } else {
+                backend.snapshot.sleepDisabled = .no
+                externalSleepDisabledSetByOtherApp = false
+                actionName = "externalSleepDisabled(.no)"
+            }
+            ctrl.handleRootDomainChanged()
+        } else if op < 90 {
+            // Preference toggles
+            let which = rng.nextInt(3)
+            actionName = "togglePref(\(which))"
+            ctrl.updatePreferences { p in
+                switch which {
+                case 0: p.autoLowPower.toggle()
+                case 1: p.protectOnCriticalThermal.toggle()
+                default: p.protectOnLowBattery.toggle()
+                }
+            }
+        } else if op < 96 {
+            // Simulated crash + cold-start recovery from persisted SessionLedger JSON
+            crashRecoveryCount += 1
+            actionName = "crashAndRecover"
+
+            // Verify JSON round-trip fidelity of persisted ledger
+            if let data = storage.ledgerData {
+                let decoded1 = try? JSONDecoder().decode(SessionLedger.self, from: data)
+                fuzzCheck(decoded1 != nil, "step \(step): persisted SessionLedger JSON failed to decode")
+                if let d1 = decoded1 {
+                    let reencoded = try? JSONEncoder().encode(d1)
+                    let decoded2 = reencoded.flatMap { try? JSONDecoder().decode(SessionLedger.self, from: $0) }
+                    fuzzCheck(decoded2 == d1, "step \(step): SessionLedger JSON round-trip not lossless")
+                }
+            }
+
+            // Cold-start controller #1
+            ctrl = SessionController(backend: backend, storage: storage)
+            if backend.snapshot.sleepDisabled == .no {
+                externalSleepDisabledSetByOtherApp = false
+            }
+
+            // Verify cold-start immediately cleans up Normal-mode leftovers & is idempotent when no faults are active
+            if backend.failingCommands.isEmpty {
+                if ctrl.ledger.mode == .normal {
+                    if !externalSleepDisabledSetByOtherApp {
+                        fuzzCheck(
+                            backend.snapshot.sleepDisabled == .no && !ctrl.ledger.sleepDisabled.pendingRestore,
+                            "step \(step): cold-start in Normal mode failed to clear leftover SleepDisabled immediately"
+                        )
+                    }
+                    if !ctrl.ledger.pendingCooldownLowPowerRestore {
+                        fuzzCheck(
+                            !ctrl.ledger.batteryLowPower.ownedByApp && !ctrl.ledger.batteryLowPower.pendingRestore
+                                && !ctrl.ledger.acLowPower.ownedByApp && !ctrl.ledger.acLowPower.pendingRestore,
+                            "step \(step): cold-start in Normal mode left dangling app-owned/pending LPM (lid=\(backend.snapshot.clamshellClosed))"
+                        )
+                    }
+                }
+                let snapAfter1 = backend.snapshot
+                let ledgerAfter1 = ctrl.ledger
+                let cmdsBefore2 = backend.executedCommands.count
+                ctrl = SessionController(backend: backend, storage: storage)
+                fuzzCheck(
+                    ctrl.ledger.mode == ledgerAfter1.mode
+                        && ctrl.ledger.sleepDisabled == ledgerAfter1.sleepDisabled
+                        && ctrl.ledger.batteryLowPower == ledgerAfter1.batteryLowPower
+                        && ctrl.ledger.acLowPower == ledgerAfter1.acLowPower,
+                    "step \(step): cold-start recovery not idempotent (before=\(ledgerAfter1), after=\(ctrl.ledger))"
+                )
+                fuzzCheck(
+                    backend.snapshot.sleepDisabled == snapAfter1.sleepDisabled
+                        && backend.snapshot.customConfig == snapAfter1.customConfig,
+                    "step \(step): second cold-start mutated hardware state"
+                )
+                fuzzCheck(
+                    backend.executedCommands.count == cmdsBefore2,
+                    "step \(step): second cold-start issued unexpected extra commands"
+                )
+            }
+        } else {
+            // Periodic full Normal steady-state convergence check
+            normalSteadyChecks += 1
+            actionName = "steadyNormalCheck"
+            verifyFullNormalSteadyState(step: step, reason: "periodic")
+        }
+
+        verifyStepInvariants(step: step, action: actionName)
+    }
+
+    // Final convergence to Normal steady state + cold-start recovery verification
+    verifyFullNormalSteadyState(step: 10_000, reason: "final")
+    ctrl = SessionController(backend: backend, storage: storage)
+    fuzzCheck(ctrl.ledger.mode == .normal && backend.snapshot.sleepDisabled == .no, "final cold-start must remain clean Normal")
+    fuzzCheck(backend.snapshot.customConfig?.batteryLowPowerMode == expectedUserBatteryLPM, "final cold-start preserves user Battery LPM")
+    fuzzCheck(backend.snapshot.customConfig?.acLowPowerMode == expectedUserACLPM, "final cold-start preserves user AC LPM")
+
+    check(fuzzFailures == 0, "10,000-step SessionController fuzz encountered \(fuzzFailures) invariant violation(s)")
+    check(crashRecoveryCount > 200, "Fuzz exercised \(crashRecoveryCount) crash+recovery cycles")
+    check(normalSteadyChecks > 100, "Fuzz verified \(normalSteadyChecks) Normal steady-state convergences")
+}
+
+runTest("Fuzz: 3,000-step fixed-seed InputSourceGuard event-sequence invariants") {
+    var rng = SplitMix64(seed: 0x1A90_500C_E60A_2026)
+    let backend = MockInputSourceGuardBackend()
+    let store = InMemoryInputSourceGuardStore(enabled: true)
+    let ctrl = InputSourceGuardController(backend: backend, store: store, scheduleTimers: false)
+    ctrl.start()
+
+    var fuzzFailures = 0
+    func fuzzCheck(_ condition: Bool, _ msg: String) {
+        if !condition {
+            fuzzFailures += 1
+            if fuzzFailures <= 15 {
+                check(false, msg)
+            }
+        }
+    }
+
+    var lastRestoreCount = 0
+
+    func drainRetries(targetID: String) {
+        for idx in 0..<InputSourceGuardController.restoreRetryDelays.count {
+            let isFinal = (idx == InputSourceGuardController.restoreRetryDelays.count - 1)
+            ctrl.handleRestoreRetryStep(expectedTargetID: targetID, isFinalAttempt: isFinal)
+        }
+    }
+
+    for step in 1...3_000 {
+        let op = rng.nextInt(100)
+        let selectCountBefore = backend.selectCalls.count
+        let wasEnabled = ctrl.state.isEnabled
+
+        if op < 18 {
+            // Deliberate user switch to ABC (no Secure Input) -> must NEVER be overridden once settled
+            if !backend.secureInputEnabled {
+                // Ensure any previous restore flow is settled first if we want to test pure deliberate switch
+                let wasPending = (ctrl.state.pendingRestoreSource != nil)
+                backend.nowUptime += 2.0
+                backend.current = MockInputSourceGuardBackend.abc
+                backend.onInputSourceChanged?()
+                backend.nowUptime += 2.0
+                ctrl.handlePollTick()
+                if !wasPending {
+                    fuzzCheck(
+                        backend.selectCalls.count == selectCountBefore && backend.current == MockInputSourceGuardBackend.abc,
+                        "step \(step): deliberate switch to ABC was unexpectedly overridden!"
+                    )
+                }
+            }
+        } else if op < 34 {
+            // User switches to WeType or Pinyin
+            let target = rng.nextBool() ? MockInputSourceGuardBackend.wetype : MockInputSourceGuardBackend.pinyin
+            backend.nowUptime += 0.5
+            backend.current = target
+            backend.onInputSourceChanged?()
+        } else if op < 52 {
+            // Password field enter/exit (random event order, including multi-password or immediate lock)
+            if !backend.secureInputEnabled {
+                let orderABCFirst = rng.nextBool()
+                let prevSource = backend.current
+                if orderABCFirst {
+                    backend.current = MockInputSourceGuardBackend.abc
+                    backend.onInputSourceChanged?()
+                    backend.nowUptime += 0.2
+                    backend.secureInputEnabled = true
+                    ctrl.handlePollTick()
+                } else {
+                    backend.secureInputEnabled = true
+                    backend.current = MockInputSourceGuardBackend.abc
+                    backend.onInputSourceChanged?()
+                }
+                // Never select while Secure Input is active
+                fuzzCheck(
+                    backend.selectCalls.count == selectCountBefore,
+                    "step \(step): selectInputSource called while Secure Input active"
+                )
+                if wasEnabled && !prevSource.isASCIICapable {
+                    fuzzCheck(
+                        ctrl.state.pendingRestoreSource != nil,
+                        "step \(step): entering Secure Input from \(prevSource.id) failed to arm pendingRestoreSource"
+                    )
+                }
+            } else {
+                backend.nowUptime += 0.5
+                backend.secureInputEnabled = false
+                if rng.nextBool(probabilityPercent: 25) {
+                    backend.dropNextSelectCount = 1
+                }
+                let expectedTarget = ctrl.state.pendingRestoreSource
+                ctrl.handlePollTick()
+                if let target = expectedTarget, wasEnabled {
+                    drainRetries(targetID: target.id)
+                    fuzzCheck(
+                        !backend.current.isASCIICapable,
+                        "step \(step): exiting Secure Input left user stuck on ABC instead of restoring \(target.id) (pending=\(String(describing: ctrl.state.pendingRestoreSource)))"
+                    )
+                    fuzzCheck(
+                        ctrl.state.pendingRestoreSource == nil,
+                        "step \(step): pendingRestoreSource was not cleared after restore retries"
+                    )
+                }
+            }
+        } else if op < 68 {
+            // Screen lock / unlock cycle (may occur while on WeType, ABC, OR inside Secure Input!)
+            let wasOnNonASCII = !backend.current.isASCIICapable
+            let preLockTarget = wasOnNonASCII ? backend.current : ctrl.state.pendingRestoreSource
+            backend.onSessionWillResign?()
+            // During lock screen, macOS forces ABC and may release Secure Input by the time unlock finishes
+            backend.current = MockInputSourceGuardBackend.abc
+            let unlockStillSecure = rng.nextBool(probabilityPercent: 30)
+            backend.secureInputEnabled = unlockStillSecure
+            backend.nowUptime += 5.0
+            backend.onSessionDidBecomeActive?()
+
+            if unlockStillSecure {
+                fuzzCheck(
+                    backend.selectCalls.count == selectCountBefore,
+                    "step \(step): selected input source while unlock still held Secure Input"
+                )
+                // Now unlock Secure Input finishes
+                backend.nowUptime += 0.5
+                backend.secureInputEnabled = false
+                ctrl.handlePollTick()
+            }
+
+            if wasEnabled, let target = preLockTarget {
+                drainRetries(targetID: target.id)
+                fuzzCheck(
+                    !backend.current.isASCIICapable,
+                    "step \(step): unlock left user stuck on ABC instead of restoring \(target.id) (unlockStillSecure=\(unlockStillSecure), pending=\(String(describing: ctrl.state.pendingRestoreSource)))"
+                )
+                fuzzCheck(
+                    ctrl.state.pendingRestoreSource == nil,
+                    "step \(step): pendingRestoreSource orphaned after unlock"
+                )
+            }
+        } else if op < 80 {
+            // Poll tick with random elapsed time
+            backend.nowUptime += rng.nextBool() ? 0.25 : 2.0
+            ctrl.handlePollTick()
+        } else if op < 88 {
+            // Toggle enabled ON/OFF
+            let nextEnabled = !ctrl.state.isEnabled
+            ctrl.setEnabled(nextEnabled)
+            fuzzCheck(ctrl.state.isEnabled == nextEnabled, "step \(step): setEnabled did not take effect")
+            if !nextEnabled {
+                fuzzCheck(!backend.observing, "step \(step): disabled guard must stop observing")
+                fuzzCheck(ctrl.state.pendingRestoreSource == nil, "step \(step): disabled guard must clear pendingRestoreSource")
+            }
+        } else if op < 94 {
+            // Workspace switch / menu refresh
+            backend.onWorkspaceContextChanged?()
+            ctrl.refresh()
+        } else {
+            // Manual fallback restore
+            _ = ctrl.restoreLastNonASCIIManually()
+            if backend.secureInputEnabled {
+                fuzzCheck(backend.selectCalls.count == selectCountBefore, "step \(step): manual restore must refuse during Secure Input")
+            }
+        }
+
+        // Universal invariants
+        if !wasEnabled && !ctrl.state.isEnabled {
+            // Only manual restore can select when disabled (and we didn't test manual restore in disabled branch? Wait: manual restore is allowed when disabled!)
+            if op < 94 {
+                fuzzCheck(
+                    backend.selectCalls.count == selectCountBefore,
+                    "step \(step): disabled InputSourceGuard performed automatic selectInputSource"
+                )
+            }
+        }
+        fuzzCheck(
+            ctrl.state.restoreCount >= lastRestoreCount,
+            "step \(step): restoreCount decreased (\(lastRestoreCount) -> \(ctrl.state.restoreCount))"
+        )
+        lastRestoreCount = ctrl.state.restoreCount
+    }
+
+    check(fuzzFailures == 0, "3,000-step InputSourceGuard fuzz encountered \(fuzzFailures) invariant violation(s)")
+}
+
+// MARK: - 7. Deterministic Regression Tests for Fuzz-Discovered Counterexamples
+
+runTest("Fuzz Counterexample 1: failed/cancelled stopToNormal in active Caffeine must not poison pendingRestore or kill SleepDisabled on tick()") {
+    let backend = MockPowerBackend()
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+    _ = ctrl.startCaffeine(durationSeconds: 1800)
+    check(ctrl.ledger.mode == .caffeine && backend.snapshot.sleepDisabled == .yes, "Caffeine active")
+
+    // User clicks Normal mode but cancels admin prompt (or sudoers temporarily missing)
+    backend.failingCommands[.disableSleepOff] = .cancelled
+    let stopRes = ctrl.stopToNormal(allowInteractivePrompt: true)
+    if case .failure(.cancelled) = stopRes {
+        check(ctrl.ledger.mode == .caffeine, "Cancelled stop stays in caffeine")
+        check(!ctrl.ledger.sleepDisabled.pendingRestore, "Cancelled stop in active caffeine MUST NOT set sleepDisabled.pendingRestore=true")
+    } else {
+        check(false, "Expected .cancelled")
+    }
+
+    // Subsequent tick() with faults cleared must keep SleepDisabled=1 (never silently kill active caffeine!)
+    backend.failingCommands.removeAll()
+    backend.currentDate = backend.currentDate.addingTimeInterval(10)
+    backend.currentUptime += 10
+    ctrl.tick()
+    check(ctrl.ledger.mode == .caffeine, "tick() must keep caffeine active")
+    check(backend.snapshot.sleepDisabled == .yes, "tick() must NOT clear SleepDisabled after cancelled stop")
+
+    // Similarly, starting fresh caffeine after a failed expiry clear must clear stale sleepDisabled.pendingRestore
+    backend.failingCommands[.disableSleepOff] = .permissionMissing("no sudoers")
+    backend.currentDate = backend.currentDate.addingTimeInterval(2000)
+    backend.currentUptime += 2000
+    ctrl.tick()
+    check(ctrl.ledger.sleepDisabled.pendingRestore, "Failed expiry sets pendingRestore=true")
+    backend.failingCommands.removeAll()
+    _ = ctrl.startCaffeine(durationSeconds: 3600, preserveExistingTimerIfActive: false)
+    check(!ctrl.ledger.sleepDisabled.pendingRestore, "Restarting caffeine with new timer must clear stale pendingRestore")
+    ctrl.tick()
+    check(backend.snapshot.sleepDisabled == .yes && ctrl.ledger.mode == .caffeine, "New caffeine session must survive tick()")
+}
+
+runTest("Fuzz Counterexample 2: cold-start in Normal mode cleans closed-lid LPM & pending SleepDisabled; tick() heals missed lid-open LPM") {
+    // Case A: Crash in Normal mode with lid CLOSED and leftover sleepDisabled + batteryLowPower pendingRestore
+    let backend = MockPowerBackend()
+    backend.snapshot.clamshellClosed = .yes
+    backend.snapshot.powerSource = .battery
+    backend.snapshot.sleepDisabled = .yes
+    backend.snapshot.customConfig = PmsetCustomConfig(batteryLowPowerMode: true, acLowPowerMode: false)
+
+    let storage = JSONRoundTripLedgerStorage()
+    var stale = SessionLedger()
+    stale.mode = .normal
+    stale.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: true)
+    stale.batteryLowPower = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: true)
+    storage.saveLedger(stale)
+
+    let ctrl = SessionController(backend: backend, storage: storage)
+    check(backend.snapshot.sleepDisabled == .no, "Cold-start in Normal mode must immediately clear leftover SleepDisabled")
+    check(!ctrl.ledger.sleepDisabled.ownedByApp && !ctrl.ledger.sleepDisabled.pendingRestore, "sleepDisabled ledger cleared on cold-start")
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "Cold-start in Normal mode must restore leftover LPM even when lid is closed")
+    check(!ctrl.ledger.batteryLowPower.ownedByApp && !ctrl.ledger.batteryLowPower.pendingRestore, "batteryLowPower ledger cleared on cold-start")
+
+    // Case B: Missed lid-open event in Caffeine mode -> tick() restores app-owned LPM
+    let backend2 = MockPowerBackend()
+    backend2.snapshot.clamshellClosed = .yes
+    backend2.snapshot.powerSource = .ac
+    let storage2 = InMemoryLedgerStorage()
+    let ctrl2 = SessionController(backend: backend2, storage: storage2)
+    _ = ctrl2.startCaffeine(durationSeconds: nil)
+    check(backend2.snapshot.customConfig?.acLowPowerMode == true && ctrl2.ledger.acLowPower.ownedByApp, "Closed-lid caffeine owns AC LPM")
+    // Lid opens without handleRootDomainChanged() firing; tick() must heal LPM
+    backend2.snapshot.clamshellClosed = .no
+    ctrl2.tick()
+    check(backend2.snapshot.customConfig?.acLowPowerMode == false, "tick() must restore app-owned LPM when lid opened silently")
+    check(!ctrl2.ledger.acLowPower.ownedByApp && !ctrl2.ledger.acLowPower.pendingRestore, "acLowPower ledger cleared after tick() heal")
+}
+
+runTest("Fuzz Counterexample 3: InputSourceGuard restores non-ASCII source when screen locks mid-password-field and unlocks with Secure Input released") {
+    let backend = MockInputSourceGuardBackend()
+    let store = InMemoryInputSourceGuardStore(enabled: true)
+    let ctrl = InputSourceGuardController(backend: backend, store: store, scheduleTimers: false)
+    ctrl.start()
+
+    // User is on WeType, enters a password field (Secure Input ON + forced ABC)
+    backend.secureInputEnabled = true
+    backend.current = MockInputSourceGuardBackend.abc
+    backend.onInputSourceChanged?()
+    check(ctrl.state.pendingRestoreSource == MockInputSourceGuardBackend.wetype, "Armed pendingRestoreSource=WeType")
+
+    // Screen locks while still inside password field
+    backend.onSessionWillResign?()
+    // Unlock finishes with Secure Input already released and macOS stuck on ABC
+    backend.secureInputEnabled = false
+    backend.current = MockInputSourceGuardBackend.abc
+    backend.nowUptime += 10.0
+    backend.onSessionDidBecomeActive?()
+
+    check(backend.current == MockInputSourceGuardBackend.wetype, "Unlock must restore WeType instead of orphaning pendingRestoreSource")
+    ctrl.handleRestoreRetryStep(expectedTargetID: MockInputSourceGuardBackend.wetype.id, isFinalAttempt: true)
+    check(ctrl.state.pendingRestoreSource == nil, "pendingRestoreSource cleared after unlock restore")
+    check(ctrl.state.restoreCount == 1, "restoreCount incremented once")
+}
+
 // MARK: - Summary
 
 print("\nExecuted \(totalTests) checks, \(failedTests.count) failures.")

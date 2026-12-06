@@ -26,14 +26,6 @@ enum TriStateBool: String, Codable, Equatable {
     case yes
     case no
     case unknown
-
-    var boolValue: Bool? {
-        switch self {
-        case .yes: return true
-        case .no: return false
-        case .unknown: return nil
-        }
-    }
 }
 
 enum ThermalPressure: Int, Codable, Comparable, Equatable {
@@ -855,47 +847,6 @@ enum HardwarePowerReader {
     }
 }
 
-final class IdleSleepAssertionManager {
-    private let lock = NSLock()
-    private var assertionID: IOPMAssertionID = 0
-    private var isHeld = false
-
-    func acquire(reason: String = "LidAwake: 桌面开盖保活") -> Result<Void, PowerEngineError> {
-        lock.lock()
-        defer { lock.unlock() }
-        if isHeld { return .success(()) }
-
-        var id: IOPMAssertionID = 0
-        let status = IOPMAssertionCreateWithName(
-            kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
-            IOPMAssertionLevel(kIOPMAssertionLevelOn),
-            reason as CFString,
-            &id
-        )
-        guard status == kIOReturnSuccess else {
-            return .failure(.systemCallFailed(call: "IOPMAssertionCreateWithName", code: status))
-        }
-        assertionID = id
-        isHeld = true
-        return .success(())
-    }
-
-    func release() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard isHeld else { return }
-        IOPMAssertionRelease(assertionID)
-        assertionID = 0
-        isHeld = false
-    }
-
-    var active: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return isHeld
-    }
-}
-
 enum NativeSystemActions {
     /// Request system sleep in-process (console user allowed per IOPMLib.h, no sudo required).
     static func requestSystemSleep() -> Result<Void, PowerEngineError> {
@@ -1103,9 +1054,7 @@ final class SystemEventMonitor {
     private var _onPowerSourceChanged: (() -> Void)?
     private var _onThermalChanged: ((ThermalPressure) -> Void)?
     private var _onLowPowerStateChanged: (() -> Void)?
-    private var _onScreensDidSleep: (() -> Void)?
     private var _onScreensDidWake: (() -> Void)?
-    private var _onSystemWillSleep: (() -> Void)?
     private var _onSystemDidWake: (() -> Void)?
 
     var onRootDomainChanged: (() -> Void)? {
@@ -1124,17 +1073,9 @@ final class SystemEventMonitor {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _onLowPowerStateChanged }
         set { stateLock.lock(); _onLowPowerStateChanged = newValue; stateLock.unlock() }
     }
-    var onScreensDidSleep: (() -> Void)? {
-        get { stateLock.lock(); defer { stateLock.unlock() }; return _onScreensDidSleep }
-        set { stateLock.lock(); _onScreensDidSleep = newValue; stateLock.unlock() }
-    }
     var onScreensDidWake: (() -> Void)? {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _onScreensDidWake }
         set { stateLock.lock(); _onScreensDidWake = newValue; stateLock.unlock() }
-    }
-    var onSystemWillSleep: (() -> Void)? {
-        get { stateLock.lock(); defer { stateLock.unlock() }; return _onSystemWillSleep }
-        set { stateLock.lock(); _onSystemWillSleep = newValue; stateLock.unlock() }
     }
     var onSystemDidWake: (() -> Void)? {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _onSystemDidWake }
@@ -1430,29 +1371,11 @@ final class SystemEventMonitor {
         ]
 
         let newWsObservers: [NSObjectProtocol] = [
-            wnc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: nil) { [weak self] _ in
-                guard let self else { return }
-                self.queue.async {
-                    self.stateLock.lock()
-                    let cb = (self.isRunning && self.generation == expectedGeneration) ? self._onScreensDidSleep : nil
-                    self.stateLock.unlock()
-                    cb?()
-                }
-            },
             wnc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: nil) { [weak self] _ in
                 guard let self else { return }
                 self.queue.async {
                     self.stateLock.lock()
                     let cb = (self.isRunning && self.generation == expectedGeneration) ? self._onScreensDidWake : nil
-                    self.stateLock.unlock()
-                    cb?()
-                }
-            },
-            wnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
-                guard let self else { return }
-                self.queue.async {
-                    self.stateLock.lock()
-                    let cb = (self.isRunning && self.generation == expectedGeneration) ? self._onSystemWillSleep : nil
                     self.stateLock.unlock()
                     cb?()
                 }

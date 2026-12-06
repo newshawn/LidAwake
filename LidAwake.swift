@@ -104,6 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var eventMonitor: SystemEventMonitor?
     private var backgroundTimer: DispatchSourceTimer?
     private var caffeineGuardTimer: DispatchSourceTimer?
+    private var lastEmittedEngineState: SessionUIState?
 
     private let spacingService = MenuBarSpacingService()
     private let trayItemsService = SystemTrayItemsService()
@@ -157,6 +158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var latestState: SessionUIState?
     private var lastLaunchAtLoginState: Bool?
+    private var lastStatusVisualKey: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -177,9 +179,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             let ctrl = SessionController(backend: self.backend, storage: self.storage)
             ctrl.onStateChanged = { [weak self] state in
-                self?.updateCaffeineGuardTimerOnEngineQueue(active: state.mode == .caffeine && !state.protectionLocked)
+                guard let self else { return }
+                self.updateCaffeineGuardTimerOnEngineQueue(active: state.mode == .caffeine && !state.protectionLocked)
+                if self.lastEmittedEngineState == state {
+                    return
+                }
+                self.lastEmittedEngineState = state
                 DispatchQueue.main.async {
-                    self?.applyUIState(state)
+                    self.applyUIState(state)
                 }
             }
             self.controller = ctrl
@@ -203,6 +210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.backgroundTimer = timer
 
             let initial = ctrl.currentUIState()
+            self.lastEmittedEngineState = initial
             self.updateCaffeineGuardTimerOnEngineQueue(active: initial.mode == .caffeine && !initial.protectionLocked)
 
             DispatchQueue.main.async {
@@ -490,6 +498,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        let launchAtLogin = LaunchAgentManager.isEnabled()
+        if lastLaunchAtLoginState != launchAtLogin {
+            lastLaunchAtLoginState = launchAtLogin
+            launchAtLoginItem.state = launchAtLogin ? .on : .off
+        }
         inputSourceGuardController.refresh()
         refreshMenuBarToolsUI()
         engineQueue.async { [weak self] in
@@ -538,6 +551,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pointSize = 14
             tooltip = "LidAwake：正常模式（合盖即睡）"
         }
+
+        let visualKey = "\(symbolName)|\(pointSize)|\(tooltip)"
+        if lastStatusVisualKey == visualKey {
+            return
+        }
+        lastStatusVisualKey = visualKey
 
         let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
         if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip)?

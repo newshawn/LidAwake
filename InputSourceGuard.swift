@@ -281,7 +281,6 @@ final class InputSourceGuardController {
     private var isPerformingInternalRestore = false
 
     private var activeRestoreTarget: InputSourceInfo?
-    private var activeRestoreAttemptCount = 0
     private var activeRestoreCountedSuccess = false
 
     private var probeDeadlineUptime: TimeInterval?
@@ -404,9 +403,16 @@ final class InputSourceGuardController {
 
     func handleSessionWillResign() {
         guard state.isEnabled else { return }
+        let preservedPending = pendingRestoreSource ?? activeRestoreTarget
+        if activeRestoreTarget != nil {
+            cancelPendingRestoreRetries()
+        }
         let current = backend.currentInputSource()
         if let current, !current.isASCIICapable {
             pendingRestoreSource = current
+            pendingFromSessionResign = true
+        } else if let preservedPending, !preservedPending.isASCIICapable {
+            pendingRestoreSource = preservedPending
             pendingFromSessionResign = true
         } else if let candidate = validRecentNonASCII(now: backend.uptime()) {
             pendingRestoreSource = candidate
@@ -417,6 +423,7 @@ final class InputSourceGuardController {
 
     func handleSessionDidBecomeActive() {
         guard state.isEnabled else { return }
+        let wasSecureInputActive = secureInputWasActive
         let secureActive = backend.isSecureEventInputEnabled()
         secureInputWasActive = secureActive
 
@@ -427,7 +434,7 @@ final class InputSourceGuardController {
             return
         }
 
-        if pendingFromSessionResign, let target = pendingRestoreSource {
+        if (pendingFromSessionResign || wasSecureInputActive), let target = pendingRestoreSource {
             pendingFromSessionResign = false
             beginRestoreFlowIfNeeded(target: target)
         } else {
@@ -501,7 +508,6 @@ final class InputSourceGuardController {
             return
         }
 
-        activeRestoreAttemptCount += 1
         _ = performSelect(id: target.id)
 
         if let after = backend.currentInputSource(), after.id == target.id, !activeRestoreCountedSuccess {
@@ -644,7 +650,6 @@ final class InputSourceGuardController {
         }
 
         activeRestoreTarget = target
-        activeRestoreAttemptCount = 1
         activeRestoreCountedSuccess = false
 
         _ = performSelect(id: target.id)
@@ -689,7 +694,6 @@ final class InputSourceGuardController {
         }
         retryWorkItems.removeAll()
         activeRestoreTarget = nil
-        activeRestoreAttemptCount = 0
         activeRestoreCountedSuccess = false
     }
 
@@ -724,6 +728,7 @@ final class InputSourceGuardController {
         let timer = Timer(timeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
             self?.handlePollTick()
         }
+        timer.tolerance = 0.05
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
     }

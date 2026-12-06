@@ -355,6 +355,7 @@ final class KeyboardCleaningController {
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.refreshSecureInputStatus()
         }
+        timer.tolerance = 0.2
         RunLoop.main.add(timer, forMode: .common)
         secureInputTimer = timer
     }
