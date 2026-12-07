@@ -115,6 +115,7 @@ done
 echo "Installing to $INSTALL_APP..."
 rm -rf "$INSTALL_APP"
 cp -R "$BUILD_APP" "$INSTALL_APP"
+rm -rf "$BUILD_APP"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$INSTALL_APP"
 
 echo "Launching $INSTALL_APP..."
