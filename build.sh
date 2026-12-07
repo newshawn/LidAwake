@@ -6,7 +6,14 @@ APP_NAME="LidAwake"
 BUILD_APP="$SCRIPT_DIR/build/${APP_NAME}.app"
 TEST_BIN="$SCRIPT_DIR/build/LidAwakeTests"
 INSTALL_APP="/Applications/${APP_NAME}.app"
-SIGN_IDENTITY="${LIDAWAKE_SIGN_IDENTITY:--}"
+if [[ -n "${LIDAWAKE_SIGN_IDENTITY:-}" ]]; then
+  SIGN_IDENTITY="$LIDAWAKE_SIGN_IDENTITY"
+elif security find-identity -p codesigning 2>/dev/null | grep -Fq '"Local Code Signing"'; then
+  SIGN_IDENTITY="Local Code Signing"
+else
+  SIGN_IDENTITY="-"
+  echo "Note: 'Local Code Signing' certificate not found; falling back to ad-hoc signing (-)." >&2
+fi
 
 MODE="install"
 for arg in "$@"; do
@@ -87,7 +94,9 @@ swiftc \
   -o "$BUILD_APP/Contents/MacOS/$APP_NAME"
 
 cp "$SCRIPT_DIR/Info.plist" "$BUILD_APP/Contents/Info.plist"
+echo "Signing $APP_NAME with: $SIGN_IDENTITY"
 codesign --force --deep --sign "$SIGN_IDENTITY" "$BUILD_APP"
+codesign --verify --deep --strict "$BUILD_APP"
 
 if [[ "$MODE" == "build-only" ]]; then
   echo "Built: $BUILD_APP"
