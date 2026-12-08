@@ -245,19 +245,37 @@ final class PowerHistoryChartView: NSView {
     }
 }
 
-// MARK: - Non-Display Composition Bar (SoC vs Board/Peripherals)
+// MARK: - Non-Display Multi-Segment Composition Bar
+
+enum PowerSubComponentPalette {
+    static func color(for kind: PowerSubComponentKind) -> NSColor {
+        switch kind {
+        case .soc: return NSColor.systemBlue.withAlphaComponent(0.88)
+        case .chargingLoss: return NSColor.systemYellow.withAlphaComponent(0.88)
+        case .memory: return NSColor.systemPurple.withAlphaComponent(0.85)
+        case .wirelessSystem: return NSColor.systemTeal.withAlphaComponent(0.85)
+        case .board5V: return NSColor.systemGreen.withAlphaComponent(0.82)
+        case .usbPeripherals: return NSColor.systemRed.withAlphaComponent(0.85)
+        case .ssd: return NSColor.systemIndigo.withAlphaComponent(0.85)
+        case .boardAndOther: return NSColor.systemGray.withAlphaComponent(0.75)
+        case .otherRemainder: return NSColor.systemGray.withAlphaComponent(0.35)
+        }
+    }
+}
 
 final class PowerSplitBarView: NSView {
-    private var primaryRatio: CGFloat = 0.0
+    struct Segment {
+        var ratio: Double
+        var color: NSColor
+    }
+
+    private var segments: [Segment] = []
 
     override var isFlipped: Bool { true }
 
-    func update(primaryRatio: Double) {
-        let clamped = CGFloat(max(0.0, min(1.0, primaryRatio.isFinite ? primaryRatio : 0.0)))
-        if abs(self.primaryRatio - clamped) > 0.005 {
-            self.primaryRatio = clamped
-            needsDisplay = true
-        }
+    func update(segments: [Segment]) {
+        self.segments = segments
+        needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -265,20 +283,32 @@ final class PowerSplitBarView: NSView {
         let r = bounds
         let radius = r.height / 2.0
 
-        // Track (Board & Peripherals segment)
         let trackPath = NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius)
-        NSColor.systemTeal.withAlphaComponent(0.55).setFill()
+        NSColor.quaternaryLabelColor.withAlphaComponent(0.28).setFill()
         trackPath.fill()
 
-        // Primary segment (SoC Compute)
-        let fillWidth = r.width * primaryRatio
-        if fillWidth > 0.5 {
-            NSGraphicsContext.saveGraphicsState()
-            trackPath.addClip()
-            NSColor.systemBlue.withAlphaComponent(0.88).setFill()
-            NSRect(x: r.minX, y: r.minY, width: fillWidth, height: r.height).fill()
-            NSGraphicsContext.restoreGraphicsState()
+        guard !segments.isEmpty else { return }
+
+        NSGraphicsContext.saveGraphicsState()
+        trackPath.addClip()
+
+        let totalRatio = max(1.0, segments.reduce(0.0) { $0 + max(0.0, $1.ratio) })
+        var cursorX = r.minX
+        for (idx, seg) in segments.enumerated() {
+            let clamped = max(0.0, seg.ratio) / totalRatio
+            let segWidth: CGFloat
+            if idx == segments.count - 1 {
+                segWidth = max(0.0, r.maxX - cursorX)
+            } else {
+                segWidth = r.width * CGFloat(clamped)
+            }
+            if segWidth > 0.4 {
+                seg.color.setFill()
+                NSRect(x: cursorX, y: r.minY, width: segWidth, height: r.height).fill()
+                cursorX += segWidth
+            }
         }
+        NSGraphicsContext.restoreGraphicsState()
     }
 }
 
@@ -291,9 +321,8 @@ private final class FlippedContainerView: NSView {
 // MARK: - Stats-Style Menu Dashboard Card View
 
 final class PowerMenuCardView: NSView {
-    static let cardWidth: CGFloat = 324.0
-    private static let heightWithSplit: CGFloat = 294.0
-    private static let heightWithoutSplit: CGFloat = 262.0
+    static let cardWidth: CGFloat = 340.0
+    private static let maxSubRailRows = 8
 
     private var currentState = PowerMonitorUIState()
 
@@ -312,11 +341,13 @@ final class PowerMenuCardView: NSView {
     private let chartView = PowerHistoryChartView(frame: .zero)
     private let chartLegendLabel = NSTextField(labelWithString: "")
 
-    // Non-Display Hardware Split (SoC vs Board/Peripherals)
+    // Non-Display Hardware Breakdown (Top 3 or All Rails)
     private let splitSectionView = FlippedContainerView(frame: .zero)
-    private let splitHeaderLeft = NSTextField(labelWithString: "屏幕外构成")
+    private let splitHeaderLeft = NSTextField(labelWithString: "屏幕外构成（Top 3）")
     private let splitHeaderRight = NSTextField(labelWithString: "")
     private let splitBarView = PowerSplitBarView(frame: .zero)
+    private let subRailNameLabels: [NSTextField]
+    private let subRailMetricLabels: [NSTextField]
 
     // Divider + Top 3 Active Apps
     private let appsSeparator = NSBox(frame: .zero)
@@ -350,6 +381,15 @@ final class PowerMenuCardView: NSView {
         self.statTotals = totals
         self.statSubtitles = subs
 
+        var railNames: [NSTextField] = []
+        var railMetrics: [NSTextField] = []
+        for _ in 0..<Self.maxSubRailRows {
+            railNames.append(NSTextField(labelWithString: ""))
+            railMetrics.append(NSTextField(labelWithString: ""))
+        }
+        self.subRailNameLabels = railNames
+        self.subRailMetricLabels = railMetrics
+
         var names: [NSTextField] = []
         var metrics: [NSTextField] = []
         for _ in 0..<3 {
@@ -359,9 +399,9 @@ final class PowerMenuCardView: NSView {
         self.appNameLabels = names
         self.appMetricLabels = metrics
 
-        super.init(frame: NSRect(x: 0, y: 0, width: Self.cardWidth, height: Self.heightWithSplit))
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.cardWidth, height: 340))
         setupSubviews()
-        layoutSubviews(showSplitSection: true)
+        layoutSubviews(visibleSubRailCount: 0)
     }
 
     required init?(coder: NSCoder) {
@@ -374,7 +414,7 @@ final class PowerMenuCardView: NSView {
         totalValueLabel.textColor = .labelColor
         addSubview(totalValueLabel)
 
-        adapterBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        adapterBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
         adapterBadgeLabel.textColor = .secondaryLabelColor
         adapterBadgeLabel.isHidden = true
         addSubview(adapterBadgeLabel)
@@ -407,15 +447,33 @@ final class PowerMenuCardView: NSView {
         chartLegendLabel.textColor = .secondaryLabelColor
         addSubview(chartLegendLabel)
 
-        // Hardware Split Section
+        // Hardware Breakdown Section
         splitHeaderLeft.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         splitHeaderLeft.textColor = .secondaryLabelColor
         splitHeaderRight.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
-        splitHeaderRight.textColor = .labelColor
+        splitHeaderRight.textColor = .secondaryLabelColor
         splitHeaderRight.alignment = .right
         splitSectionView.addSubview(splitHeaderLeft)
         splitSectionView.addSubview(splitHeaderRight)
         splitSectionView.addSubview(splitBarView)
+
+        for i in 0..<Self.maxSubRailRows {
+            let nLbl = subRailNameLabels[i]
+            nLbl.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+            nLbl.textColor = .labelColor
+            nLbl.lineBreakMode = .byTruncatingTail
+            nLbl.maximumNumberOfLines = 1
+            nLbl.isHidden = true
+            splitSectionView.addSubview(nLbl)
+
+            let mLbl = subRailMetricLabels[i]
+            mLbl.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+            mLbl.textColor = .secondaryLabelColor
+            mLbl.alignment = .right
+            mLbl.maximumNumberOfLines = 1
+            mLbl.isHidden = true
+            splitSectionView.addSubview(mLbl)
+        }
         addSubview(splitSectionView)
 
         // Apps Section
@@ -452,15 +510,27 @@ final class PowerMenuCardView: NSView {
         }
     }
 
-    private func layoutSubviews(showSplitSection: Bool) {
+    private func layoutHeaderRow(padX: CGFloat, contentW: CGFloat, y: CGFloat) {
+        totalValueLabel.sizeToFit()
+        let totalW = min(84.0, ceil(totalValueLabel.frame.width) + 2.0)
+        totalValueLabel.frame = NSRect(x: padX, y: y, width: totalW, height: 24)
+
+        let rightLegendW: CGFloat = 152.0
+        let rightLegendX = padX + contentW - rightLegendW
+        splitLegendLabel.frame = NSRect(x: rightLegendX, y: y + 5, width: rightLegendW, height: 16)
+
+        let badgeX = padX + totalW + 6.0
+        let maxBadgeW = max(0.0, rightLegendX - badgeX - 6.0)
+        adapterBadgeLabel.frame = NSRect(x: badgeX, y: y + 6, width: maxBadgeW, height: 14)
+    }
+
+    private func layoutSubviews(visibleSubRailCount: Int) {
         let padX: CGFloat = 14
         let contentW = Self.cardWidth - padX * 2
         var y: CGFloat = 8
 
         // 1. Header
-        totalValueLabel.frame = NSRect(x: padX, y: y, width: 78, height: 24)
-        adapterBadgeLabel.frame = NSRect(x: padX + 76, y: y + 6, width: 84, height: 14)
-        splitLegendLabel.frame = NSRect(x: padX + 126, y: y + 5, width: contentW - 126, height: 16)
+        layoutHeaderRow(padX: padX, contentW: contentW, y: y)
         y += 28
 
         // 2. Three-column summary boxes
@@ -482,21 +552,30 @@ final class PowerMenuCardView: NSView {
         chartLegendLabel.frame = NSRect(x: padX, y: y, width: contentW, height: 13)
         y += 16
 
-        // 4. Optional Non-Display Hardware Split
-        splitSectionView.isHidden = !showSplitSection
-        if showSplitSection {
-            splitSectionView.frame = NSRect(x: padX, y: y, width: contentW, height: 28)
-            splitHeaderLeft.frame = NSRect(x: 0, y: 0, width: 72, height: 14)
-            splitHeaderRight.frame = NSRect(x: 72, y: 0, width: contentW - 72, height: 14)
+        // 4. Optional Non-Display Hardware Sub-Rails Breakdown
+        let clampedSubRows = min(Self.maxSubRailRows, max(0, visibleSubRailCount))
+        let showSplit = clampedSubRows > 0
+        splitSectionView.isHidden = !showSplit
+        if showSplit {
+            let rowsHeight = CGFloat(clampedSubRows) * 16.5
+            let sectionH = 26.0 + rowsHeight + 2.0
+            splitSectionView.frame = NSRect(x: padX, y: y, width: contentW, height: sectionH)
+            splitHeaderLeft.frame = NSRect(x: 0, y: 0, width: 170, height: 14)
+            splitHeaderRight.frame = NSRect(x: 170, y: 0, width: contentW - 170, height: 14)
             splitBarView.frame = NSRect(x: 0, y: 17, width: contentW, height: 6)
-            y += 32
+            for i in 0..<Self.maxSubRailRows {
+                let rowY = 26.0 + CGFloat(i) * 16.5
+                subRailNameLabels[i].frame = NSRect(x: 0, y: rowY, width: contentW - 96, height: 15)
+                subRailMetricLabels[i].frame = NSRect(x: contentW - 94, y: rowY, width: 94, height: 15)
+            }
+            y += sectionH + 5
         }
 
         // 5. Top 3 Active Apps
         appsSeparator.frame = NSRect(x: padX, y: y, width: contentW, height: 1)
         y += 6
-        appsHeaderLeft.frame = NSRect(x: padX, y: y, width: 160, height: 14)
-        appsHeaderRight.frame = NSRect(x: padX + 160, y: y, width: contentW - 160, height: 14)
+        appsHeaderLeft.frame = NSRect(x: padX, y: y, width: 170, height: 14)
+        appsHeaderRight.frame = NSRect(x: padX + 170, y: y, width: contentW - 170, height: 14)
         y += 17
 
         appStatusLabel.frame = NSRect(x: padX, y: y + 4, width: contentW, height: 16)
@@ -505,8 +584,9 @@ final class PowerMenuCardView: NSView {
             appNameLabels[i].frame = NSRect(x: padX, y: rowY, width: contentW - 114, height: 16)
             appMetricLabels[i].frame = NSRect(x: padX + contentW - 112, y: rowY, width: 112, height: 16)
         }
+        y += 3 * 18 + 8
 
-        let targetH = showSplitSection ? Self.heightWithSplit : Self.heightWithoutSplit
+        let targetH = ceil(y)
         if abs(frame.size.height - targetH) > 0.5 || abs(frame.size.width - Self.cardWidth) > 0.5 {
             setFrameSize(NSSize(width: Self.cardWidth, height: targetH))
         }
@@ -543,7 +623,7 @@ final class PowerMenuCardView: NSView {
         if let latest = state.latest {
             totalValueLabel.stringValue = PowerFormatters.watts(latest.totalWatts)
             if let adapter = latest.adapterWatts {
-                adapterBadgeLabel.stringValue = "输入 \(PowerFormatters.watts(adapter))"
+                adapterBadgeLabel.stringValue = "⚡\(PowerFormatters.watts(adapter))"
                 adapterBadgeLabel.isHidden = false
             } else {
                 adapterBadgeLabel.isHidden = true
@@ -599,23 +679,43 @@ final class PowerMenuCardView: NSView {
             hasDisplaySplit: state.latest?.displayWatts != nil
         )
 
-        // 4. Non-Display Hardware Split (SoC vs Board/Peripherals)
-        let showSplit: Bool
-        if let latest = state.latest,
-           let soc = latest.socWatts,
-           let board = latest.boardWatts,
-           let other = latest.otherWatts {
-            showSplit = true
-            let ratio = other > 0.05 ? (soc / other) : 0.0
-            let socPct = Int((ratio * 100.0).rounded())
-            let boardPct = max(0, 100 - socPct)
-            splitHeaderRight.stringValue =
-                "芯片 \(PowerFormatters.watts(soc)) (\(socPct)%) · 外设 \(PowerFormatters.watts(board)) (\(boardPct)%)"
-            splitBarView.update(primaryRatio: ratio)
+        // 4. Non-Display Hardware Sub-Rails Breakdown (Top 3 or All Rails)
+        let mode = state.preferences.breakdownMode
+        let displayed = state.latest?.displayedSubComponents(mode: mode) ?? []
+        let clampedCount = min(Self.maxSubRailRows, displayed.count)
+
+        if clampedCount > 0, let otherTotal = state.latest?.otherWatts {
+            splitHeaderLeft.stringValue = (mode == .top3) ? "屏幕外构成（Top 3）" : "屏幕外构成（全子轨）"
+            splitHeaderRight.stringValue = "合计 \(PowerFormatters.watts(otherTotal))"
+
+            let segments = displayed.map {
+                PowerSplitBarView.Segment(
+                    ratio: $0.ratio,
+                    color: PowerSubComponentPalette.color(for: $0.kind)
+                )
+            }
+            splitBarView.update(segments: segments)
+
+            for i in 0..<Self.maxSubRailRows {
+                if i < clampedCount {
+                    let item = displayed[i]
+                    subRailNameLabels[i].attributedStringValue = makeSubRailName(item)
+                    subRailNameLabels[i].isHidden = false
+                    let pct = Int((item.ratio * 100.0).rounded())
+                    subRailMetricLabels[i].stringValue = "\(PowerFormatters.watts(item.watts)) · \(pct)%"
+                    subRailMetricLabels[i].isHidden = false
+                } else {
+                    subRailNameLabels[i].isHidden = true
+                    subRailMetricLabels[i].isHidden = true
+                }
+            }
         } else {
-            showSplit = false
+            for i in 0..<Self.maxSubRailRows {
+                subRailNameLabels[i].isHidden = true
+                subRailMetricLabels[i].isHidden = true
+            }
         }
-        layoutSubviews(showSplitSection: showSplit)
+        layoutSubviews(visibleSubRailCount: clampedCount)
 
         // 5. Top 3 Active Apps
         switch state.topAppsStatus {
@@ -665,6 +765,19 @@ final class PowerMenuCardView: NSView {
             return "\(cpuStr) · \(Int(app.idleWakeupsPerSec.rounded()))/s"
         }
         return cpuStr
+    }
+
+    private func makeSubRailName(_ item: PowerSubComponent) -> NSAttributedString {
+        let res = NSMutableAttributedString()
+        res.append(NSAttributedString(string: "● ", attributes: [
+            .font: NSFont.systemFont(ofSize: 8.5, weight: .bold),
+            .foregroundColor: PowerSubComponentPalette.color(for: item.kind)
+        ]))
+        res.append(NSAttributedString(string: item.label, attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .regular),
+            .foregroundColor: item.kind == .otherRemainder ? NSColor.secondaryLabelColor : NSColor.labelColor
+        ]))
+        return res
     }
 
     private func makeColoredSplitLegend(displayWatts: Double?, otherWatts: Double?) -> NSAttributedString {

@@ -21,12 +21,45 @@ enum PowerBarMetric: String, CaseIterable, Codable, Equatable {
     }
 }
 
+enum PowerBreakdownDisplayMode: String, CaseIterable, Codable, Equatable {
+    case top3
+    case allRails
+
+    var menuTitle: String {
+        switch self {
+        case .top3: return "Top 3 精简（推荐）"
+        case .allRails: return "全部硬件子轨展开"
+        }
+    }
+}
+
 struct PowerMonitorPreferences: Codable, Equatable {
     var isEnabled: Bool = false
     var barMetric: PowerBarMetric = .realtime
     var refreshIntervalSeconds: Int = 2
+    var breakdownMode: PowerBreakdownDisplayMode = .top3
 
     static let allowedIntervals: [Int] = [1, 2, 5]
+
+    init(
+        isEnabled: Bool = false,
+        barMetric: PowerBarMetric = .realtime,
+        refreshIntervalSeconds: Int = 2,
+        breakdownMode: PowerBreakdownDisplayMode = .top3
+    ) {
+        self.isEnabled = isEnabled
+        self.barMetric = barMetric
+        self.refreshIntervalSeconds = refreshIntervalSeconds
+        self.breakdownMode = breakdownMode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        isEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .isEnabled)) ?? false
+        barMetric = (try? c.decodeIfPresent(PowerBarMetric.self, forKey: .barMetric)) ?? .realtime
+        refreshIntervalSeconds = (try? c.decodeIfPresent(Int.self, forKey: .refreshIntervalSeconds)) ?? 2
+        breakdownMode = (try? c.decodeIfPresent(PowerBreakdownDisplayMode.self, forKey: .breakdownMode)) ?? .top3
+    }
 
     var clampedIntervalSeconds: Int {
         if Self.allowedIntervals.contains(refreshIntervalSeconds) {
@@ -36,15 +69,65 @@ struct PowerMonitorPreferences: Codable, Equatable {
     }
 }
 
+enum PowerSubComponentKind: String, Equatable {
+    case soc
+    case chargingLoss
+    case memory
+    case wirelessSystem
+    case board5V
+    case usbPeripherals
+    case ssd
+    case boardAndOther
+    case otherRemainder
+
+    var displayLabel: String {
+        switch self {
+        case .soc: return "芯片算力 (SoC)"
+        case .chargingLoss: return "充电电路损耗"
+        case .memory: return "统一内存 (DRAM)"
+        case .wirelessSystem: return "无线与外围系统"
+        case .board5V: return "板载 5V (音频/键盘)"
+        case .usbPeripherals: return "USB 外设供电"
+        case .ssd: return "SSD 闪存"
+        case .boardAndOther: return "主板稳压与底噪"
+        case .otherRemainder: return "其余硬件"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .soc: return "芯片"
+        case .chargingLoss: return "充电损耗"
+        case .memory: return "内存"
+        case .wirelessSystem: return "无线"
+        case .board5V: return "板载"
+        case .usbPeripherals: return "USB"
+        case .ssd: return "SSD"
+        case .boardAndOther: return "底噪"
+        case .otherRemainder: return "其余"
+        }
+    }
+}
+
+struct PowerSubComponent: Equatable {
+    var kind: PowerSubComponentKind
+    var label: String
+    var watts: Double
+    var ratio: Double
+}
+
 enum PowerSampleSource: Equatable {
-    case smc(totalKey: String, displayKey: String?, socKey: String?)
+    case smc(totalKey: String, displayKey: String?, socKey: String?, extraRailCount: Int = 0)
     case batteryTelemetryFallback
     case unavailable
 
     var descriptionText: String {
         switch self {
-        case .smc(let totalKey, let displayKey, let socKey):
-            let parts = [totalKey, displayKey, socKey].compactMap { $0 }
+        case .smc(let totalKey, let displayKey, let socKey, let extraRailCount):
+            var parts = [totalKey, displayKey, socKey].compactMap { $0 }
+            if extraRailCount > 0 {
+                parts.append("+\(extraRailCount)子轨")
+            }
             return "AppleSMC (\(parts.joined(separator: " / ")))"
         case .batteryTelemetryFallback:
             return "AppleSmartBattery (SystemLoad 降级)"
@@ -60,6 +143,12 @@ struct RawPowerSample: Equatable {
     var socWatts: Double?
     var adapterWatts: Double?
     var source: PowerSampleSource
+    var mainRailWatts: Double? = nil
+    var memoryWatts: Double? = nil
+    var wirelessSysWatts: Double? = nil
+    var board5VWatts: Double? = nil
+    var usb5VWatts: Double? = nil
+    var ssdWatts: Double? = nil
 }
 
 struct PowerSample: Equatable {
@@ -70,6 +159,7 @@ struct PowerSample: Equatable {
     var socWatts: Double?
     var boardWatts: Double?
     var adapterWatts: Double?
+    var subComponents: [PowerSubComponent]
     var source: PowerSampleSource
 
     static func compose(
@@ -97,25 +187,97 @@ struct PowerSample: Equatable {
             other = nil
         }
 
-        let cleanSoc: Double?
-        let cleanBoard: Double?
-        if let o = other, let rawSoc = raw.socWatts, rawSoc.isFinite {
-            let clamped = min(o, max(0.0, rawSoc))
-            let socVal = (clamped < 0.03) ? 0.0 : clamped
-            let boardRaw = max(0.0, o - socVal)
-            let boardVal = (boardRaw < 0.03) ? 0.0 : boardRaw
-            cleanSoc = socVal
-            cleanBoard = boardVal
-        } else {
-            cleanSoc = nil
-            cleanBoard = nil
-        }
-
         let cleanAdapter: Double?
         if let a = raw.adapterWatts, a.isFinite, a > 0.05 {
             cleanAdapter = a
         } else {
             cleanAdapter = nil
+        }
+
+        let cleanSoc: Double?
+        let cleanBoard: Double?
+        var components: [PowerSubComponent] = []
+
+        if let o = other {
+            let hasAnySubRail = [
+                raw.socWatts,
+                raw.memoryWatts,
+                raw.wirelessSysWatts,
+                raw.board5VWatts,
+                raw.usb5VWatts,
+                raw.ssdWatts,
+                raw.mainRailWatts
+            ].contains { $0 != nil && $0!.isFinite }
+
+            if let rawSoc = raw.socWatts, rawSoc.isFinite {
+                let clamped = min(o, max(0.0, rawSoc))
+                let socVal = (clamped < 0.03) ? 0.0 : clamped
+                let boardRaw = max(0.0, o - socVal)
+                let boardVal = (boardRaw < 0.03) ? 0.0 : boardRaw
+                cleanSoc = socVal
+                cleanBoard = boardVal
+            } else {
+                cleanSoc = nil
+                cleanBoard = nil
+            }
+
+            if hasAnySubRail {
+                var remaining = o
+                var measuredItems: [(PowerSubComponentKind, Double)] = []
+
+                func allocate(_ kind: PowerSubComponentKind, rawValue: Double?, floorZero: Double = 0.0) {
+                    guard let v = rawValue, v.isFinite else { return }
+                    let cleaned = max(0.0, v)
+                    let taken = min(remaining, cleaned < floorZero ? 0.0 : cleaned)
+                    remaining = max(0.0, remaining - taken)
+                    measuredItems.append((kind, taken))
+                }
+
+                // 1. Allocate SoC core first (largest active compute rail)
+                allocate(.soc, rawValue: raw.socWatts, floorZero: 0.03)
+
+                // 2. Charging & DC-DC conversion overhead (only meaningful when AC adapter is supplying power)
+                if cleanAdapter != nil, let pmvr = raw.mainRailWatts, pmvr.isFinite {
+                    let rawLoss = max(0.0, o - max(0.0, pmvr))
+                    if rawLoss > 0.20 {
+                        let lossTaken = min(remaining, rawLoss)
+                        remaining = max(0.0, remaining - lossTaken)
+                        measuredItems.append((.chargingLoss, lossTaken))
+                    }
+                }
+
+                // 3. Dedicated hardware sub-rails under main logic board
+                allocate(.memory, rawValue: raw.memoryWatts)
+                allocate(.wirelessSystem, rawValue: raw.wirelessSysWatts)
+                allocate(.board5V, rawValue: raw.board5VWatts)
+                allocate(.usbPeripherals, rawValue: raw.usb5VWatts)
+                allocate(.ssd, rawValue: raw.ssdWatts)
+
+                // 4. Residual board VRM + panel TCON/120Hz driver + uninstrumented rails
+                if remaining >= 0.03 || measuredItems.isEmpty {
+                    measuredItems.append((.boardAndOther, remaining < 0.03 ? 0.0 : remaining))
+                }
+
+                let denom = o > 0.05 ? o : 1.0
+                components = measuredItems
+                    .map { (kind, w) in
+                        PowerSubComponent(
+                            kind: kind,
+                            label: kind.displayLabel,
+                            watts: w,
+                            ratio: o > 0.05 ? max(0.0, min(1.0, w / denom)) : 0.0
+                        )
+                    }
+                    .sorted { lhs, rhs in
+                        if abs(lhs.watts - rhs.watts) > 0.001 {
+                            return lhs.watts > rhs.watts
+                        }
+                        return lhs.kind.rawValue < rhs.kind.rawValue
+                    }
+            }
+        } else {
+            cleanSoc = nil
+            cleanBoard = nil
         }
 
         return PowerSample(
@@ -126,8 +288,42 @@ struct PowerSample: Equatable {
             socWatts: cleanSoc,
             boardWatts: cleanBoard,
             adapterWatts: cleanAdapter,
+            subComponents: components,
             source: raw.source
         )
+    }
+
+    /// Formats the non-display breakdown for either compact Top-3 (+ remainder) or full expanded rail list.
+    func displayedSubComponents(mode: PowerBreakdownDisplayMode) -> [PowerSubComponent] {
+        guard !subComponents.isEmpty else { return [] }
+        switch mode {
+        case .allRails:
+            return subComponents
+        case .top3:
+            let significant = subComponents.filter { $0.watts >= 0.03 }
+            let ordered = significant.isEmpty ? Array(subComponents.prefix(3)) : significant
+            if ordered.count <= 3 {
+                return ordered
+            }
+            let top = Array(ordered.prefix(3))
+            let tail = Array(ordered.dropFirst(3))
+            let tailWatts = tail.reduce(0.0) { $0 + $1.watts }
+            let totalOther = otherWatts ?? (top.reduce(0.0) { $0 + $1.watts } + tailWatts)
+            guard tailWatts >= 0.05 else {
+                return top
+            }
+            let shortNames = tail.prefix(3).map(\.kind.shortName).joined(separator: "/")
+            let tailLabel = shortNames.isEmpty ? "其余硬件" : "其余 (\(shortNames)\(tail.count > 3 ? "等" : ""))"
+            let tailRatio = totalOther > 0.05 ? max(0.0, min(1.0, tailWatts / totalOther)) : 0.0
+            return top + [
+                PowerSubComponent(
+                    kind: .otherRemainder,
+                    label: tailLabel,
+                    watts: tailWatts,
+                    ratio: tailRatio
+                )
+            ]
+        }
     }
 }
 
@@ -353,6 +549,12 @@ final class LiveSMCPowerReader: PowerTelemetryReading {
     private static let displayKeyCandidates = ["PBLR", "PDBR", "PBwo"]
     private static let socKeyCandidates = ["PHPC", "PHPS", "PM0R", "PC0R"]
     private static let adapterKeyCandidates = ["PDTR"]
+    private static let mainRailKeyCandidates = ["PMVR"]
+    private static let memoryKeyCandidates = ["PZD1"]
+    private static let wirelessSysKeyCandidates = ["PPSR"]
+    private static let board5VKeyCandidates = ["PO5R"]
+    private static let usb5VKeyCandidates = ["PU5r"]
+    private static let ssdKeyCandidates = ["PNan"]
 
     private var conn: io_connect_t = IO_OBJECT_NULL
     private var didProbeKeys = false
@@ -360,6 +562,12 @@ final class LiveSMCPowerReader: PowerTelemetryReading {
     private var displayKey: CachedKey?
     private var socKey: CachedKey?
     private var adapterKey: CachedKey?
+    private var mainRailKey: CachedKey?
+    private var memoryKey: CachedKey?
+    private var wirelessSysKey: CachedKey?
+    private var board5VKey: CachedKey?
+    private var usb5VKey: CachedKey?
+    private var ssdKey: CachedKey?
 
     deinit {
         close()
@@ -375,6 +583,48 @@ final class LiveSMCPowerReader: PowerTelemetryReading {
         displayKey = nil
         socKey = nil
         adapterKey = nil
+        mainRailKey = nil
+        memoryKey = nil
+        wirelessSysKey = nil
+        board5VKey = nil
+        usb5VKey = nil
+        ssdKey = nil
+    }
+
+    private func buildSampleFromActiveKeys() -> RawPowerSample? {
+        guard let tKey = totalKey, let totalVal = readPowerKey(tKey) else { return nil }
+        let dispVal = displayKey.flatMap { readPowerKey($0) }
+        let socVal = socKey.flatMap { readPowerKey($0) }
+        let adapterVal = adapterKey.flatMap { readPowerKey($0) }
+        let mainRailVal = mainRailKey.flatMap { readPowerKey($0) }
+        let memVal = memoryKey.flatMap { readPowerKey($0) }
+        let wirelessVal = wirelessSysKey.flatMap { readPowerKey($0) }
+        let board5VVal = board5VKey.flatMap { readPowerKey($0) }
+        let usb5VVal = usb5VKey.flatMap { readPowerKey($0) }
+        let ssdVal = ssdKey.flatMap { readPowerKey($0) }
+
+        let extraCount = [mainRailKey, memoryKey, wirelessSysKey, board5VKey, usb5VKey, ssdKey]
+            .compactMap { $0 }
+            .count
+
+        return RawPowerSample(
+            totalWatts: totalVal,
+            displayWatts: dispVal,
+            socWatts: socVal,
+            adapterWatts: adapterVal,
+            source: .smc(
+                totalKey: tKey.name,
+                displayKey: displayKey?.name,
+                socKey: socKey?.name,
+                extraRailCount: extraCount
+            ),
+            mainRailWatts: mainRailVal,
+            memoryWatts: memVal,
+            wirelessSysWatts: wirelessVal,
+            board5VWatts: board5VVal,
+            usb5VWatts: usb5VVal,
+            ssdWatts: ssdVal
+        )
     }
 
     func samplePower() -> RawPowerSample? {
@@ -382,41 +632,15 @@ final class LiveSMCPowerReader: PowerTelemetryReading {
             if !didProbeKeys {
                 probeKeys()
             }
-            if let tKey = totalKey, let totalVal = readPowerKey(tKey) {
-                let dispVal = displayKey.flatMap { readPowerKey($0) }
-                let socVal = socKey.flatMap { readPowerKey($0) }
-                let adapterVal = adapterKey.flatMap { readPowerKey($0) }
-                return RawPowerSample(
-                    totalWatts: totalVal,
-                    displayWatts: dispVal,
-                    socWatts: socVal,
-                    adapterWatts: adapterVal,
-                    source: .smc(
-                        totalKey: tKey.name,
-                        displayKey: displayKey?.name,
-                        socKey: socKey?.name
-                    )
-                )
+            if let sample = buildSampleFromActiveKeys() {
+                return sample
             }
             // Retry once on transient connection reset
             close()
             if ensureOpen() {
                 probeKeys()
-                if let tKey = totalKey, let totalVal = readPowerKey(tKey) {
-                    let dispVal = displayKey.flatMap { readPowerKey($0) }
-                    let socVal = socKey.flatMap { readPowerKey($0) }
-                    let adapterVal = adapterKey.flatMap { readPowerKey($0) }
-                    return RawPowerSample(
-                        totalWatts: totalVal,
-                        displayWatts: dispVal,
-                        socWatts: socVal,
-                        adapterWatts: adapterVal,
-                        source: .smc(
-                            totalKey: tKey.name,
-                            displayKey: displayKey?.name,
-                            socKey: socKey?.name
-                        )
-                    )
+                if let sample = buildSampleFromActiveKeys() {
+                    return sample
                 }
             }
         }
@@ -488,6 +712,12 @@ final class LiveSMCPowerReader: PowerTelemetryReading {
         displayKey = probeFirstKey(in: Self.displayKeyCandidates)
         socKey = probeFirstKey(in: Self.socKeyCandidates)
         adapterKey = probeFirstKey(in: Self.adapterKeyCandidates)
+        mainRailKey = probeFirstKey(in: Self.mainRailKeyCandidates)
+        memoryKey = probeFirstKey(in: Self.memoryKeyCandidates)
+        wirelessSysKey = probeFirstKey(in: Self.wirelessSysKeyCandidates)
+        board5VKey = probeFirstKey(in: Self.board5VKeyCandidates)
+        usb5VKey = probeFirstKey(in: Self.usb5VKeyCandidates)
+        ssdKey = probeFirstKey(in: Self.ssdKeyCandidates)
     }
 
     private func readPowerKey(_ key: CachedKey) -> Double? {
@@ -906,6 +1136,16 @@ final class PowerMonitorController {
             guard let self, !self.isStopped else { return }
             guard self.preferences.barMetric != metric else { return }
             self.preferences.barMetric = metric
+            self.store.save(self.preferences)
+            self.emitStateOnQueue()
+        }
+    }
+
+    func setBreakdownMode(_ mode: PowerBreakdownDisplayMode) {
+        queue.async { [weak self] in
+            guard let self, !self.isStopped else { return }
+            guard self.preferences.breakdownMode != mode else { return }
+            self.preferences.breakdownMode = mode
             self.store.save(self.preferences)
             self.emitStateOnQueue()
         }

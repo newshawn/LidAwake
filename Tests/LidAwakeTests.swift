@@ -3021,6 +3021,82 @@ runTest("WPSAutoCleaner: System wake expires overdue countdown immediately and d
     check(ctrl.state.phase == .disabled && !ctrl.state.isTimerScheduled, "Disabled state has zero timer")
 }
 
+runTest("PowerMonitor: Multi-rail conservation, AC charging-loss split, Top 3 ranking, and backward-compatible prefs") {
+    let src = PowerSampleSource.smc(totalKey: "PSTR", displayKey: "PBLR", socKey: "PHPC", extraRailCount: 6)
+
+    // AC fast-charging sample matching live M5 audit: PSTR=13.9, PBLR=2.1, PMVR=9.3 -> other=11.8, chargingLoss=2.5
+    let acSample = PowerSample.compose(
+        monotonicTime: 200,
+        raw: RawPowerSample(
+            totalWatts: 13.9,
+            displayWatts: 2.1,
+            socWatts: 5.2,
+            adapterWatts: 47.0,
+            source: src,
+            mainRailWatts: 9.3,
+            memoryWatts: 0.8,
+            wirelessSysWatts: 0.5,
+            board5VWatts: 0.3,
+            usb5VWatts: 0.03,
+            ssdWatts: 0.04
+        )
+    )
+    let sumAll = acSample.subComponents.reduce(0.0) { $0 + $1.watts }
+    check(abs(sumAll - (acSample.otherWatts ?? 0)) < 0.02, "All sub-rails strictly conserve otherWatts (sum=\(sumAll), other=\(acSample.otherWatts ?? -1))")
+    check(acSample.subComponents.contains { $0.kind == .chargingLoss && abs($0.watts - 2.5) < 0.05 }, "AC fast-charging isolates ~2.5W chargingLoss")
+
+    let top3 = acSample.displayedSubComponents(mode: .top3)
+    check(top3.count == 4, "Top 3 mode produces Top 3 + 1 remainder row (got \(top3.count))")
+    check(top3[0].kind == .soc && top3[1].kind == .chargingLoss && top3[2].kind == .boardAndOther && top3[3].kind == .otherRemainder,
+          "Top 3 ordered by watts descending with remainder last: \(top3.map(\.kind))")
+    let topSum = top3.reduce(0.0) { $0 + $1.watts }
+    check(abs(topSum - (acSample.otherWatts ?? 0)) < 0.02, "Top 3 + remainder still strictly conserves otherWatts")
+
+    let allRails = acSample.displayedSubComponents(mode: .allRails)
+    check(allRails.count == 8, "All-rails mode exposes all 8 hardware components (got \(allRails.count))")
+
+    // Battery mode with high-draw USB external SSD (4.5W) -> USB jumps into Top 3 and chargingLoss absent
+    let usbSample = PowerSample.compose(
+        monotonicTime: 202,
+        raw: RawPowerSample(
+            totalWatts: 12.0,
+            displayWatts: 2.0,
+            socWatts: 3.0,
+            adapterWatts: nil,
+            source: src,
+            mainRailWatts: 9.9,
+            memoryWatts: 0.8,
+            wirelessSysWatts: 0.4,
+            board5VWatts: 0.2,
+            usb5VWatts: 4.5,
+            ssdWatts: 0.1
+        )
+    )
+    check(!usbSample.subComponents.contains { $0.kind == .chargingLoss }, "Battery mode must never report chargingLoss")
+    let usbTop3 = usbSample.displayedSubComponents(mode: .top3)
+    check(usbTop3.first?.kind == .usbPeripherals && abs(usbTop3.first!.watts - 4.5) < 0.01, "High-draw USB peripheral rises to #1 in Top 3")
+
+    // Legacy preferences JSON without breakdownMode decodes cleanly to .top3
+    let legacyJSON = #"{"isEnabled":true,"barMetric":"realtime","refreshIntervalSeconds":2}"#.data(using: .utf8)!
+    let decoded = try? JSONDecoder().decode(PowerMonitorPreferences.self, from: legacyJSON)
+    check(decoded != nil && decoded!.breakdownMode == .top3 && decoded!.isEnabled, "Legacy prefs JSON defaults breakdownMode to .top3")
+
+    // Card height dynamically grows from .top3 to .allRails without crashing
+    let card = PowerMenuCardView(frame: .zero)
+    var st = PowerMonitorUIState()
+    st.isEnabled = true
+    st.latest = acSample
+    st.history = [acSample]
+    st.latestMonotonicTime = 200
+    st.preferences.breakdownMode = .top3
+    card.update(state: st)
+    let top3H = card.frame.height
+    st.preferences.breakdownMode = .allRails
+    card.update(state: st)
+    let allH = card.frame.height
+    check(allH > top3H && card.frame.width == PowerMenuCardView.cardWidth, "Card expands cleanly for allRails mode (\(top3H) -> \(allH))")
+}
+
 // MARK: - Summary
 
 print("\nExecuted \(totalTests) checks, \(failedTests.count) failures.")
