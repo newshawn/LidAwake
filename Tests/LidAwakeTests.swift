@@ -2747,6 +2747,274 @@ runTest("PowerMonitor: Two-line bar formatting and PowerMenuCardView smoke test"
     check(card.frame.height < heightWithSplit, "Card compacts height cleanly when SoC split unavailable")
 }
 
+// MARK: - WPS Auto Cleaner Unit Tests
+
+final class MockWPSProcessBackend: WPSProcessBackend {
+    var currentUID: uid_t = 501
+    var selfPID: Int32 = 9999
+    var bundlePath: String? = "/Applications/wpsoffice.app"
+    var mainRunning = false
+    var mainActive = false
+    var mainDeclinesTerminate = false
+    var processes: [ManagedProcessInfo] = []
+    var gracefulTerminateRequests = 0
+    var signalsSent: [(sig: Int32, pid: Int32)] = []
+
+    func resolvedBundlePath() -> String? { bundlePath }
+    func isMainAppRunning() -> Bool { mainRunning }
+    func isMainAppActive() -> Bool { mainActive }
+
+    func requestMainAppGracefulTerminate() -> Bool {
+        gracefulTerminateRequests += 1
+        if !mainDeclinesTerminate {
+            mainRunning = false
+            mainActive = false
+        }
+        return true
+    }
+
+    func listOwnedProcessesMatching(prefixes: [String]) -> [ManagedProcessInfo] {
+        processes.filter {
+            WPSProcessMatcher.matches(
+                executablePath: $0.executablePath,
+                processUID: $0.uid,
+                currentUID: currentUID,
+                pid: $0.pid,
+                selfPID: selfPID,
+                allowedPrefixes: prefixes
+            )
+        }
+    }
+
+    func sendSignal(_ signal: Int32, to pid: Int32) -> Bool {
+        signalsSent.append((signal, pid))
+        if signal == SIGKILL {
+            processes.removeAll { $0.pid == pid }
+        }
+        return true
+    }
+}
+
+final class InMemoryWPSCleanerStore: WPSCleanerPreferencesStore {
+    var saved: WPSCleanerPreferences?
+    init(initial: WPSCleanerPreferences? = nil) { saved = initial }
+    func load() -> WPSCleanerPreferences? { saved }
+    func save(_ prefs: WPSCleanerPreferences) { saved = prefs }
+}
+
+runTest("WPSAutoCleaner: Path matcher strict prefix, UID, and self-PID protection") {
+    let prefixes = WPSProcessMatcher.normalizedPrefixes(bundlePath: "/Applications/wpsoffice.app")
+    check(
+        WPSProcessMatcher.matches(
+            executablePath: "/Applications/wpsoffice.app/Contents/SharedSupport/wpscloudsvr.app/Contents/MacOS/wpscloudsvr",
+            processUID: 501, currentUID: 501, pid: 100, selfPID: 999, allowedPrefixes: prefixes
+        ),
+        "Matches embedded wpscloudsvr under bundle prefix"
+    )
+    check(
+        !WPSProcessMatcher.matches(
+            executablePath: "/Applications/wpsoffice2.app/Contents/MacOS/wpsoffice2",
+            processUID: 501, currentUID: 501, pid: 101, selfPID: 999, allowedPrefixes: prefixes
+        ),
+        "Rejects sibling app name sharing prefix without trailing slash"
+    )
+    check(
+        !WPSProcessMatcher.matches(
+            executablePath: "/Applications/wpsoffice.app/Contents/MacOS/wpsoffice",
+            processUID: 0, currentUID: 501, pid: 102, selfPID: 999, allowedPrefixes: prefixes
+        ),
+        "Rejects non-matching UID"
+    )
+    check(
+        !WPSProcessMatcher.matches(
+            executablePath: "/Applications/wpsoffice.app/Contents/MacOS/wpsoffice",
+            processUID: 501, currentUID: 501, pid: 999, selfPID: 999, allowedPrefixes: prefixes
+        ),
+        "Never matches self PID"
+    )
+}
+
+runTest("WPSAutoCleaner: Foreground/background 15m countdown, reset on return, and clean graceful sweep") {
+    var now = Date(timeIntervalSince1970: 1_800_000_000)
+    let backend = MockWPSProcessBackend()
+    let store = InMemoryWPSCleanerStore()
+    let ctrl = WPSAutoCleanerController(
+        backend: backend,
+        store: store,
+        nowDate: { now },
+        scheduleTimers: false,
+        deliverOnMainQueue: false
+    )
+
+    // Startup with WPS not running -> zero timer
+    ctrl.performSyncForTesting { $0.reconcileInitialStateSyncForTesting() }
+    check(ctrl.state.phase == .notRunning && !ctrl.state.isTimerScheduled, "Zero timer when WPS not running")
+
+    // User launches WPS in foreground
+    backend.mainRunning = true
+    backend.mainActive = true
+    backend.processes = [
+        ManagedProcessInfo(pid: 201, executablePath: "/Applications/wpsoffice.app/Contents/SharedSupport/wpscloudsvr.app/Contents/MacOS/wpscloudsvr", uid: 501),
+        ManagedProcessInfo(pid: 202, executablePath: "/Applications/wpsoffice.app/Contents/SharedSupport/wpsbackend.app/Contents/MacOS/wpsbackend", uid: 501)
+    ]
+    ctrl.performSyncForTesting { $0.handleLaunchedSyncForTesting(WPSProcessMatcher.bundleIdentifier) }
+    check(ctrl.state.phase == .activeInForeground && !ctrl.state.isTimerScheduled, "Active foreground WPS has no countdown timer")
+
+    // User switches to Chrome -> starts 15m countdown
+    backend.mainActive = false
+    ctrl.performSyncForTesting { $0.handleActivatedSyncForTesting("com.google.Chrome") }
+    if case .backgroundCountdown(let deadline) = ctrl.state.phase {
+        check(abs(deadline.timeIntervalSince(now) - 900.0) < 1.0 && ctrl.state.isTimerScheduled, "15m countdown armed")
+    } else {
+        check(false, "Expected backgroundCountdown phase")
+    }
+
+    // 10 minutes later user returns to WPS -> countdown canceled
+    now = now.addingTimeInterval(600)
+    backend.mainActive = true
+    ctrl.performSyncForTesting { $0.handleActivatedSyncForTesting(WPSProcessMatcher.bundleIdentifier) }
+    check(ctrl.state.phase == .activeInForeground && !ctrl.state.isTimerScheduled, "Returning to WPS cancels countdown")
+
+    // Leaves WPS again, switches across multiple other apps -> deadline NOT extended
+    backend.mainActive = false
+    let leftAt = now
+    ctrl.performSyncForTesting { $0.handleActivatedSyncForTesting("com.apple.Safari") }
+    now = now.addingTimeInterval(300)
+    ctrl.performSyncForTesting { $0.handleActivatedSyncForTesting("com.google.Chrome") }
+    if case .backgroundCountdown(let deadline) = ctrl.state.phase {
+        check(abs(deadline.timeIntervalSince(leftAt) - 900.0) < 1.0, "Switching among other apps preserves original deadline")
+    } else {
+        check(false, "Countdown must stay intact across unrelated app switches")
+    }
+
+    // Advance to full 15m -> graceful terminate -> residual cloud daemons swept with SIGTERM then SIGKILL
+    now = leftAt.addingTimeInterval(900)
+    ctrl.performSyncForTesting {
+        $0.fireIdleDeadlineIfDueForTesting()
+        $0.runPendingStepForTesting()
+    }
+    check(backend.gracefulTerminateRequests == 1, "Graceful terminate requested once")
+    check(backend.signalsSent.contains { $0.sig == SIGTERM && $0.pid == 201 }, "SIGTERM sent to wpscloudsvr")
+    check(backend.signalsSent.contains { $0.sig == SIGTERM && $0.pid == 202 }, "SIGTERM sent to wpsbackend")
+    check(ctrl.state.phase == .notRunning && ctrl.state.cleanedCount == 1, "Transitioned cleanly to notRunning")
+
+    // Follow-up SIGKILL only targets stubborn matching PIDs; verify PID reuse safety (202 replaced by another app)
+    backend.processes = [
+        ManagedProcessInfo(pid: 201, executablePath: "/Applications/wpsoffice.app/Contents/SharedSupport/wpscloudsvr.app/Contents/MacOS/wpscloudsvr", uid: 501),
+        ManagedProcessInfo(pid: 202, executablePath: "/Applications/Safari.app/Contents/MacOS/Safari", uid: 501)
+    ]
+    ctrl.performSyncForTesting { $0.runPendingForceKillForTesting() }
+    check(backend.signalsSent.contains { $0.sig == SIGKILL && $0.pid == 201 }, "SIGKILL sent to stubborn wpscloudsvr")
+    check(!backend.signalsSent.contains { $0.sig == SIGKILL && $0.pid == 202 }, "Recycled PID belonging to Safari NOT SIGKILLed")
+}
+
+runTest("WPSAutoCleaner: Unsaved document protection preserves main app; opt-out force mode kills all") {
+    var now = Date(timeIntervalSince1970: 1_800_100_000)
+    let backend = MockWPSProcessBackend()
+    backend.mainRunning = true
+    backend.mainActive = false
+    backend.mainDeclinesTerminate = true
+    backend.processes = [
+        ManagedProcessInfo(pid: 300, executablePath: "/Applications/wpsoffice.app/Contents/MacOS/wpsoffice", uid: 501),
+        ManagedProcessInfo(pid: 301, executablePath: "/Applications/wpsoffice.app/Contents/SharedSupport/wpscloudsvr.app/Contents/MacOS/wpscloudsvr", uid: 501)
+    ]
+    let ctrl = WPSAutoCleanerController(
+        backend: backend,
+        store: InMemoryWPSCleanerStore(),
+        nowDate: { now },
+        scheduleTimers: false,
+        deliverOnMainQueue: false
+    )
+
+    ctrl.performSyncForTesting { $0.reconcileInitialStateSyncForTesting() }
+    now = now.addingTimeInterval(900)
+    ctrl.performSyncForTesting {
+        $0.fireIdleDeadlineIfDueForTesting()
+        $0.runPendingStepForTesting()
+    }
+    check(ctrl.state.phase == .skippedUnsaved, "Unsaved document blocks auto-kill with skippedUnsaved state")
+    check(backend.signalsSent.isEmpty, "Zero SIGTERM/SIGKILL sent when unsaved doc protection triggers")
+
+    // Opt out of unsaved protection -> cleanNow force-terminates all matching WPS processes
+    ctrl.performSyncForTesting {
+        $0.setProtectUnsavedSyncForTesting(false)
+        $0.cleanNowSyncForTesting()
+        $0.runPendingStepForTesting()
+    }
+    check(backend.signalsSent.contains { $0.sig == SIGTERM && $0.pid == 300 }, "Force mode signals main WPS process")
+    check(backend.signalsSent.contains { $0.sig == SIGTERM && $0.pid == 301 }, "Force mode signals wpscloudsvr")
+    check(ctrl.state.phase == .notRunning, "State returns to notRunning after force cleanup")
+}
+
+runTest("WPSAutoCleaner: Manual Cmd+Q quit sweeps residual cloud daemons and aborts if relaunched") {
+    let now = Date(timeIntervalSince1970: 1_800_200_000)
+    let backend = MockWPSProcessBackend()
+    backend.mainRunning = true
+    backend.mainActive = true
+    backend.processes = [
+        ManagedProcessInfo(pid: 401, executablePath: "/Applications/wpsoffice.app/Contents/SharedSupport/wpscloudsvr.app/Contents/MacOS/wpscloudsvr", uid: 501)
+    ]
+    let ctrl = WPSAutoCleanerController(
+        backend: backend,
+        store: InMemoryWPSCleanerStore(),
+        nowDate: { now },
+        scheduleTimers: false,
+        deliverOnMainQueue: false
+    )
+    ctrl.performSyncForTesting { $0.reconcileInitialStateSyncForTesting() }
+
+    // User presses Cmd+Q -> main exits, orphan cloudsvr remains
+    backend.mainRunning = false
+    backend.mainActive = false
+    ctrl.performSyncForTesting { $0.handleTerminatedSyncForTesting(WPSProcessMatcher.bundleIdentifier) }
+    check(ctrl.state.phase == .waitingManualQuitCleanup && ctrl.state.isTimerScheduled, "Manual quit arms 2s cleanup")
+    ctrl.performSyncForTesting { $0.runPendingStepForTesting() }
+    check(backend.signalsSent.contains { $0.sig == SIGTERM && $0.pid == 401 }, "Residual wpscloudsvr swept after manual Cmd+Q")
+    check(ctrl.state.phase == .notRunning && ctrl.state.cleanedCount == 1, "Cleanup counted")
+
+    // Relaunch during 2s grace window aborts cleanup safely
+    backend.signalsSent.removeAll()
+    ctrl.performSyncForTesting { $0.handleTerminatedSyncForTesting(WPSProcessMatcher.bundleIdentifier) }
+    backend.mainRunning = true
+    backend.mainActive = true
+    ctrl.performSyncForTesting {
+        $0.handleLaunchedSyncForTesting(WPSProcessMatcher.bundleIdentifier)
+        $0.runPendingStepForTesting()
+    }
+    check(backend.signalsSent.isEmpty && ctrl.state.phase == .activeInForeground, "Relaunch during grace window aborts cleanup")
+}
+
+runTest("WPSAutoCleaner: System wake expires overdue countdown immediately and disabling clears timer") {
+    var now = Date(timeIntervalSince1970: 1_800_300_000)
+    let backend = MockWPSProcessBackend()
+    backend.mainRunning = true
+    backend.mainActive = false
+    backend.processes = [
+        ManagedProcessInfo(pid: 501, executablePath: "/Applications/wpsoffice.app/Contents/SharedSupport/wpsbackend.app/Contents/MacOS/wpsbackend", uid: 501)
+    ]
+    let ctrl = WPSAutoCleanerController(
+        backend: backend,
+        store: InMemoryWPSCleanerStore(),
+        nowDate: { now },
+        scheduleTimers: false,
+        deliverOnMainQueue: false
+    )
+    ctrl.performSyncForTesting { $0.reconcileInitialStateSyncForTesting() }
+    check(ctrl.state.isTimerScheduled, "Countdown timer scheduled")
+
+    // System sleeps for 25 minutes and wakes
+    now = now.addingTimeInterval(25 * 60)
+    ctrl.performSyncForTesting {
+        $0.handleWakeSyncForTesting()
+        $0.runPendingStepForTesting()
+    }
+    check(backend.gracefulTerminateRequests == 1 && backend.signalsSent.contains { $0.sig == SIGTERM && $0.pid == 501 }, "Wake immediately triggers overdue cleanup")
+
+    // Disabling keeps timer off
+    ctrl.performSyncForTesting { $0.setEnabledSyncForTesting(false) }
+    check(ctrl.state.phase == .disabled && !ctrl.state.isTimerScheduled, "Disabled state has zero timer")
+}
+
 // MARK: - Summary
 
 print("\nExecuted \(totalTests) checks, \(failedTests.count) failures.")

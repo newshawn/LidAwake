@@ -116,6 +116,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var inputSourceGuardState = InputSourceGuardUIState()
     private let powerMonitorController = PowerMonitorController()
     private var powerMonitorState = PowerMonitorUIState()
+    private let wpsCleanerController = WPSAutoCleanerController()
+    private var wpsCleanerState = WPSCleanerUIState()
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isTogglingTrayItems = false
     private let interactiveStateLock = NSLock()
@@ -170,6 +172,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var powerResetHistoryItem: NSMenuItem!
     private var powerSensorStatusItem: NSMenuItem!
 
+    // Grouped WPS Auto Cleaner Submenu
+    private var wpsCleanerMenuItem: NSMenuItem!
+    private var wpsCleanerStatusItem: NSMenuItem!
+    private var wpsCleanerToggleItem: NSMenuItem!
+    private var wpsCleanerIdleItems: [Int: NSMenuItem] = [:]
+    private var wpsCleanerManualQuitItem: NSMenuItem!
+    private var wpsCleanerProtectUnsavedItem: NSMenuItem!
+    private var wpsCleanerCleanNowItem: NSMenuItem!
+
     private var latestState: SessionUIState?
     private var lastLaunchAtLoginState: Bool?
     private var lastStatusVisualKey: String?
@@ -193,9 +204,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         powerMonitorController.onStateChanged = { [weak self] powerState in
             self?.applyPowerMonitorState(powerState)
         }
-        setupWorkspaceObserversForPowerMonitor()
+        wpsCleanerController.onStateChanged = { [weak self] cleanerState in
+            self?.applyWPSCleanerState(cleanerState)
+        }
+        setupWorkspaceObservers()
         powerMonitorController.start()
         applyPowerMonitorState(powerMonitorController.state)
+        wpsCleanerController.start()
+        applyWPSCleanerState(wpsCleanerController.state)
 
         engineQueue.async { [weak self] in
             guard let self else { return }
@@ -247,6 +263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
         workspaceObservers.removeAll()
+        wpsCleanerController.stop()
         powerMonitorController.stop()
         inputSourceGuardController.stop()
         keyboardCleaningController.stop()
@@ -586,6 +603,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         powerMonitorMenuItem.submenu = powerSubmenu
         menu.addItem(powerMonitorMenuItem)
 
+        // 5d. WPS Background Auto Cleaner Submenu
+        wpsCleanerMenuItem = NSMenuItem(title: "WPS 后台清理", action: nil, keyEquivalent: "")
+        wpsCleanerMenuItem.image = menuIcon("leaf.fill")
+        let wpsSubmenu = NSMenu()
+
+        wpsCleanerStatusItem = NSMenuItem(title: "状态：读取中…", action: nil, keyEquivalent: "")
+        wpsCleanerStatusItem.isEnabled = false
+        wpsSubmenu.addItem(wpsCleanerStatusItem)
+
+        wpsSubmenu.addItem(.separator())
+
+        wpsCleanerToggleItem = NSMenuItem(
+            title: "离开前台自动清理 WPS",
+            action: #selector(toggleWPSCleaner),
+            keyEquivalent: ""
+        )
+        wpsCleanerToggleItem.target = self
+        wpsSubmenu.addItem(wpsCleanerToggleItem)
+
+        wpsSubmenu.addItem(.separator())
+
+        let wpsDelayHeader = NSMenuItem(title: "离开前台自动清理时长", action: nil, keyEquivalent: "")
+        wpsDelayHeader.isEnabled = false
+        wpsSubmenu.addItem(wpsDelayHeader)
+
+        let wpsMinutesOptions: [(Int, String)] = [
+            (5, "5 分钟"),
+            (15, "15 分钟（推荐）"),
+            (30, "30 分钟"),
+            (60, "60 分钟")
+        ]
+        for (mins, title) in wpsMinutesOptions {
+            let item = NSMenuItem(title: title, action: #selector(selectWPSIdleMinutes(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = mins
+            wpsCleanerIdleItems[mins] = item
+            wpsSubmenu.addItem(item)
+        }
+
+        wpsSubmenu.addItem(.separator())
+
+        wpsCleanerManualQuitItem = NSMenuItem(
+            title: "手动退出 WPS 时一并清光后台云进程",
+            action: #selector(toggleWPSCleanOnManualQuit),
+            keyEquivalent: ""
+        )
+        wpsCleanerManualQuitItem.target = self
+        wpsSubmenu.addItem(wpsCleanerManualQuitItem)
+
+        wpsCleanerProtectUnsavedItem = NSMenuItem(
+            title: "未保存文档保护（优先优雅退出，防丢稿）",
+            action: #selector(toggleWPSProtectUnsaved),
+            keyEquivalent: ""
+        )
+        wpsCleanerProtectUnsavedItem.target = self
+        wpsSubmenu.addItem(wpsCleanerProtectUnsavedItem)
+
+        wpsSubmenu.addItem(.separator())
+
+        wpsCleanerCleanNowItem = NSMenuItem(
+            title: "立即清理 WPS 全部后台进程",
+            action: #selector(cleanWPSNow),
+            keyEquivalent: ""
+        )
+        wpsCleanerCleanNowItem.target = self
+        wpsSubmenu.addItem(wpsCleanerCleanNowItem)
+
+        wpsCleanerMenuItem.submenu = wpsSubmenu
+        menu.addItem(wpsCleanerMenuItem)
+
         menu.addItem(.separator())
 
         // 6. Guide & Quit
@@ -611,6 +698,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if powerMonitorState.isEnabled {
             powerCardView.update(state: powerMonitorState)
         }
+        wpsCleanerStatusItem.title = "状态：\(wpsCleanerState.statusLine())"
         powerMonitorController.setMenuOpen(true)
         engineQueue.async { [weak self] in
             self?.controller?.refresh(includeCustomPmset: true)
@@ -1123,9 +1211,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = inputSourceGuardController.restoreLastNonASCIIManually()
     }
 
-    // MARK: - Power Monitor Integration
+    // MARK: - Power Monitor & WPS Cleaner Workspace Integration
 
-    private func setupWorkspaceObserversForPowerMonitor() {
+    private func setupWorkspaceObservers() {
         let nc = NSWorkspace.shared.notificationCenter
         workspaceObservers.append(
             nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
@@ -1145,8 +1233,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         workspaceObservers.append(
             nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.powerMonitorController.setSystemAsleep(false)
+                self?.wpsCleanerController.handleSystemDidWake()
             }
         )
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                self?.wpsCleanerController.handleApplicationActivated(bundleIdentifier: app?.bundleIdentifier)
+            }
+        )
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                self?.wpsCleanerController.handleApplicationLaunched(bundleIdentifier: app?.bundleIdentifier)
+            }
+        )
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                self?.wpsCleanerController.handleApplicationTerminated(bundleIdentifier: app?.bundleIdentifier)
+            }
+        )
+    }
+
+    @objc private func toggleWPSCleaner() {
+        wpsCleanerController.setEnabled(!wpsCleanerState.preferences.isEnabled)
+    }
+
+    @objc private func selectWPSIdleMinutes(_ sender: NSMenuItem) {
+        wpsCleanerController.setIdleMinutes(sender.tag)
+    }
+
+    @objc private func toggleWPSCleanOnManualQuit() {
+        wpsCleanerController.setCleanOnManualQuit(!wpsCleanerState.preferences.cleanOnManualQuit)
+    }
+
+    @objc private func toggleWPSProtectUnsaved() {
+        wpsCleanerController.setProtectUnsavedDocuments(!wpsCleanerState.preferences.protectUnsavedDocuments)
+    }
+
+    @objc private func cleanWPSNow() {
+        wpsCleanerController.cleanNow()
+    }
+
+    private func applyWPSCleanerState(_ newState: WPSCleanerUIState) {
+        wpsCleanerState = newState
+        wpsCleanerStatusItem.title = "状态：\(newState.statusLine())"
+        let enabled = newState.preferences.isEnabled
+        wpsCleanerToggleItem.state = enabled ? .on : .off
+        wpsCleanerManualQuitItem.state = newState.preferences.cleanOnManualQuit ? .on : .off
+        wpsCleanerManualQuitItem.isEnabled = enabled
+        wpsCleanerProtectUnsavedItem.state = newState.preferences.protectUnsavedDocuments ? .on : .off
+        wpsCleanerProtectUnsavedItem.isEnabled = enabled
+        for (mins, item) in wpsCleanerIdleItems {
+            item.state = (mins == newState.preferences.clampedIdleMinutes) ? .on : .off
+            item.isEnabled = enabled
+        }
+        switch newState.phase {
+        case .backgroundCountdown:
+            wpsCleanerMenuItem.title = "WPS 后台清理（计时中）"
+        case .skippedUnsaved:
+            wpsCleanerMenuItem.title = "WPS 后台清理（有未保存文档）"
+        default:
+            wpsCleanerMenuItem.title = "WPS 后台清理"
+        }
     }
 
     @objc private func togglePowerMonitor() {
@@ -1421,6 +1571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             • 清理键盘模式：临时屏蔽键盘与顶部功能键，仅保留触控板可用，擦完后用触控板点悬浮条按钮或菜单栏一键恢复（首次使用需授予「辅助功能」权限）。
             • 输入法保护：在密码框或锁屏触发系统强制切到 ABC 且未自动切回时，离开后立即自动恢复原输入法；平时手动切 ABC 绝不干预。
             • 功耗监测：显式开启后在菜单栏以双行小字实时拆解「屏幕 + 屏幕外」功耗，展开菜单展示实时 / 近 1 分钟 / 近 5 分钟均耗、双色 5 分钟折线图、芯片/外设占比与 Top 3 活跃应用；关闭后零后台采样。
+            • WPS 后台清理：离开前台满 15 分钟自动优雅退出 WPS 并清光 wpscloudsvr / wpsbackend 等后台云进程（默认保护未保存文档不丢稿）；手动 ⌘Q 退出 WPS 时也会自动一并清光残留后台。
 
             【安全底线】
             拔电不会中断咖啡因模式；仅在危急过热或电池 ≤ 20% 时才会自动保护休眠。

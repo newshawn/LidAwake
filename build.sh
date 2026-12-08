@@ -47,6 +47,7 @@ if [[ "$MODE" == "test" ]]; then
     "$SCRIPT_DIR/InputSourceGuard.swift" \
     "$SCRIPT_DIR/PowerMonitor.swift" \
     "$SCRIPT_DIR/PowerDashboardView.swift" \
+    "$SCRIPT_DIR/IdleAppReaper.swift" \
     "$SCRIPT_DIR/Tests/LidAwakeTests.swift" \
     -o "$TEST_BIN"
   echo "Running unit tests..."
@@ -71,6 +72,7 @@ if [[ "$MODE" == "test-tsan" ]]; then
     "$SCRIPT_DIR/InputSourceGuard.swift" \
     "$SCRIPT_DIR/PowerMonitor.swift" \
     "$SCRIPT_DIR/PowerDashboardView.swift" \
+    "$SCRIPT_DIR/IdleAppReaper.swift" \
     "$SCRIPT_DIR/Tests/LidAwakeTests.swift" \
     -o "$TEST_TSAN_BIN"
   echo "Running ThreadSanitizer unit tests..."
@@ -96,6 +98,7 @@ swiftc \
   "$SCRIPT_DIR/InputSourceGuard.swift" \
   "$SCRIPT_DIR/PowerMonitor.swift" \
   "$SCRIPT_DIR/PowerDashboardView.swift" \
+  "$SCRIPT_DIR/IdleAppReaper.swift" \
   "$SCRIPT_DIR/LidAwake.swift" \
   -o "$BUILD_APP/Contents/MacOS/$APP_NAME"
 
