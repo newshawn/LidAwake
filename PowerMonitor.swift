@@ -9,12 +9,14 @@ enum PowerBarMetric: String, CaseIterable, Codable, Equatable {
     case realtime
     case avg1m
     case avg5m
+    case hidden
 
     var menuTitle: String {
         switch self {
         case .realtime: return "实时功耗"
         case .avg1m: return "近 1 分钟均值"
         case .avg5m: return "近 5 分钟均值"
+        case .hidden: return "不在菜单栏显示（仅展开查看）"
         }
     }
 }
@@ -171,9 +173,13 @@ struct PowerMonitorUIState: Equatable {
     var isMenuOpen: Bool = false
     var isTimerActive: Bool = false
 
+    var showsInMenuBar: Bool {
+        isEnabled && preferences.barMetric != .hidden
+    }
+
     /// Metric selected for compact two-line menu bar display.
     var activeBarValues: (total: Double, display: Double?, other: Double?)? {
-        guard isEnabled else { return nil }
+        guard showsInMenuBar else { return nil }
         switch preferences.barMetric {
         case .realtime:
             guard let s = latest else { return nil }
@@ -186,12 +192,15 @@ struct PowerMonitorUIState: Equatable {
             if let a = avg5m { return (a.totalWatts, a.displayWatts, a.otherWatts) }
             if let s = latest { return (s.totalWatts, s.displayWatts, s.otherWatts) }
             return nil
+        case .hidden:
+            return nil
         }
     }
 
     /// Rounded visual cache key so menu bar only redraws when visible 0.1W values actually change.
     var barVisualCacheKey: String {
         guard isEnabled else { return "disabled" }
+        guard showsInMenuBar else { return "hidden" }
         guard let vals = activeBarValues else { return "enabled:pending" }
         let t = Int((vals.total * 10.0).rounded())
         let d = vals.display.map { Int(($0 * 10.0).rounded()) }

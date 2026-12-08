@@ -752,14 +752,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tooltip = "LidAwake：正常模式（合盖即睡）"
         }
 
-        let powerEnabled = powerMonitorState.isEnabled
-        if powerEnabled && powerMonitorState.isDisplayAsleep {
+        let showPowerInBar = powerMonitorState.showsInMenuBar
+        if showPowerInBar && powerMonitorState.isDisplayAsleep {
             // Skip menu bar image redraws while display is asleep / lid closed
             return
         }
 
         let effectiveTooltip: String
-        if powerEnabled, let vals = powerMonitorState.activeBarValues {
+        if showPowerInBar, let vals = powerMonitorState.activeBarValues {
             if let d = vals.display, let o = vals.other {
                 effectiveTooltip = "\(tooltip) · 功耗 \(PowerFormatters.watts(vals.total))（屏 \(PowerFormatters.watts(d)) + 余 \(PowerFormatters.watts(o))）"
             } else {
@@ -776,7 +776,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         lastStatusVisualKey = visualKey
 
-        if powerEnabled {
+        if showPowerInBar {
             let lines = PowerStatusBarRenderer.twoLineTexts(for: powerMonitorState)
             let composite = PowerStatusBarRenderer.renderCompositeImage(
                 symbolName: symbolName,
@@ -1318,7 +1318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func applyPowerMonitorState(_ newState: PowerMonitorUIState) {
-        let wasEnabled = powerMonitorState.isEnabled
+        let wasShowingInBar = powerMonitorState.showsInMenuBar
         powerMonitorState = newState
 
         powerCardMenuItem.isHidden = !newState.isEnabled
@@ -1347,7 +1347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 : newState.sensorDescription
         }
 
-        if let state = latestState, (!newState.isDisplayAsleep || wasEnabled != newState.isEnabled) {
+        if let state = latestState, (!newState.isDisplayAsleep || wasShowingInBar != newState.showsInMenuBar) {
             updateStatusButton(state)
         }
     }

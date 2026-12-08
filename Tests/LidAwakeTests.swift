@@ -2731,6 +2731,12 @@ runTest("PowerMonitor: Two-line bar formatting and PowerMenuCardView smoke test"
     let lines = PowerStatusBarRenderer.twoLineTexts(for: st)
     check(lines.top == "屏 5.7W" && lines.bottom == "余 8.4W", "Two-line text formatted cleanly: \(lines)")
 
+    // Hidden bar metric keeps monitoring active while suppressing menu bar readout redraws
+    var hiddenSt = st
+    hiddenSt.preferences.barMetric = .hidden
+    check(hiddenSt.isEnabled && !hiddenSt.showsInMenuBar && hiddenSt.activeBarValues == nil && hiddenSt.barVisualCacheKey == "hidden",
+          "Hidden bar metric suppresses menu bar readout while keeping monitoring enabled")
+
     let card = PowerMenuCardView(frame: .zero)
     card.update(state: st)
     let heightWithSplit = card.frame.height
