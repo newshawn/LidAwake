@@ -169,6 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var powerMonitorToggleItem: NSMenuItem!
     private var powerBarMetricItems: [PowerBarMetric: NSMenuItem] = [:]
     private var powerBreakdownModeItems: [PowerBreakdownDisplayMode: NSMenuItem] = [:]
+    private var powerBreakdownWindowItems: [PowerBreakdownWindow: NSMenuItem] = [:]
     private var powerIntervalItems: [Int: NSMenuItem] = [:]
     private var powerResetHistoryItem: NSMenuItem!
     private var powerSensorStatusItem: NSMenuItem!
@@ -338,6 +339,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(powerCardSeparatorItem)
 
         powerCardView = PowerMenuCardView(frame: .zero)
+        powerCardView.onBreakdownWindowSelected = { [weak self] window in
+            self?.powerMonitorController.setBreakdownWindow(window)
+        }
         powerCardMenuItem = NSMenuItem()
         powerCardMenuItem.view = powerCardView
         powerCardMenuItem.isHidden = true
@@ -577,6 +581,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.target = self
             item.representedObject = mode.rawValue
             powerBreakdownModeItems[mode] = item
+            powerSubmenu.addItem(item)
+        }
+
+        powerSubmenu.addItem(.separator())
+
+        let breakdownWindowHeader = NSMenuItem(title: "屏幕外构成统计口径", action: nil, keyEquivalent: "")
+        breakdownWindowHeader.isEnabled = false
+        powerSubmenu.addItem(breakdownWindowHeader)
+
+        for win in PowerBreakdownWindow.allCases {
+            let item = NSMenuItem(title: win.menuTitle, action: #selector(selectPowerBreakdownWindow(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = win.rawValue
+            powerBreakdownWindowItems[win] = item
             powerSubmenu.addItem(item)
         }
 
@@ -1330,6 +1348,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         powerMonitorController.setBreakdownMode(mode)
     }
 
+    @objc private func selectPowerBreakdownWindow(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let window = PowerBreakdownWindow(rawValue: raw) else { return }
+        powerMonitorController.setBreakdownWindow(window)
+    }
+
     @objc private func selectPowerRefreshInterval(_ sender: NSMenuItem) {
         powerMonitorController.setRefreshInterval(sender.tag)
     }
@@ -1340,16 +1364,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func applyPowerMonitorState(_ newState: PowerMonitorUIState) {
         let wasShowingInBar = powerMonitorState.showsInMenuBar
+        let prevBreakdownMode = powerMonitorState.preferences.breakdownMode
         powerMonitorState = newState
 
         powerCardMenuItem.isHidden = !newState.isEnabled
         powerCardSeparatorItem.isHidden = !newState.isEnabled
 
-        if newState.isEnabled && newState.isMenuOpen {
+        // Keep card size pre-synchronized when mode changes while closed so NSMenu never clips on next open
+        if newState.isEnabled && (newState.isMenuOpen || prevBreakdownMode != newState.preferences.breakdownMode) {
             powerCardView.update(state: newState)
         }
 
-        let submenuKey = "\(newState.isEnabled)|\(newState.preferences.barMetric.rawValue)|\(newState.preferences.breakdownMode.rawValue)|\(newState.preferences.clampedIntervalSeconds)|\(newState.sensorDescription)"
+        let submenuKey = "\(newState.isEnabled)|\(newState.preferences.barMetric.rawValue)|\(newState.preferences.breakdownMode.rawValue)|\(newState.preferences.breakdownWindow.rawValue)|\(newState.preferences.clampedIntervalSeconds)|\(newState.sensorDescription)"
         if lastPowerSubmenuKey != submenuKey {
             lastPowerSubmenuKey = submenuKey
             powerMonitorMenuItem.title = newState.isEnabled ? "功耗监测（已开启）" : "功耗监测"
@@ -1360,6 +1386,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             for (mode, item) in powerBreakdownModeItems {
                 item.state = (mode == newState.preferences.breakdownMode) ? .on : .off
+                item.isEnabled = newState.isEnabled
+            }
+            for (win, item) in powerBreakdownWindowItems {
+                item.state = (win == newState.preferences.breakdownWindow) ? .on : .off
                 item.isEnabled = newState.isEnabled
             }
             for (sec, item) in powerIntervalItems {

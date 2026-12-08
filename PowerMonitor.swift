@@ -33,11 +33,34 @@ enum PowerBreakdownDisplayMode: String, CaseIterable, Codable, Equatable {
     }
 }
 
+enum PowerBreakdownWindow: String, CaseIterable, Codable, Equatable {
+    case realtime
+    case avg1m
+    case avg5m
+
+    var shortTitle: String {
+        switch self {
+        case .realtime: return "实时"
+        case .avg1m: return "1分"
+        case .avg5m: return "5分"
+        }
+    }
+
+    var menuTitle: String {
+        switch self {
+        case .realtime: return "实时"
+        case .avg1m: return "近 1 分钟均值"
+        case .avg5m: return "近 5 分钟均值"
+        }
+    }
+}
+
 struct PowerMonitorPreferences: Codable, Equatable {
     var isEnabled: Bool = false
     var barMetric: PowerBarMetric = .realtime
     var refreshIntervalSeconds: Int = 2
     var breakdownMode: PowerBreakdownDisplayMode = .top3
+    var breakdownWindow: PowerBreakdownWindow = .avg1m
 
     static let allowedIntervals: [Int] = [1, 2, 5]
 
@@ -45,12 +68,14 @@ struct PowerMonitorPreferences: Codable, Equatable {
         isEnabled: Bool = false,
         barMetric: PowerBarMetric = .realtime,
         refreshIntervalSeconds: Int = 2,
-        breakdownMode: PowerBreakdownDisplayMode = .top3
+        breakdownMode: PowerBreakdownDisplayMode = .top3,
+        breakdownWindow: PowerBreakdownWindow = .avg1m
     ) {
         self.isEnabled = isEnabled
         self.barMetric = barMetric
         self.refreshIntervalSeconds = refreshIntervalSeconds
         self.breakdownMode = breakdownMode
+        self.breakdownWindow = breakdownWindow
     }
 
     init(from decoder: Decoder) throws {
@@ -59,6 +84,7 @@ struct PowerMonitorPreferences: Codable, Equatable {
         barMetric = (try? c.decodeIfPresent(PowerBarMetric.self, forKey: .barMetric)) ?? .realtime
         refreshIntervalSeconds = (try? c.decodeIfPresent(Int.self, forKey: .refreshIntervalSeconds)) ?? 2
         breakdownMode = (try? c.decodeIfPresent(PowerBreakdownDisplayMode.self, forKey: .breakdownMode)) ?? .top3
+        breakdownWindow = (try? c.decodeIfPresent(PowerBreakdownWindow.self, forKey: .breakdownWindow)) ?? .avg1m
     }
 
     var clampedIntervalSeconds: Int {
@@ -236,11 +262,15 @@ struct PowerSample: Equatable {
                 // 1. Allocate SoC core first (largest active compute rail)
                 allocate(.soc, rawValue: raw.socWatts, floorZero: 0.03)
 
-                // 2. Charging & DC-DC conversion overhead (only meaningful when AC adapter is supplying power)
-                if cleanAdapter != nil, let pmvr = raw.mainRailWatts, pmvr.isFinite {
+                // 2. Charging & DC-DC conversion overhead (only meaningful when AC adapter is supplying power).
+                // Cap physically at ~12% of adapter input so 1s PSTR sliding-window lag after a CPU burst
+                // is never misattributed to charging loss.
+                if let adapterW = cleanAdapter, let pmvr = raw.mainRailWatts, pmvr.isFinite {
                     let rawLoss = max(0.0, o - max(0.0, pmvr))
-                    if rawLoss > 0.20 {
-                        let lossTaken = min(remaining, rawLoss)
+                    let physicalCap = max(0.4, adapterW * 0.12)
+                    let boundedLoss = min(rawLoss, physicalCap)
+                    if boundedLoss > 0.20 {
+                        let lossTaken = min(remaining, boundedLoss)
                         remaining = max(0.0, remaining - lossTaken)
                         measuredItems.append((.chargingLoss, lossTaken))
                     }
@@ -295,20 +325,30 @@ struct PowerSample: Equatable {
 
     /// Formats the non-display breakdown for either compact Top-3 (+ remainder) or full expanded rail list.
     func displayedSubComponents(mode: PowerBreakdownDisplayMode) -> [PowerSubComponent] {
-        guard !subComponents.isEmpty else { return [] }
+        PowerSubComponent.formatForDisplay(subComponents, totalOtherWatts: otherWatts, mode: mode)
+    }
+}
+
+extension PowerSubComponent {
+    static func formatForDisplay(
+        _ components: [PowerSubComponent],
+        totalOtherWatts: Double?,
+        mode: PowerBreakdownDisplayMode
+    ) -> [PowerSubComponent] {
+        guard !components.isEmpty else { return [] }
         switch mode {
         case .allRails:
-            return subComponents
+            return components
         case .top3:
-            let significant = subComponents.filter { $0.watts >= 0.03 }
-            let ordered = significant.isEmpty ? Array(subComponents.prefix(3)) : significant
+            let significant = components.filter { $0.watts >= 0.03 }
+            let ordered = significant.isEmpty ? Array(components.prefix(3)) : significant
             if ordered.count <= 3 {
                 return ordered
             }
             let top = Array(ordered.prefix(3))
             let tail = Array(ordered.dropFirst(3))
             let tailWatts = tail.reduce(0.0) { $0 + $1.watts }
-            let totalOther = otherWatts ?? (top.reduce(0.0) { $0 + $1.watts } + tailWatts)
+            let totalOther = totalOtherWatts ?? (top.reduce(0.0) { $0 + $1.watts } + tailWatts)
             guard tailWatts >= 0.05 else {
                 return top
             }
@@ -333,9 +373,14 @@ struct PowerWindowAverage: Equatable {
     var otherWatts: Double?
     var socWatts: Double?
     var boardWatts: Double?
+    var subComponents: [PowerSubComponent] = []
     var coveredSeconds: TimeInterval
     var sampleCount: Int
     var isFullWindow: Bool
+
+    func displayedSubComponents(mode: PowerBreakdownDisplayMode) -> [PowerSubComponent] {
+        PowerSubComponent.formatForDisplay(subComponents, totalOtherWatts: otherWatts, mode: mode)
+    }
 }
 
 struct TopPowerApp: Equatable {
@@ -828,12 +873,46 @@ struct PowerRollingWindow {
         let covered = min(windowSeconds, max(step, span + step))
         let isFull = subset.count >= 2 && span >= (windowSeconds - max(2.0, step))
 
+        // Linear average of per-sample hardware sub-components over the window (eliminates 1s SMC phase lag)
+        var avgSubComponents: [PowerSubComponent] = []
+        if let o = avgOther {
+            var sumsByKind: [PowerSubComponentKind: Double] = [:]
+            var samplesWithSubs = 0
+            for s in subset where !s.subComponents.isEmpty {
+                samplesWithSubs += 1
+                for comp in s.subComponents {
+                    sumsByKind[comp.kind, default: 0.0] += comp.watts
+                }
+            }
+            if samplesWithSubs > 0 {
+                let subDenom = Double(samplesWithSubs)
+                let denomW = o > 0.05 ? o : 1.0
+                avgSubComponents = sumsByKind
+                    .map { (kind, sumW) -> PowerSubComponent in
+                        let avgW = sumW / subDenom
+                        return PowerSubComponent(
+                            kind: kind,
+                            label: kind.displayLabel,
+                            watts: avgW,
+                            ratio: o > 0.05 ? max(0.0, min(1.0, avgW / denomW)) : 0.0
+                        )
+                    }
+                    .sorted { lhs, rhs in
+                        if abs(lhs.watts - rhs.watts) > 0.001 {
+                            return lhs.watts > rhs.watts
+                        }
+                        return lhs.kind.rawValue < rhs.kind.rawValue
+                    }
+            }
+        }
+
         return PowerWindowAverage(
             totalWatts: avgTotal,
             displayWatts: avgDisplay,
             otherWatts: avgOther,
             socWatts: avgSoc,
             boardWatts: avgBoard,
+            subComponents: avgSubComponents,
             coveredSeconds: covered,
             sampleCount: subset.count,
             isFullWindow: isFull
@@ -1146,6 +1225,16 @@ final class PowerMonitorController {
             guard let self, !self.isStopped else { return }
             guard self.preferences.breakdownMode != mode else { return }
             self.preferences.breakdownMode = mode
+            self.store.save(self.preferences)
+            self.emitStateOnQueue()
+        }
+    }
+
+    func setBreakdownWindow(_ window: PowerBreakdownWindow) {
+        queue.async { [weak self] in
+            guard let self, !self.isStopped else { return }
+            guard self.preferences.breakdownWindow != window else { return }
+            self.preferences.breakdownWindow = window
             self.store.save(self.preferences)
             self.emitStateOnQueue()
         }

@@ -3095,6 +3095,63 @@ runTest("PowerMonitor: Multi-rail conservation, AC charging-loss split, Top 3 ra
     card.update(state: st)
     let allH = card.frame.height
     check(allH > top3H && card.frame.width == PowerMenuCardView.cardWidth, "Card expands cleanly for allRails mode (\(top3H) -> \(allH))")
+
+    // Charging loss physical cap prevents 1s PSTR post-burst lag from showing absurd 16.7W charging loss
+    let lagBurstSample = PowerSample.compose(
+        monotonicTime: 210,
+        raw: RawPowerSample(
+            totalWatts: 23.1,
+            displayWatts: 2.1,
+            socWatts: 1.8,
+            adapterWatts: 25.0,
+            source: src,
+            mainRailWatts: 4.3, // instantaneous PMVR dropped while PSTR lagged at 23.1W
+            memoryWatts: 0.8,
+            wirelessSysWatts: 0.4,
+            board5VWatts: 0.2,
+            usb5VWatts: 0.03,
+            ssdWatts: 0.04
+        )
+    )
+    if let lossItem = lagBurstSample.subComponents.first(where: { $0.kind == .chargingLoss }) {
+        check(lossItem.watts <= 25.0 * 0.12 + 0.01, "Charging loss capped physically at <= 12% of adapter input (got \(lossItem.watts))")
+    } else {
+        check(false, "Expected bounded chargingLoss item")
+    }
+
+    // 1m & 5m rolling window sub-component averages conserve avgOtherWatts and switch cleanly
+    var win = PowerRollingWindow()
+    for sec in stride(from: 0.0, through: 300.0, by: 10.0) {
+        let isRecent = sec >= 240.0
+        let sample = PowerSample.compose(
+            monotonicTime: sec,
+            raw: RawPowerSample(
+                totalWatts: isRecent ? 10.0 : 18.0,
+                displayWatts: 2.0,
+                socWatts: isRecent ? 4.0 : 10.0,
+                adapterWatts: nil,
+                source: src,
+                mainRailWatts: isRecent ? 8.0 : 16.0,
+                memoryWatts: 1.0,
+                wirelessSysWatts: 0.5,
+                board5VWatts: 0.3,
+                usb5VWatts: isRecent ? 0.1 : 2.0,
+                ssdWatts: 0.1
+            )
+        )
+        win.append(sample)
+    }
+    let avg1 = win.average(windowSeconds: 60, now: 300, assumedSampleInterval: 10)
+    let avg5 = win.average(windowSeconds: 300, now: 300, assumedSampleInterval: 10)
+    check(avg1 != nil && !avg1!.subComponents.isEmpty, "1m average computes subComponents")
+    check(avg5 != nil && !avg5!.subComponents.isEmpty, "5m average computes subComponents")
+    let sum1 = avg1!.subComponents.reduce(0.0) { $0 + $1.watts }
+    let sum5 = avg5!.subComponents.reduce(0.0) { $0 + $1.watts }
+    check(abs(sum1 - (avg1!.otherWatts ?? 0)) < 0.05, "1m subComponents strictly conserve avgOtherWatts")
+    check(abs(sum5 - (avg5!.otherWatts ?? 0)) < 0.05, "5m subComponents strictly conserve avgOtherWatts")
+    let soc1 = avg1!.subComponents.first(where: { $0.kind == .soc })?.watts ?? 0
+    let soc5 = avg5!.subComponents.first(where: { $0.kind == .soc })?.watts ?? 0
+    check(soc5 > soc1 + 3.0, "5m SoC average (\(soc5)) reflects earlier high-load phase vs 1m (\(soc1))")
 }
 
 // MARK: - Summary

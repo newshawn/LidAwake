@@ -312,10 +312,90 @@ final class PowerSplitBarView: NSView {
     }
 }
 
-// MARK: - Flipped Container Helper
+// MARK: - Clickable Flipped Box Helper
 
 private final class FlippedContainerView: NSView {
     override var isFlipped: Bool { true }
+}
+
+private final class ClickableStatBoxView: NSView {
+    var onClick: (() -> Void)?
+    override var isFlipped: Bool { true }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onClick?()
+        }
+    }
+}
+
+/// Crisp pill selector that stays vivid inside non-key NSMenu windows in both Light & Dark modes.
+private final class PowerPillSegmentedView: NSView {
+    let labels: [String]
+    var selectedIndex: Int = 1 {
+        didSet {
+            if oldValue != selectedIndex { needsDisplay = true }
+        }
+    }
+    var onSelect: ((Int) -> Void)?
+
+    override var isFlipped: Bool { true }
+
+    init(labels: [String]) {
+        self.labels = labels
+        super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard !labels.isEmpty else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(pt) else { return }
+        let idx = min(labels.count - 1, max(0, Int(floor(pt.x / (bounds.width / CGFloat(labels.count))))))
+        if idx != selectedIndex {
+            selectedIndex = idx
+        }
+        onSelect?(idx)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard !labels.isEmpty else { return }
+        let r = bounds
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+
+        let trackPath = NSBezierPath(roundedRect: r, xRadius: 5, yRadius: 5)
+        (isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.06)).setFill()
+        trackPath.fill()
+
+        let segW = r.width / CGFloat(labels.count)
+        let font = NSFont.systemFont(ofSize: 9.5, weight: .medium)
+
+        for (idx, title) in labels.enumerated() {
+            let segRect = NSRect(x: CGFloat(idx) * segW, y: 0, width: segW, height: r.height)
+            let isSelected = (idx == selectedIndex)
+            if isSelected {
+                let pillRect = segRect.insetBy(dx: 1.0, dy: 1.0)
+                let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 4, yRadius: 4)
+                NSColor.systemBlue.withAlphaComponent(isDark ? 0.85 : 0.90).setFill()
+                pillPath.fill()
+            }
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: isSelected ? NSColor.white : NSColor.secondaryLabelColor
+            ]
+            let attr = NSAttributedString(string: title, attributes: attrs)
+            let sz = attr.size()
+            attr.draw(at: NSPoint(
+                x: segRect.minX + (segRect.width - sz.width) / 2.0,
+                y: segRect.minY + (segRect.height - sz.height) / 2.0
+            ))
+        }
+    }
 }
 
 // MARK: - Stats-Style Menu Dashboard Card View
@@ -323,6 +403,9 @@ private final class FlippedContainerView: NSView {
 final class PowerMenuCardView: NSView {
     static let cardWidth: CGFloat = 340.0
     private static let maxSubRailRows = 8
+    private static let fixedTop3Rows = 4
+
+    var onBreakdownWindowSelected: ((PowerBreakdownWindow) -> Void)?
 
     private var currentState = PowerMonitorUIState()
 
@@ -332,7 +415,7 @@ final class PowerMenuCardView: NSView {
     private let splitLegendLabel = NSTextField(labelWithString: "")
 
     // 3-Column Averages Strip (Realtime / 1m / 5m)
-    private let statBoxes: [NSView]
+    private let statBoxes: [ClickableStatBoxView]
     private let statTitles: [NSTextField]
     private let statTotals: [NSTextField]
     private let statSubtitles: [NSTextField]
@@ -343,7 +426,8 @@ final class PowerMenuCardView: NSView {
 
     // Non-Display Hardware Breakdown (Top 3 or All Rails)
     private let splitSectionView = FlippedContainerView(frame: .zero)
-    private let splitHeaderLeft = NSTextField(labelWithString: "屏幕外构成（Top 3）")
+    private let splitHeaderLeft = NSTextField(labelWithString: "屏幕外构成")
+    private let breakdownWindowControl: PowerPillSegmentedView
     private let splitHeaderRight = NSTextField(labelWithString: "")
     private let splitBarView = PowerSplitBarView(frame: .zero)
     private let subRailNameLabels: [NSTextField]
@@ -360,12 +444,12 @@ final class PowerMenuCardView: NSView {
     override var isFlipped: Bool { true }
 
     override init(frame frameRect: NSRect) {
-        var boxes: [NSView] = []
+        var boxes: [ClickableStatBoxView] = []
         var titles: [NSTextField] = []
         var totals: [NSTextField] = []
         var subs: [NSTextField] = []
         for _ in 0..<3 {
-            let box = FlippedContainerView(frame: .zero)
+            let box = ClickableStatBoxView(frame: .zero)
             box.wantsLayer = true
             box.layer?.cornerRadius = 6
             let t = NSTextField(labelWithString: "")
@@ -380,6 +464,10 @@ final class PowerMenuCardView: NSView {
         self.statTitles = titles
         self.statTotals = totals
         self.statSubtitles = subs
+
+        self.breakdownWindowControl = PowerPillSegmentedView(
+            labels: PowerBreakdownWindow.allCases.map(\.shortTitle)
+        )
 
         var railNames: [NSTextField] = []
         var railMetrics: [NSTextField] = []
@@ -399,9 +487,10 @@ final class PowerMenuCardView: NSView {
         self.appNameLabels = names
         self.appMetricLabels = metrics
 
-        super.init(frame: NSRect(x: 0, y: 0, width: Self.cardWidth, height: 340))
+        // Start at stable Top-3 height so NSMenu never clips top header on first open
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.cardWidth, height: 362))
         setupSubviews()
-        layoutSubviews(visibleSubRailCount: 0)
+        layoutSubviews(slotSubRailCount: Self.fixedTop3Rows)
     }
 
     required init?(coder: NSCoder) {
@@ -423,9 +512,14 @@ final class PowerMenuCardView: NSView {
         splitLegendLabel.alignment = .right
         addSubview(splitLegendLabel)
 
-        // 3-Column Averages Strip
+        // 3-Column Averages Strip (clickable to switch breakdown window in place)
+        let windows = PowerBreakdownWindow.allCases
         for i in 0..<3 {
             let box = statBoxes[i]
+            let targetWindow = windows[i]
+            box.onClick = { [weak self] in
+                self?.selectBreakdownWindow(targetWindow)
+            }
             statTitles[i].font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
             statTitles[i].textColor = .secondaryLabelColor
 
@@ -450,10 +544,17 @@ final class PowerMenuCardView: NSView {
         // Hardware Breakdown Section
         splitHeaderLeft.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         splitHeaderLeft.textColor = .secondaryLabelColor
+        breakdownWindowControl.selectedIndex = 1
+        breakdownWindowControl.onSelect = { [weak self] idx in
+            let all = PowerBreakdownWindow.allCases
+            guard idx >= 0 && idx < all.count else { return }
+            self?.selectBreakdownWindow(all[idx])
+        }
         splitHeaderRight.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         splitHeaderRight.textColor = .secondaryLabelColor
         splitHeaderRight.alignment = .right
         splitSectionView.addSubview(splitHeaderLeft)
+        splitSectionView.addSubview(breakdownWindowControl)
         splitSectionView.addSubview(splitHeaderRight)
         splitSectionView.addSubview(splitBarView)
 
@@ -524,7 +625,16 @@ final class PowerMenuCardView: NSView {
         adapterBadgeLabel.frame = NSRect(x: badgeX, y: y + 6, width: maxBadgeW, height: 14)
     }
 
-    private func layoutSubviews(visibleSubRailCount: Int) {
+    private func selectBreakdownWindow(_ window: PowerBreakdownWindow) {
+        if currentState.preferences.breakdownWindow != window {
+            var optimistic = currentState
+            optimistic.preferences.breakdownWindow = window
+            update(state: optimistic)
+        }
+        onBreakdownWindowSelected?(window)
+    }
+
+    private func layoutSubviews(slotSubRailCount: Int) {
         let padX: CGFloat = 14
         let contentW = Self.cardWidth - padX * 2
         var y: CGFloat = 8
@@ -552,19 +662,20 @@ final class PowerMenuCardView: NSView {
         chartLegendLabel.frame = NSRect(x: padX, y: y, width: contentW, height: 13)
         y += 16
 
-        // 4. Optional Non-Display Hardware Sub-Rails Breakdown
-        let clampedSubRows = min(Self.maxSubRailRows, max(0, visibleSubRailCount))
+        // 4. Optional Non-Display Hardware Sub-Rails Breakdown (fixed slot height per mode prevents NSMenu top clipping)
+        let clampedSubRows = min(Self.maxSubRailRows, max(0, slotSubRailCount))
         let showSplit = clampedSubRows > 0
         splitSectionView.isHidden = !showSplit
         if showSplit {
             let rowsHeight = CGFloat(clampedSubRows) * 16.5
-            let sectionH = 26.0 + rowsHeight + 2.0
+            let sectionH = 29.0 + rowsHeight + 2.0
             splitSectionView.frame = NSRect(x: padX, y: y, width: contentW, height: sectionH)
-            splitHeaderLeft.frame = NSRect(x: 0, y: 0, width: 170, height: 14)
-            splitHeaderRight.frame = NSRect(x: 170, y: 0, width: contentW - 170, height: 14)
-            splitBarView.frame = NSRect(x: 0, y: 17, width: contentW, height: 6)
+            splitHeaderLeft.frame = NSRect(x: 0, y: 2, width: 70, height: 14)
+            breakdownWindowControl.frame = NSRect(x: 70, y: 0, width: 102, height: 17)
+            splitHeaderRight.frame = NSRect(x: 176, y: 2, width: contentW - 176, height: 14)
+            splitBarView.frame = NSRect(x: 0, y: 20, width: contentW, height: 6)
             for i in 0..<Self.maxSubRailRows {
-                let rowY = 26.0 + CGFloat(i) * 16.5
+                let rowY = 29.0 + CGFloat(i) * 16.5
                 subRailNameLabels[i].frame = NSRect(x: 0, y: rowY, width: contentW - 96, height: 15)
                 subRailMetricLabels[i].frame = NSRect(x: contentW - 94, y: rowY, width: 94, height: 15)
             }
@@ -606,11 +717,15 @@ final class PowerMenuCardView: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             let fill = (isDark ? NSColor.white.withAlphaComponent(0.055) : NSColor.black.withAlphaComponent(0.035)).cgColor
+            let activeFill = (isDark ? NSColor.systemBlue.withAlphaComponent(0.14) : NSColor.systemBlue.withAlphaComponent(0.07)).cgColor
             let border = NSColor.separatorColor.withAlphaComponent(isDark ? 0.34 : 0.22).cgColor
-            for box in statBoxes {
-                box.layer?.backgroundColor = fill
-                box.layer?.borderColor = border
-                box.layer?.borderWidth = 0.75
+            let activeBorder = NSColor.systemBlue.withAlphaComponent(isDark ? 0.65 : 0.45).cgColor
+            let selectedIdx = PowerBreakdownWindow.allCases.firstIndex(of: currentState.preferences.breakdownWindow) ?? 1
+            for (idx, box) in statBoxes.enumerated() {
+                let isSelected = (idx == selectedIdx)
+                box.layer?.backgroundColor = isSelected ? activeFill : fill
+                box.layer?.borderColor = isSelected ? activeBorder : border
+                box.layer?.borderWidth = isSelected ? 1.0 : 0.75
             }
         }
     }
@@ -679,14 +794,52 @@ final class PowerMenuCardView: NSView {
             hasDisplaySplit: state.latest?.displayWatts != nil
         )
 
-        // 4. Non-Display Hardware Sub-Rails Breakdown (Top 3 or All Rails)
+        // 4. Non-Display Hardware Sub-Rails Breakdown (Realtime / 1m / 5m + Top 3 or All Rails)
         let mode = state.preferences.breakdownMode
-        let displayed = state.latest?.displayedSubComponents(mode: mode) ?? []
-        let clampedCount = min(Self.maxSubRailRows, displayed.count)
+        let windowKind = state.preferences.breakdownWindow
+        if let segIdx = PowerBreakdownWindow.allCases.firstIndex(of: windowKind),
+           breakdownWindowControl.selectedIndex != segIdx {
+            breakdownWindowControl.selectedIndex = segIdx
+        }
 
-        if clampedCount > 0, let otherTotal = state.latest?.otherWatts {
-            splitHeaderLeft.stringValue = (mode == .top3) ? "屏幕外构成（Top 3）" : "屏幕外构成（全子轨）"
-            splitHeaderRight.stringValue = "合计 \(PowerFormatters.watts(otherTotal))"
+        let displayed: [PowerSubComponent]
+        let otherTotal: Double?
+        switch windowKind {
+        case .realtime:
+            displayed = state.latest?.displayedSubComponents(mode: mode) ?? []
+            otherTotal = state.latest?.otherWatts
+        case .avg1m:
+            if let a1 = state.avg1m, !a1.subComponents.isEmpty {
+                displayed = a1.displayedSubComponents(mode: mode)
+                otherTotal = a1.otherWatts
+            } else {
+                displayed = state.latest?.displayedSubComponents(mode: mode) ?? []
+                otherTotal = state.latest?.otherWatts
+            }
+        case .avg5m:
+            if let a5 = state.avg5m, !a5.subComponents.isEmpty {
+                displayed = a5.displayedSubComponents(mode: mode)
+                otherTotal = a5.otherWatts
+            } else {
+                displayed = state.latest?.displayedSubComponents(mode: mode) ?? []
+                otherTotal = state.latest?.otherWatts
+            }
+        }
+
+        let clampedCount = min(Self.maxSubRailRows, displayed.count)
+        let hasNoSubRailSupport = (state.latest != nil && (state.latest?.subComponents.isEmpty ?? true))
+
+        // Reserve deterministic slot height per display mode so NSMenu NEVER resizes vertically while open
+        let slotRows: Int
+        if hasNoSubRailSupport {
+            slotRows = 0
+        } else {
+            slotRows = (mode == .top3) ? Self.fixedTop3Rows : max(Self.fixedTop3Rows, clampedCount)
+        }
+
+        if clampedCount > 0, let totalW = otherTotal {
+            splitHeaderLeft.stringValue = "屏幕外构成"
+            splitHeaderRight.stringValue = "合计 \(PowerFormatters.watts(totalW))"
 
             let segments = displayed.map {
                 PowerSplitBarView.Segment(
@@ -710,12 +863,15 @@ final class PowerMenuCardView: NSView {
                 }
             }
         } else {
+            splitHeaderLeft.stringValue = "屏幕外构成"
+            splitHeaderRight.stringValue = "--"
+            splitBarView.update(segments: [])
             for i in 0..<Self.maxSubRailRows {
                 subRailNameLabels[i].isHidden = true
                 subRailMetricLabels[i].isHidden = true
             }
         }
-        layoutSubviews(visibleSubRailCount: clampedCount)
+        layoutSubviews(slotSubRailCount: slotRows)
 
         // 5. Top 3 Active Apps
         switch state.topAppsStatus {
