@@ -114,6 +114,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var keyboardCleaningState = KeyboardCleaningUIState()
     private let inputSourceGuardController = InputSourceGuardController()
     private var inputSourceGuardState = InputSourceGuardUIState()
+    private let powerMonitorController = PowerMonitorController()
+    private var powerMonitorState = PowerMonitorUIState()
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var isTogglingTrayItems = false
     private let interactiveStateLock = NSLock()
     private var isInteractiveActionInFlight = false
@@ -121,10 +124,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var menu: NSMenu!
 
-    // Single-line compact status header (+ optional alert/wake hint)
+    // Single-line compact status header (+ optional alert/wake hint + power card)
     private var bannerItem: NSMenuItem!
     private var detailStatusItem: NSMenuItem!
     private var wakeHintItem: NSMenuItem!
+    private var powerCardSeparatorItem: NSMenuItem!
+    private var powerCardMenuItem: NSMenuItem!
+    private var powerCardView: PowerMenuCardView!
 
     // 2 Mutually Exclusive Modes
     private var normalModeItem: NSMenuItem!
@@ -156,9 +162,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var inputSourceGuardToggleItem: NSMenuItem!
     private var inputSourceGuardRestoreNowItem: NSMenuItem!
 
+    // Grouped Power Monitor Submenu
+    private var powerMonitorMenuItem: NSMenuItem!
+    private var powerMonitorToggleItem: NSMenuItem!
+    private var powerBarMetricItems: [PowerBarMetric: NSMenuItem] = [:]
+    private var powerIntervalItems: [Int: NSMenuItem] = [:]
+    private var powerResetHistoryItem: NSMenuItem!
+    private var powerSensorStatusItem: NSMenuItem!
+
     private var latestState: SessionUIState?
     private var lastLaunchAtLoginState: Bool?
     private var lastStatusVisualKey: String?
+    private var lastPowerSubmenuKey: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -174,6 +189,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         inputSourceGuardController.start()
         applyInputSourceGuardState(inputSourceGuardController.state)
+
+        powerMonitorController.onStateChanged = { [weak self] powerState in
+            self?.applyPowerMonitorState(powerState)
+        }
+        setupWorkspaceObserversForPowerMonitor()
+        powerMonitorController.start()
+        applyPowerMonitorState(powerMonitorController.state)
 
         engineQueue.async { [weak self] in
             guard let self else { return }
@@ -221,6 +243,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        for observer in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+        powerMonitorController.stop()
         inputSourceGuardController.stop()
         keyboardCleaningController.stop()
         keyboardCleaningHUDController?.dismiss()
@@ -287,6 +314,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         wakeHintItem.isEnabled = false
         wakeHintItem.isHidden = true
         menu.addItem(wakeHintItem)
+
+        powerCardSeparatorItem = NSMenuItem.separator()
+        powerCardSeparatorItem.isHidden = true
+        menu.addItem(powerCardSeparatorItem)
+
+        powerCardView = PowerMenuCardView(frame: .zero)
+        powerCardMenuItem = NSMenuItem()
+        powerCardMenuItem.view = powerCardView
+        powerCardMenuItem.isHidden = true
+        menu.addItem(powerCardMenuItem)
 
         menu.addItem(.separator())
 
@@ -484,6 +521,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         inputGuardMenuItem.submenu = inputGuardSubmenu
         menu.addItem(inputGuardMenuItem)
 
+        // 5c. Power Monitor Submenu
+        powerMonitorMenuItem = NSMenuItem(title: "功耗监测", action: nil, keyEquivalent: "")
+        powerMonitorMenuItem.image = menuIcon("bolt.fill")
+        let powerSubmenu = NSMenu()
+
+        powerMonitorToggleItem = NSMenuItem(
+            title: "开启功耗监测（屏幕 + 屏幕外）",
+            action: #selector(togglePowerMonitor),
+            keyEquivalent: ""
+        )
+        powerMonitorToggleItem.target = self
+        powerSubmenu.addItem(powerMonitorToggleItem)
+
+        powerSubmenu.addItem(.separator())
+
+        let barMetricHeader = NSMenuItem(title: "菜单栏双行显示口径", action: nil, keyEquivalent: "")
+        barMetricHeader.isEnabled = false
+        powerSubmenu.addItem(barMetricHeader)
+
+        for metric in PowerBarMetric.allCases {
+            let item = NSMenuItem(title: metric.menuTitle, action: #selector(selectPowerBarMetric(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = metric.rawValue
+            powerBarMetricItems[metric] = item
+            powerSubmenu.addItem(item)
+        }
+
+        powerSubmenu.addItem(.separator())
+
+        let intervalHeader = NSMenuItem(title: "后台采样频率", action: nil, keyEquivalent: "")
+        intervalHeader.isEnabled = false
+        powerSubmenu.addItem(intervalHeader)
+
+        let intervalTitles: [(Int, String)] = [
+            (1, "1 秒（实时）"),
+            (2, "2 秒（推荐）"),
+            (5, "5 秒（省电）")
+        ]
+        for (sec, title) in intervalTitles {
+            let item = NSMenuItem(title: title, action: #selector(selectPowerRefreshInterval(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = sec
+            powerIntervalItems[sec] = item
+            powerSubmenu.addItem(item)
+        }
+
+        powerSubmenu.addItem(.separator())
+
+        powerResetHistoryItem = NSMenuItem(
+            title: "清空统计重新累计",
+            action: #selector(resetPowerMonitorHistory),
+            keyEquivalent: ""
+        )
+        powerResetHistoryItem.target = self
+        powerSubmenu.addItem(powerResetHistoryItem)
+
+        powerSubmenu.addItem(.separator())
+
+        powerSensorStatusItem = NSMenuItem(title: "未开启（关闭时不采样，零后台开销）", action: nil, keyEquivalent: "")
+        powerSensorStatusItem.isEnabled = false
+        powerSubmenu.addItem(powerSensorStatusItem)
+
+        powerMonitorMenuItem.submenu = powerSubmenu
+        menu.addItem(powerMonitorMenuItem)
+
         menu.addItem(.separator())
 
         // 6. Guide & Quit
@@ -498,6 +600,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
         let launchAtLogin = LaunchAgentManager.isEnabled()
         if lastLaunchAtLoginState != launchAtLogin {
             lastLaunchAtLoginState = launchAtLogin
@@ -505,9 +608,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         inputSourceGuardController.refresh()
         refreshMenuBarToolsUI()
+        if powerMonitorState.isEnabled {
+            powerCardView.update(state: powerMonitorState)
+        }
+        powerMonitorController.setMenuOpen(true)
         engineQueue.async { [weak self] in
             self?.controller?.refresh(includeCustomPmset: true)
         }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        powerMonitorController.setMenuOpen(false)
     }
 
     // MARK: - UI State Binding
@@ -552,31 +664,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tooltip = "LidAwake：正常模式（合盖即睡）"
         }
 
-        let visualKey = "\(symbolName)|\(pointSize)|\(tooltip)"
+        let powerEnabled = powerMonitorState.isEnabled
+        if powerEnabled && powerMonitorState.isDisplayAsleep {
+            // Skip menu bar image redraws while display is asleep / lid closed
+            return
+        }
+
+        let effectiveTooltip: String
+        if powerEnabled, let vals = powerMonitorState.activeBarValues {
+            if let d = vals.display, let o = vals.other {
+                effectiveTooltip = "\(tooltip) · 功耗 \(PowerFormatters.watts(vals.total))（屏 \(PowerFormatters.watts(d)) + 余 \(PowerFormatters.watts(o))）"
+            } else {
+                effectiveTooltip = "\(tooltip) · 功耗 \(PowerFormatters.watts(vals.total))"
+            }
+        } else {
+            effectiveTooltip = tooltip
+        }
+
+        let powerVisualKey = powerMonitorState.barVisualCacheKey
+        let visualKey = "\(symbolName)|\(pointSize)|\(effectiveTooltip)|\(powerVisualKey)"
         if lastStatusVisualKey == visualKey {
             return
         }
         lastStatusVisualKey = visualKey
 
-        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
-        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip)?
-            .withSymbolConfiguration(config) {
-            img.isTemplate = true
-            button.image = img
+        if powerEnabled {
+            let lines = PowerStatusBarRenderer.twoLineTexts(for: powerMonitorState)
+            let composite = PowerStatusBarRenderer.renderCompositeImage(
+                symbolName: symbolName,
+                symbolPointSize: pointSize,
+                topLine: lines.top,
+                bottomLine: lines.bottom
+            )
+            button.image = composite
             button.title = ""
         } else {
-            if keyboardCleaningState.isActive {
-                button.title = "⌨"
-            } else if state.mode == .caffeine {
-                button.title = "☕"
-            } else if state.externalSleepDisabledDetected {
-                button.title = "!"
+            let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
+            if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: effectiveTooltip)?
+                .withSymbolConfiguration(config) {
+                img.isTemplate = true
+                button.image = img
+                button.title = ""
             } else {
-                button.title = "🌙"
+                if keyboardCleaningState.isActive {
+                    button.title = "⌨"
+                } else if state.mode == .caffeine {
+                    button.title = "☕"
+                } else if state.externalSleepDisabledDetected {
+                    button.title = "!"
+                } else {
+                    button.title = "🌙"
+                }
             }
         }
         button.alphaValue = 1.0
-        button.toolTip = tooltip
+        button.toolTip = effectiveTooltip
     }
 
     private func updateMenuItems(_ state: SessionUIState, launchAtLogin: Bool) {
@@ -981,6 +1123,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = inputSourceGuardController.restoreLastNonASCIIManually()
     }
 
+    // MARK: - Power Monitor Integration
+
+    private func setupWorkspaceObserversForPowerMonitor() {
+        let nc = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.powerMonitorController.setDisplayAsleep(true)
+            }
+        )
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.powerMonitorController.setDisplayAsleep(false)
+            }
+        )
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.powerMonitorController.setSystemAsleep(true)
+            }
+        )
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.powerMonitorController.setSystemAsleep(false)
+            }
+        )
+    }
+
+    @objc private func togglePowerMonitor() {
+        powerMonitorController.setEnabled(!powerMonitorState.isEnabled)
+    }
+
+    @objc private func selectPowerBarMetric(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let metric = PowerBarMetric(rawValue: raw) else { return }
+        powerMonitorController.setBarMetric(metric)
+    }
+
+    @objc private func selectPowerRefreshInterval(_ sender: NSMenuItem) {
+        powerMonitorController.setRefreshInterval(sender.tag)
+    }
+
+    @objc private func resetPowerMonitorHistory() {
+        powerMonitorController.resetHistory()
+    }
+
+    private func applyPowerMonitorState(_ newState: PowerMonitorUIState) {
+        let wasEnabled = powerMonitorState.isEnabled
+        powerMonitorState = newState
+
+        powerCardMenuItem.isHidden = !newState.isEnabled
+        powerCardSeparatorItem.isHidden = !newState.isEnabled
+
+        if newState.isEnabled && newState.isMenuOpen {
+            powerCardView.update(state: newState)
+        }
+
+        let submenuKey = "\(newState.isEnabled)|\(newState.preferences.barMetric.rawValue)|\(newState.preferences.clampedIntervalSeconds)|\(newState.sensorDescription)"
+        if lastPowerSubmenuKey != submenuKey {
+            lastPowerSubmenuKey = submenuKey
+            powerMonitorMenuItem.title = newState.isEnabled ? "功耗监测（已开启）" : "功耗监测"
+            powerMonitorToggleItem.state = newState.isEnabled ? .on : .off
+            for (metric, item) in powerBarMetricItems {
+                item.state = (metric == newState.preferences.barMetric) ? .on : .off
+                item.isEnabled = newState.isEnabled
+            }
+            for (sec, item) in powerIntervalItems {
+                item.state = (sec == newState.preferences.clampedIntervalSeconds) ? .on : .off
+                item.isEnabled = newState.isEnabled
+            }
+            powerResetHistoryItem.isEnabled = newState.isEnabled
+            powerSensorStatusItem.title = newState.isEnabled
+                ? "传感器：\(newState.sensorDescription)"
+                : newState.sensorDescription
+        }
+
+        if let state = latestState, (!newState.isDisplayAsleep || wasEnabled != newState.isEnabled) {
+            updateStatusButton(state)
+        }
+    }
+
     private func applyInputSourceGuardState(_ newState: InputSourceGuardUIState) {
         inputSourceGuardState = newState
         inputSourceGuardToggleItem.state = newState.isEnabled ? .on : .off
@@ -1199,6 +1420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             • 低电量模式：直接切换当前电源（电池或插电）对应的 macOS 系统低电量模式，与系统设置双向同步。
             • 清理键盘模式：临时屏蔽键盘与顶部功能键，仅保留触控板可用，擦完后用触控板点悬浮条按钮或菜单栏一键恢复（首次使用需授予「辅助功能」权限）。
             • 输入法保护：在密码框或锁屏触发系统强制切到 ABC 且未自动切回时，离开后立即自动恢复原输入法；平时手动切 ABC 绝不干预。
+            • 功耗监测：显式开启后在菜单栏以双行小字实时拆解「屏幕 + 屏幕外」功耗，展开菜单展示实时 / 近 1 分钟 / 近 5 分钟均耗、双色 5 分钟折线图、芯片/外设占比与 Top 3 活跃应用；关闭后零后台采样。
 
             【安全底线】
             拔电不会中断咖啡因模式；仅在危急过热或电池 ≤ 20% 时才会自动保护休眠。

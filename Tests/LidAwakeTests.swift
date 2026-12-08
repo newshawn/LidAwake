@@ -2414,6 +2414,339 @@ runTest("Fuzz Counterexample 3: InputSourceGuard restores non-ASCII source when 
     check(ctrl.state.restoreCount == 1, "restoreCount incremented once")
 }
 
+// MARK: - PowerMonitor Unit Tests
+
+final class MockPowerTelemetryReader: PowerTelemetryReading {
+    var nextSample: RawPowerSample? = RawPowerSample(
+        totalWatts: 14.1,
+        displayWatts: 5.7,
+        socWatts: 6.8,
+        adapterWatts: nil,
+        source: .smc(totalKey: "PSTR", displayKey: "PBLR", socKey: "PHPC")
+    )
+    var sampleCount = 0
+    var closeCount = 0
+
+    func samplePower() -> RawPowerSample? {
+        sampleCount += 1
+        return nextSample
+    }
+
+    func close() {
+        closeCount += 1
+    }
+}
+
+final class MockProcessSnapshotReader: ProcessSnapshotReading {
+    var snapshots: [ProcessRawSnapshot] = []
+    var captureCount = 0
+
+    func captureSnapshot(monotonicTime: TimeInterval) -> ProcessRawSnapshot {
+        captureCount += 1
+        if captureCount <= snapshots.count {
+            var snap = snapshots[captureCount - 1]
+            snap.monotonicTime = monotonicTime
+            return snap
+        }
+        return ProcessRawSnapshot(monotonicTime: monotonicTime, entries: [:])
+    }
+}
+
+final class InMemoryPowerMonitorStore: PowerMonitorPreferencesStore {
+    var saved: PowerMonitorPreferences?
+    init(initial: PowerMonitorPreferences? = nil) {
+        self.saved = initial
+    }
+    func load() -> PowerMonitorPreferences? { saved }
+    func save(_ prefs: PowerMonitorPreferences) { saved = prefs }
+}
+
+runTest("PowerMonitor: SMCPacketCodec 80-byte ABI offsets and numeric decoding") {
+    let keyCode = SMCPacketCodec.fourCC("PBLR")
+    let infoPkt = SMCPacketCodec.makeKeyInfoPacket(key: keyCode)
+    check(infoPkt.count == 80, "SMC packet must be exactly 80 bytes")
+    check(SMCPacketCodec.readUInt32LE(infoPkt, offset: 0) == keyCode, "Key written at offset 0")
+    check(infoPkt[42] == SMCPacketCodec.cmdGetKeyInfo, "kSMCGetKeyInfo written at offset 42")
+
+    let readPkt = SMCPacketCodec.makeReadKeyPacket(key: keyCode, dataSize: 4)
+    check(readPkt.count == 80, "Read packet must be 80 bytes")
+    check(SMCPacketCodec.readUInt32LE(readPkt, offset: 28) == 4, "dataSize written at offset 28")
+    check(readPkt[42] == SMCPacketCodec.cmdReadKey, "kSMCReadKey written at offset 42")
+
+    // flt decoding (5.75f)
+    var fltBytes = [UInt8](repeating: 0, count: 4)
+    let fBits = Float32(5.75).bitPattern
+    SMCPacketCodec.writeUInt32LE(&fltBytes, offset: 0, value: fBits)
+    let decodedFlt = SMCPacketCodec.decodePowerValue(dataType: SMCPacketCodec.fourCC("flt "), dataSize: 4, bytes: fltBytes[...])
+    check(decodedFlt != nil && abs(decodedFlt! - 5.75) < 0.001, "flt decoded accurately")
+
+    // NaN rejection
+    var nanBytes = [UInt8](repeating: 0, count: 4)
+    SMCPacketCodec.writeUInt32LE(&nanBytes, offset: 0, value: Float32.nan.bitPattern)
+    check(SMCPacketCodec.decodePowerValue(dataType: SMCPacketCodec.fourCC("flt "), dataSize: 4, bytes: nanBytes[...]) == nil, "NaN rejected")
+
+    // sp78 decoding (12.5 -> 3200 = 0x0C80)
+    let sp78Bytes: [UInt8] = [0x0C, 0x80]
+    let decodedSp78 = SMCPacketCodec.decodePowerValue(dataType: SMCPacketCodec.fourCC("sp78"), dataSize: 2, bytes: sp78Bytes[...])
+    check(decodedSp78 != nil && abs(decodedSp78! - 12.5) < 0.001, "sp78 decoded accurately")
+
+    // fpe2 decoding (10.25 -> 41 = 0x0029)
+    let fpe2Bytes: [UInt8] = [0x00, 0x29]
+    let decodedFpe2 = SMCPacketCodec.decodePowerValue(dataType: SMCPacketCodec.fourCC("fpe2"), dataSize: 2, bytes: fpe2Bytes[...])
+    check(decodedFpe2 != nil && abs(decodedFpe2! - 10.25) < 0.001, "fpe2 decoded accurately")
+}
+
+runTest("PowerMonitor: PowerSample conservation, lag clamp, noise floor, and degradation") {
+    let src = PowerSampleSource.smc(totalKey: "PSTR", displayKey: "PBLR", socKey: "PHPC")
+
+    // Normal 3-way split
+    let s1 = PowerSample.compose(
+        monotonicTime: 10,
+        raw: RawPowerSample(totalWatts: 14.1, displayWatts: 5.7, socWatts: 6.8, adapterWatts: 45.2, source: src)
+    )
+    check(abs(s1.totalWatts - 14.1) < 0.001, "Total preserved")
+    check(abs((s1.displayWatts ?? -1) - 5.7) < 0.001, "Display preserved")
+    check(abs((s1.otherWatts ?? -1) - 8.4) < 0.001, "Other = Total - Display")
+    check(abs((s1.socWatts ?? -1) - 6.8) < 0.001, "SoC preserved")
+    check(abs((s1.boardWatts ?? -1) - 1.6) < 0.001, "Board = Other - SoC")
+    check(abs((s1.adapterWatts ?? -1) - 45.2) < 0.001, "Adapter preserved when > 0.05W")
+
+    // PSTR 1s sliding-window lag (display > rawTotal) must stay strictly conserved
+    let sLag = PowerSample.compose(
+        monotonicTime: 12,
+        raw: RawPowerSample(totalWatts: 4.5, displayWatts: 5.7, socWatts: 2.0, adapterWatts: 0.01, source: src)
+    )
+    check(abs(sLag.totalWatts - 5.7) < 0.001, "Effective total clamped up to display on momentary PSTR lag")
+    check(sLag.otherWatts == 0.0, "Other clamped to 0.0 on momentary lag")
+    check(sLag.socWatts == 0.0 && sLag.boardWatts == 0.0, "SoC and board clamped to 0.0 when other=0")
+    check(sLag.adapterWatts == nil, "Tiny adapter noise <= 0.05W ignored")
+
+    // Display noise floor & SoC overflow clamp
+    let sNoise = PowerSample.compose(
+        monotonicTime: 14,
+        raw: RawPowerSample(totalWatts: 8.0, displayWatts: 0.01, socWatts: 9.5, adapterWatts: nil, source: src)
+    )
+    check(sNoise.displayWatts == 0.0, "Backlight < 0.03W floored to 0.0W")
+    check(abs((sNoise.otherWatts ?? -1) - 8.0) < 0.001, "Other equals total when screen off")
+    check(abs((sNoise.socWatts ?? -1) - 8.0) < 0.001 && sNoise.boardWatts == 0.0, "SoC clamped to otherWatts")
+
+    // Missing display sensor degrades cleanly without fabricating 0
+    let sNoDisp = PowerSample.compose(
+        monotonicTime: 16,
+        raw: RawPowerSample(totalWatts: 12.0, displayWatts: nil, socWatts: 7.0, adapterWatts: nil, source: .batteryTelemetryFallback)
+    )
+    check(sNoDisp.displayWatts == nil && sNoDisp.otherWatts == nil && sNoDisp.socWatts == nil, "No display sensor leaves split nil")
+}
+
+runTest("PowerMonitor: PowerRollingWindow 1m/5m averages, pruning, and sleep gap reset") {
+    var win = PowerRollingWindow()
+    let src = PowerSampleSource.smc(totalKey: "PSTR", displayKey: "PBLR", socKey: "PHPC")
+
+    // Push 360 seconds of 2s samples: first 300s (t=0..298) high load 20W (disp 6W, soc 10W, board 4W),
+    // last 60s (t=300..360) low load 10W (disp 2W, soc 6W, board 2W).
+    var t: TimeInterval = 0
+    while t <= 360 {
+        let isLowPhase = t >= 300
+        let raw = RawPowerSample(
+            totalWatts: isLowPhase ? 10.0 : 20.0,
+            displayWatts: isLowPhase ? 2.0 : 6.0,
+            socWatts: isLowPhase ? 6.0 : 10.0,
+            adapterWatts: nil,
+            source: src
+        )
+        win.append(PowerSample.compose(monotonicTime: t, raw: raw))
+        t += 2.0
+    }
+
+    // Window pruned to [60, 360] => 151 samples
+    check(win.samples.count == 151, "5m window pruned to 300s span (got \(win.samples.count))")
+    let avg1 = win.average(windowSeconds: 60, now: 360, assumedSampleInterval: 2)
+    let avg5 = win.average(windowSeconds: 300, now: 360, assumedSampleInterval: 2)
+    check(avg1 != nil && avg1!.isFullWindow, "1m average marked full")
+    check(avg5 != nil && avg5!.isFullWindow, "5m average marked full")
+    check(abs((avg1?.totalWatts ?? 0) - 10.0) < 0.01, "1m average reflects recent low phase (10W)")
+    check(abs((avg1?.displayWatts ?? 0) - 2.0) < 0.01, "1m display average = 2W")
+    check(abs((avg1?.otherWatts ?? 0) - 8.0) < 0.01, "1m other average = 8W")
+    // In [60, 360]: 120 samples at 20W (60..298) + 31 samples at 10W (300..360) => ~17.95W
+    check((avg5?.totalWatts ?? 0) > 17.5 && (avg5?.totalWatts ?? 0) < 18.5, "5m average blends both phases")
+    if let a5 = avg5, let d = a5.displayWatts, let s = a5.socWatts, let b = a5.boardWatts {
+        check(abs((d + s + b) - a5.totalWatts) < 0.01, "5m averages strictly conserve total == disp + soc + board")
+    } else {
+        check(false, "5m averages must preserve split components")
+    }
+
+    // Sleep gap > 15s clears stale history cleanly
+    win.append(PowerSample.compose(
+        monotonicTime: 500,
+        raw: RawPowerSample(totalWatts: 7.0, displayWatts: 0.0, socWatts: 5.0, adapterWatts: nil, source: src)
+    ))
+    check(win.samples.count == 1, "Sleep gap > 15s resets stale rolling window")
+    let postWake1 = win.average(windowSeconds: 60, now: 500, assumedSampleInterval: 2)
+    check(postWake1 != nil && !postWake1!.isFullWindow && abs(postWake1!.totalWatts - 7.0) < 0.01, "Post-wake average starts cleanly")
+}
+
+runTest("PowerMonitor: ProcessActivityAggregator app bundle merging, PID reuse guard, and Top 3 ranking") {
+    check(
+        ProcessActivityAggregator.resolvedAppName(
+            executablePath: "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/130/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)",
+            processName: "Google Chrome Helper (Renderer)"
+        ) == "Google Chrome",
+        "Outermost .app bundle extracted for nested Chrome helpers"
+    )
+    check(
+        ProcessActivityAggregator.resolvedAppName(
+            executablePath: "/usr/local/bin/wpscloudsvr",
+            processName: "wpscloudsvr"
+        ) == "wpscloudsvr",
+        "Non-bundle daemon preserves process name"
+    )
+
+    let prev = ProcessRawSnapshot(monotonicTime: 100.0, entries: [
+        10: ProcessRawSnapshotEntry(pid: 10, name: "Google Chrome", path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", cpuNanos: 1_000_000_000, idleWakeups: 100),
+        11: ProcessRawSnapshotEntry(pid: 11, name: "Google Chrome Helper", path: "/Applications/Google Chrome.app/Contents/Frameworks/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper", cpuNanos: 2_000_000_000, idleWakeups: 200),
+        20: ProcessRawSnapshotEntry(pid: 20, name: "wpscloudsvr", path: "/opt/wps/wpscloudsvr", cpuNanos: 100_000_000, idleWakeups: 50),
+        30: ProcessRawSnapshotEntry(pid: 30, name: "ReusedOld", path: "/usr/bin/old", cpuNanos: 0, idleWakeups: 0),
+        40: ProcessRawSnapshotEntry(pid: 40, name: "IdleHelper", path: "/usr/bin/idle", cpuNanos: 500_000_000, idleWakeups: 10),
+        50: ProcessRawSnapshotEntry(pid: 50, name: "BuildTool", path: "/usr/bin/swiftc", cpuNanos: 100_000_000, idleWakeups: 5)
+    ])
+
+    // 1.0s later:
+    // Chrome combined: 10% + 25% = 35% CPU, 10 + 30 = 40 wakeups/s -> score 41.0
+    // wpscloudsvr: 2% CPU, 80 wakeups/s -> score 14.0
+    // BuildTool: 12% CPU, 0 wakeups/s -> score 12.0
+    // PID 30 reused by another path -> ignored
+    // IdleHelper: 0.1% CPU, 2 wakeups/s -> filtered out
+    let curr = ProcessRawSnapshot(monotonicTime: 101.0, entries: [
+        10: ProcessRawSnapshotEntry(pid: 10, name: "Google Chrome", path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", cpuNanos: 1_100_000_000, idleWakeups: 110),
+        11: ProcessRawSnapshotEntry(pid: 11, name: "Google Chrome Helper", path: "/Applications/Google Chrome.app/Contents/Frameworks/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper", cpuNanos: 2_250_000_000, idleWakeups: 230),
+        20: ProcessRawSnapshotEntry(pid: 20, name: "wpscloudsvr", path: "/opt/wps/wpscloudsvr", cpuNanos: 120_000_000, idleWakeups: 130),
+        30: ProcessRawSnapshotEntry(pid: 30, name: "ReusedNew", path: "/usr/bin/new", cpuNanos: 9_000_000_000, idleWakeups: 999),
+        40: ProcessRawSnapshotEntry(pid: 40, name: "IdleHelper", path: "/usr/bin/idle", cpuNanos: 501_000_000, idleWakeups: 12),
+        50: ProcessRawSnapshotEntry(pid: 50, name: "BuildTool", path: "/usr/bin/swiftc", cpuNanos: 220_000_000, idleWakeups: 5)
+    ])
+
+    let top = ProcessActivityAggregator.computeTopApps(previous: prev, current: curr, limit: 3)
+    check(top.count == 3, "Returns Top 3 active apps (got \(top.count))")
+    check(top[0].name == "Google Chrome" && abs(top[0].cpuPercent - 35.0) < 0.2 && abs(top[0].idleWakeupsPerSec - 40.0) < 0.2 && top[0].processCount == 2, "Chrome processes merged accurately")
+    check(top[1].name == "wpscloudsvr" && abs(top[1].idleWakeupsPerSec - 80.0) < 0.2, "High-wakeup daemon ranked #2")
+    check(top[2].name == "BuildTool" && abs(top[2].cpuPercent - 12.0) < 0.2, "BuildTool ranked #3 and reused/idle processes excluded")
+}
+
+runTest("PowerMonitor: Controller zero-wakeup lifecycle, closed-lid sampling, and on-demand process scan") {
+    var fakeTime: TimeInterval = 1000.0
+    let reader = MockPowerTelemetryReader()
+    let procReader = MockProcessSnapshotReader()
+    procReader.snapshots = [
+        ProcessRawSnapshot(monotonicTime: 0, entries: [
+            1: ProcessRawSnapshotEntry(pid: 1, name: "AppA", path: "/Applications/AppA.app/Contents/MacOS/AppA", cpuNanos: 100_000_000, idleWakeups: 10)
+        ]),
+        ProcessRawSnapshot(monotonicTime: 0, entries: [
+            1: ProcessRawSnapshotEntry(pid: 1, name: "AppA", path: "/Applications/AppA.app/Contents/MacOS/AppA", cpuNanos: 250_000_000, idleWakeups: 30)
+        ])
+    ]
+    let store = InMemoryPowerMonitorStore()
+    let ctrl = PowerMonitorController(
+        reader: reader,
+        processReader: procReader,
+        store: store,
+        monotonicNow: { fakeTime },
+        scheduleTimers: false,
+        deliverOnCommonMainRunLoop: false
+    )
+
+    // Default OFF: zero hardware samples, zero process scans, timer inactive
+    check(!ctrl.state.isEnabled && !ctrl.state.isTimerActive, "Disabled by default with no timer")
+    check(reader.sampleCount == 0 && procReader.captureCount == 0, "Zero sampling when disabled")
+    check(ctrl.state.barVisualCacheKey == "disabled", "Disabled cache key")
+
+    // Enable with menu closed: samples SMC, does NOT scan processes
+    ctrl.performSynchronouslyForTesting { $0.setEnabledSyncForTesting(true) }
+    check(ctrl.state.isEnabled && ctrl.state.isTimerActive, "Timer active when enabled")
+    check(reader.sampleCount == 1 && procReader.captureCount == 0, "Menu closed skips process scan")
+    check(ctrl.state.latest != nil && abs(ctrl.state.latest!.totalWatts - 14.1) < 0.01, "Initial SMC reading captured")
+
+    // Lid closed / display asleep: keeps sampling background power while marking isDisplayAsleep=true
+    fakeTime += 2.0
+    reader.nextSample = RawPowerSample(
+        totalWatts: 4.2,
+        displayWatts: 0.0,
+        socWatts: 3.1,
+        adapterWatts: nil,
+        source: .smc(totalKey: "PSTR", displayKey: "PBLR", socKey: "PHPC")
+    )
+    ctrl.performSynchronouslyForTesting {
+        $0.setDisplayAsleepSyncForTesting(true)
+        $0.tickForTesting()
+    }
+    check(ctrl.state.isDisplayAsleep && ctrl.state.isTimerActive, "Display asleep keeps background stats active")
+    check(ctrl.state.history.count == 2 && procReader.captureCount == 0, "Closed-lid sample recorded without process scan")
+
+    // Menu opens: starts on-demand process scanning; next tick produces Top Apps
+    fakeTime += 1.0
+    ctrl.performSynchronouslyForTesting { $0.setMenuOpenSyncForTesting(true) }
+    check(procReader.captureCount == 1 && ctrl.state.topAppsStatus == .sampling, "First frame on menu open sets sampling state")
+    fakeTime += 1.0
+    ctrl.performSynchronouslyForTesting { $0.tickForTesting() }
+    check(procReader.captureCount == 2, "Second frame computes Top Apps delta")
+    if case .ready(let apps) = ctrl.state.topAppsStatus {
+        check(apps.count == 1 && apps[0].name == "AppA" && abs(apps[0].cpuPercent - 15.0) < 0.2, "On-demand Top App computed accurately")
+    } else {
+        check(false, "Expected topAppsStatus == .ready after second menu tick")
+    }
+
+    // Menu closes: stops process scanning & drops snapshot
+    ctrl.performSynchronouslyForTesting { $0.setMenuOpenSyncForTesting(false) }
+    fakeTime += 2.0
+    ctrl.performSynchronouslyForTesting { $0.tickForTesting() }
+    check(procReader.captureCount == 2 && ctrl.state.topAppsStatus == .idle, "Menu close stops process scanning")
+
+    // System sleep pauses timer; wake resumes
+    ctrl.performSynchronouslyForTesting { $0.setSystemAsleepSyncForTesting(true) }
+    check(!ctrl.state.isTimerActive, "System sleep pauses timer")
+    fakeTime += 120.0
+    ctrl.performSynchronouslyForTesting { $0.setSystemAsleepSyncForTesting(false) }
+    check(ctrl.state.isTimerActive && ctrl.state.history.count == 1, "Wake resumes timer and resets across sleep gap")
+
+    // Disable master switch: closes SMC handle, clears window, timer off
+    ctrl.performSynchronouslyForTesting { $0.setEnabledSyncForTesting(false) }
+    check(!ctrl.state.isEnabled && !ctrl.state.isTimerActive, "Disabling stops timer")
+    check(reader.closeCount >= 1 && ctrl.state.history.isEmpty && ctrl.state.latest == nil, "Disabling closes SMC and clears history")
+}
+
+runTest("PowerMonitor: Two-line bar formatting and PowerMenuCardView smoke test") {
+    var st = PowerMonitorUIState()
+    st.isEnabled = true
+    st.latest = PowerSample.compose(
+        monotonicTime: 100,
+        raw: RawPowerSample(
+            totalWatts: 14.1,
+            displayWatts: 5.7,
+            socWatts: 6.8,
+            adapterWatts: 45.0,
+            source: .smc(totalKey: "PSTR", displayKey: "PBLR", socKey: "PHPC")
+        )
+    )
+    st.history = [st.latest!]
+    st.latestMonotonicTime = 100
+    let lines = PowerStatusBarRenderer.twoLineTexts(for: st)
+    check(lines.top == "屏 5.7W" && lines.bottom == "余 8.4W", "Two-line text formatted cleanly: \(lines)")
+
+    let card = PowerMenuCardView(frame: .zero)
+    card.update(state: st)
+    let heightWithSplit = card.frame.height
+    check(card.frame.width == PowerMenuCardView.cardWidth && heightWithSplit > 250, "Card height expands when SoC split is available")
+
+    // Degraded mode without display/SoC split
+    st.latest = PowerSample.compose(
+        monotonicTime: 102,
+        raw: RawPowerSample(totalWatts: 11.2, displayWatts: nil, socWatts: nil, adapterWatts: nil, source: .batteryTelemetryFallback)
+    )
+    let fallbackLines = PowerStatusBarRenderer.twoLineTexts(for: st)
+    check(fallbackLines.top == "整机" && fallbackLines.bottom == "11.2W", "Fallback two-line text without display sensor")
+    card.update(state: st)
+    check(card.frame.height < heightWithSplit, "Card compacts height cleanly when SoC split unavailable")
+}
+
 // MARK: - Summary
 
 print("\nExecuted \(totalTests) checks, \(failedTests.count) failures.")
