@@ -217,9 +217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.applyEyeCareBrightnessState(eyeState)
         }
         eyeCareController.onHUDFeedback = { [weak self] payload in
-            guard let self else { return }
-            let watts = self.powerMonitorState.isEnabled ? self.powerMonitorState.latest?.displayWatts : nil
-            self.eyeCareHUDController.show(payload, displayWatts: watts)
+            self?.eyeCareHUDController.show(payload)
         }
         setupWorkspaceObservers()
         powerMonitorController.start()

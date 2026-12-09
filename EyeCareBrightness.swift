@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import ObjectiveC
 
 // MARK: - AC Anti-PWM Hardware Floor Configuration & Optical Math
 
@@ -167,6 +168,7 @@ struct EyeCareBrightnessUIState: Equatable {
 }
 
 struct AntiPWMHUDPayload: Equatable {
+    var displayID: CGDirectDisplayID
     var virtualBrightness: Double
     var hardwareBrightness: Double
     var hardwareFloor: Double
@@ -780,6 +782,7 @@ final class EyeCareBrightnessController {
         tapLock.unlock()
 
         let hudPayload = AntiPWMHUDPayload(
+            displayID: did,
             virtualBrightness: nextVirtual,
             hardwareBrightness: nextIsSoftware ? floor : nextVirtual,
             hardwareFloor: floor,
@@ -875,130 +878,39 @@ final class EyeCareBrightnessController {
     }
 }
 
-// MARK: - Minimal Translucent OSD HUD (Zero Idle Overhead)
+// MARK: - Native macOS System Brightness OSD (OSD.framework)
 
 final class EyeCareBrightnessHUDController {
-    private var panel: NSPanel?
-    private var titleLabel: NSTextField?
-    private var barView: NSView?
-    private var floorTickView: NSView?
-    private var fillView: NSView?
-    private var hideWorkItem: DispatchWorkItem?
+    private typealias SharedManagerIMP = @convention(c) (AnyClass, Selector) -> AnyObject?
+    private typealias ShowChicletsIMP = @convention(c) (AnyObject, Selector, Int64, UInt32, UInt32, UInt32, UInt32, UInt32, Bool) -> Void
 
-    func show(_ payload: AntiPWMHUDPayload, displayWatts: Double?) {
-        hideWorkItem?.cancel()
-        let p = ensurePanel()
+    private let osdHandle: UnsafeMutableRawPointer?
+    private let sharedManagerSel = NSSelectorFromString("sharedManager")
+    private let showChicletsSel = NSSelectorFromString("showImage:onDisplayID:priority:msecUntilFade:filledChiclets:totalChiclets:locked:")
 
-        let pct = Int(round(payload.virtualBrightness * 100.0))
-        let floorPct = Int(round(payload.hardwareFloor * 100.0))
-        let modeText = payload.isSoftwareDimmingActive ? "硬件 \(floorPct)% 托底" : "纯硬件"
-        let wattsSuffix = displayWatts.map { " · 屏 \(PowerFormatters.watts($0))" } ?? ""
-        titleLabel?.stringValue = "防频闪 \(pct)%（\(modeText)）\(wattsSuffix)"
+    init() {
+        osdHandle = dlopen("/System/Library/PrivateFrameworks/OSD.framework/OSD", RTLD_NOW)
+    }
 
-        if let barView, let fillView, let floorTickView {
-            let barW = barView.bounds.width
-            let ratio = CGFloat(max(0.0, min(1.0, payload.virtualBrightness)))
-            fillView.frame = NSRect(x: 0, y: 0, width: max(4.0, barW * ratio), height: barView.bounds.height)
-            fillView.layer?.backgroundColor = (payload.isSoftwareDimmingActive
-                ? NSColor.systemTeal.withAlphaComponent(0.92)
-                : NSColor.systemOrange.withAlphaComponent(0.92)).cgColor
-
-            let tickX = floor(barW * CGFloat(payload.hardwareFloor))
-            floorTickView.frame = NSRect(x: tickX, y: 0, width: 1.5, height: barView.bounds.height)
+    func show(_ payload: AntiPWMHUDPayload) {
+        guard osdHandle != nil,
+              let cls = NSClassFromString("OSDManager"),
+              let sharedMethod = class_getClassMethod(cls, sharedManagerSel) else {
+            return
         }
-
-        positionOnBuiltInScreen(p)
-        p.alphaValue = 1.0
-        p.orderFrontRegardless()
-
-        let work = DispatchWorkItem { [weak self] in
-            self?.dismiss()
+        let sharedFn = unsafeBitCast(method_getImplementation(sharedMethod), to: SharedManagerIMP.self)
+        guard let mgr = sharedFn(cls, sharedManagerSel),
+              let showMethod = class_getInstanceMethod(cls, showChicletsSel) else {
+            return
         }
-        hideWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.15, execute: work)
+        let showFn = unsafeBitCast(method_getImplementation(showMethod), to: ShowChicletsIMP.self)
+        let totalChiclets: UInt32 = 64
+        let filled = UInt32(max(0, min(Int(totalChiclets), Int(round(payload.virtualBrightness * Double(totalChiclets))))))
+        // Graphic 1 = native macOS brightness sun icon; priority 0x1F4 = standard system OSD
+        showFn(mgr, showChicletsSel, 1, payload.displayID, 0x1F4, 1000, filled, totalChiclets, false)
     }
 
     func dismiss() {
-        hideWorkItem?.cancel()
-        hideWorkItem = nil
-        panel?.orderOut(nil)
-        panel = nil
-        titleLabel = nil
-        barView = nil
-        floorTickView = nil
-        fillView = nil
-    }
-
-    private func ensurePanel() -> NSPanel {
-        if let existing = panel { return existing }
-        let width: CGFloat = 264
-        let height: CGFloat = 58
-        let p = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        p.isFloatingPanel = true
-        p.level = .statusBar
-        p.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle, .stationary]
-        p.backgroundColor = .clear
-        p.isOpaque = false
-        p.hasShadow = true
-        p.ignoresMouseEvents = true
-
-        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-        effect.material = .hudWindow
-        effect.state = .active
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = 12
-        effect.layer?.masksToBounds = true
-
-        let label = NSTextField(labelWithString: "")
-        label.frame = NSRect(x: 12, y: 31, width: width - 24, height: 18)
-        label.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
-        label.textColor = .labelColor
-        label.alignment = .center
-        effect.addSubview(label)
-
-        let bar = NSView(frame: NSRect(x: 16, y: 15, width: width - 32, height: 6))
-        bar.wantsLayer = true
-        bar.layer?.cornerRadius = 3
-        bar.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.35).cgColor
-        bar.layer?.masksToBounds = true
-
-        let fill = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 6))
-        fill.wantsLayer = true
-        fill.layer?.cornerRadius = 3
-        bar.addSubview(fill)
-
-        let tick = NSView(frame: NSRect(x: 0, y: 0, width: 1.5, height: 6))
-        tick.wantsLayer = true
-        tick.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.45).cgColor
-        bar.addSubview(tick)
-
-        effect.addSubview(bar)
-        p.contentView = effect
-
-        panel = p
-        titleLabel = label
-        barView = bar
-        floorTickView = tick
-        fillView = fill
-        return p
-    }
-
-    private func positionOnBuiltInScreen(_ panel: NSPanel) {
-        let targetScreen = NSScreen.screens.first { screen in
-            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
-                return CGDisplayIsBuiltin(num.uint32Value) != 0
-            }
-            return false
-        } ?? NSScreen.main ?? NSScreen.screens.first
-        guard let screen = targetScreen else { return }
-        let vf = screen.visibleFrame
-        let x = vf.midX - panel.frame.width / 2.0
-        let y = vf.minY + 96.0
-        panel.setFrameOrigin(NSPoint(x: floor(x), y: floor(y)))
+        // System OSDUIHelper auto-fades natively; zero AppKit panels held in memory.
     }
 }
