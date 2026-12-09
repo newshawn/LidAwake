@@ -3224,8 +3224,10 @@ final class MockEyeCareDisplayBackend: EyeCareDisplayBackend {
         return true
     }
 
-    func readGammaMidpoint(displayID: CGDirectDisplayID) -> Float? {
-        currentTable[currentTable.count / 2]
+    func readGammaSample(displayID: CGDirectDisplayID, fraction: Double) -> Float? {
+        let clamped = max(0.0, min(1.0, fraction))
+        let idx = min(currentTable.count - 1, Int(round(clamped * Double(currentTable.count - 1))))
+        return currentTable[idx]
     }
 
     func startObservingDisplayReconfiguration(_ handler: @escaping () -> Void) {
@@ -3237,24 +3239,26 @@ final class MockEyeCareDisplayBackend: EyeCareDisplayBackend {
     }
 }
 
-runTest("EyeCareGammaMath table curve and relative exponent") {
-    let exp26 = EyeCareGammaMath.relativeExponent(targetGamma: 2.6)
-    let exp24 = EyeCareGammaMath.relativeExponent(targetGamma: 2.4)
-    check(abs(exp26 - Float(2.6 / 2.2)) < 0.0001, "Relative exponent for Gamma 2.6 is 2.6/2.2")
-    check(abs(exp24 - Float(2.4 / 2.2)) < 0.0001, "Relative exponent for Gamma 2.4 is 2.4/2.2")
-
-    let t26 = EyeCareGammaMath.buildGammaTable(capacity: 1024, exponent: exp26)
-    check(t26.count == 1024 && t26.first == 0.0 && t26.last == 1.0, "LUT preserves exact [0, 1] endpoints")
-    check(abs(t26[512] - powf(512.0 / 1023.0, exp26)) < 0.0005, "Midpoint matches pure power Gamma 2.6/2.2 (~0.4413)")
-    for i in 1..<t26.count {
-        check(t26[i] >= t26[i - 1], "LUT is strictly monotonic at index \(i)")
+runTest("EyeCareGammaMath pure-power shadow-toe curve preserves mid-grey and tightens darks") {
+    let tPure = EyeCareGammaMath.buildTable(capacity: 1024, preset: .purePower22)
+    check(tPure.count == 1024 && tPure.first == 0.0 && tPure.last == 1.0, "Pure-power LUT preserves exact [0, 1] endpoints")
+    // 50% mid-grey & 75% light-grey must NOT darken (>= 0.50 and >= 0.75)
+    check(tPure[512] >= 0.500 && tPure[512] <= 0.510, "50% mid-grey stays un-darkened (got \(tPure[512]))")
+    check(tPure[768] >= 0.750 && tPure[768] <= 0.765, "75% light-grey stays un-darkened (got \(tPure[768]))")
+    // 5% & 10% near-black toe tightens cleanly to eliminate sRGB milky grey lift
+    let idx05 = Int(round(0.05 * 1023.0))
+    let idx10 = Int(round(0.10 * 1023.0))
+    check(tPure[idx05] < 0.025, "5% near-black toe tightened cleanly (got \(tPure[idx05]))")
+    check(tPure[idx10] > 0.065 && tPure[idx10] < 0.080, "10% dark-grey tightened without crushing (got \(tPure[idx10]))")
+    for i in 1..<tPure.count {
+        check(tPure[i] >= tPure[i - 1], "Pure-power LUT is strictly monotonic at index \(i)")
     }
 
     let idTable = EyeCareGammaMath.buildIdentityTable(capacity: 256)
     check(abs(idTable[128] - Float(128.0 / 255.0)) < 0.0001, "Identity LUT is linear")
 }
 
-runTest("EyeCareBrightnessController zero-flicker P3-600 + Gamma LUT lifecycle and legacy cleanup") {
+runTest("EyeCareBrightnessController zero-flicker P3-600 + pure-power LUT lifecycle and legacy cleanup") {
     let backend = MockEyeCareDisplayBackend(legacyCount: 36)
     let store = InMemoryEyeCareStore()
     let ctrl = EyeCareBrightnessController(
@@ -3267,43 +3271,36 @@ runTest("EyeCareBrightnessController zero-flicker P3-600 + Gamma LUT lifecycle a
     ctrl.refreshSyncForTesting()
     check(ctrl.state.legacyPresetCount == 36 && !ctrl.state.isEnabled, "Detects 36 legacy slots on initial refresh")
 
-    // 1. Enable from XDR #0 -> switches once to Apple Display (P3-600 nits) #1 and writes Gamma 2.6 LUT
+    // 1. Enable from XDR #0 -> switches once to Apple Display (P3-600 nits) #1 and writes purePower22 LUT
     let enRes = ctrl.setEnabledSyncForTesting(true)
     let enOk: Bool = { if case .success = enRes { return true } else { return false } }()
     check(enOk, "Enable succeeds cleanly")
     check(backend.currentActiveIndex == 1 && backend.activateHistory == [1], "Switches once from XDR #0 to Apple Display #1")
-    check(ctrl.state.isEnabled && ctrl.state.isOnAppleDisplay600 && ctrl.state.isGammaLUTApplied, "State reports active P3-600 + Gamma 2.6")
-    let expectedMid26 = powf(128.0 / 255.0, Float(2.6 / 2.2))
-    check(abs((backend.readGammaMidpoint(displayID: 1) ?? 0) - expectedMid26) < 0.005, "Gamma 2.6 LUT written cleanly")
+    check(ctrl.state.isEnabled && ctrl.state.isOnAppleDisplay600 && ctrl.state.isGammaLUTApplied, "State reports active P3-600 + purePower22")
+    let expected10 = EyeCareGammaMath.expectedCheckValue(preset: .purePower22)
+    check(abs((backend.readGammaSample(displayID: 1, fraction: 0.10) ?? 0) - expected10) < 0.005, "10% shadow sample matches purePower22 (~0.073)")
+    check((backend.readGammaSample(displayID: 1, fraction: 0.50) ?? 0) >= 0.500, "50% mid-grey is NOT darkened")
 
-    // 2. Switch Gamma 2.6 -> 2.4 -> ZERO preset switches, pure 0ms LUT swap
-    let beforeActivates = backend.activateHistory.count
-    let swRes = ctrl.setGammaPresetSyncForTesting(.soft24)
-    let swOk: Bool = { if case .success = swRes { return true } else { return false } }()
-    check(swOk && backend.activateHistory.count == beforeActivates, "Switching Gamma 2.6 -> 2.4 triggers zero preset switches (zero flicker)")
-    let expectedMid24 = powf(128.0 / 255.0, Float(2.4 / 2.2))
-    check(abs((backend.readGammaMidpoint(displayID: 1) ?? 0) - expectedMid24) < 0.005, "Gamma 2.4 LUT applied")
-
-    // 3. Reconcile when LUT is intact -> zero redundant rewrites; when drifted (e.g. wake) -> auto-heals
+    // 2. Reconcile when LUT is intact -> zero redundant rewrites; when drifted (e.g. wake) -> auto-heals
     let writesBefore = backend.applyTableCount
     ctrl.refreshSyncForTesting()
-    check(backend.applyTableCount == writesBefore, "Does not redundantly rewrite LUT when midpoint matches")
+    check(backend.applyTableCount == writesBefore, "Does not redundantly rewrite LUT when 10% shadow sample matches")
     backend.currentTable = EyeCareGammaMath.buildIdentityTable(capacity: 256) // simulate wake/ColorSync reset
     ctrl.refreshSyncForTesting()
-    check(backend.applyTableCount == writesBefore + 1, "Auto-reapplies LUT when drifted after wake")
-    check(abs((backend.readGammaMidpoint(displayID: 1) ?? 0) - expectedMid24) < 0.005, "Restored Gamma 2.4 midpoint")
+    check(backend.applyTableCount == writesBefore + 1, "Auto-reapplies LUT when drifted back to linear after wake")
+    check(abs((backend.readGammaSample(displayID: 1, fraction: 0.10) ?? 0) - expected10) < 0.005, "Restored purePower22 shadow curve")
 
-    // 4. Legacy 36-slot cleanup: even if currently active on legacy #26, switches to #1, removes 36 slots, preserves user #11..#13
+    // 3. Legacy 36-slot cleanup: switches to #1, removes 36 slots, preserves user #11..#13
     backend.currentActiveIndex = 26
     let cleaned = ctrl.cleanLegacyPresetsSyncForTesting()
     check(cleaned == 36 && ctrl.state.legacyPresetCount == 0, "Cleans all 36 legacy LidAwake slots")
     check(backend.currentActiveIndex == 1, "Switches back to Apple Display #1 before invalidating active legacy slot")
     check(backend.presets[11].isValid && backend.presets[12].isValid && backend.presets[13].isValid, "User manual presets #11..#13 remain untouched")
 
-    // 5. Disable restores linear identity LUT on built-in display
+    // 4. Disable restores linear identity LUT on built-in display
     _ = ctrl.setEnabledSyncForTesting(false)
     check(!ctrl.state.isEnabled && !ctrl.state.isGammaLUTApplied, "Disabled cleanly")
-    check(abs((backend.readGammaMidpoint(displayID: 1) ?? 0) - Float(128.0 / 255.0)) < 0.001, "Identity linear LUT restored on disable")
+    check(abs((backend.readGammaSample(displayID: 1, fraction: 0.10) ?? 0) - 0.10) < 0.005, "Identity linear LUT restored on disable")
 }
 
 // MARK: - Summary

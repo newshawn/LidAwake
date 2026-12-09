@@ -6,11 +6,13 @@ import ObjectiveC
 // MARK: - Eye-Care Zero-Flicker Gamma & SDR-600 Models
 
 enum EyeCareGammaPreset: String, CaseIterable, Codable, Equatable {
+    case purePower22 = "pure_power_2_2"
     case soft24 = "gamma_2_4"
     case cinema26 = "gamma_2_6"
 
     var targetGamma: Double {
         switch self {
+        case .purePower22: return 2.2
         case .soft24: return 2.4
         case .cinema26: return 2.6
         }
@@ -18,6 +20,7 @@ enum EyeCareGammaPreset: String, CaseIterable, Codable, Equatable {
 
     var shortLabel: String {
         switch self {
+        case .purePower22: return "纯幂次暗部去灰"
         case .soft24: return "Gamma 2.4"
         case .cinema26: return "Gamma 2.6"
         }
@@ -25,19 +28,58 @@ enum EyeCareGammaPreset: String, CaseIterable, Codable, Equatable {
 
     var menuTitle: String {
         switch self {
+        case .purePower22: return "纯幂次暗部去灰（不压暗中灰，消除暗部发灰）"
         case .soft24: return "柔和护眼（Gamma 2.4 · 轻度压暗中灰）"
-        case .cinema26: return "影院护眼（Gamma 2.6 · 对齐 Digital Cinema 推荐）"
+        case .cinema26: return "影院护眼（Gamma 2.6 · 深度压暗中灰）"
         }
     }
 }
 
 enum EyeCareGammaMath {
     static let appleDisplayBaseGamma: Double = 2.2
+    static let driftCheckFraction: Double = 0.10
+
+    /// Standard sRGB OETF (linear light [0, 1] -> sRGB encoded [0, 1]).
+    static func srgbInverse(_ linear: Double) -> Double {
+        let clamped = max(0.0, min(1.0, linear))
+        if clamped <= 0.0031308 {
+            return 12.92 * clamped
+        }
+        return 1.055 * pow(clamped, 1.0 / 2.4) - 0.055
+    }
 
     /// Relative exponent applied on top of Apple Display (P3-600 nits)'s 2.2 native curve.
     static func relativeExponent(targetGamma: Double, baseGamma: Double = appleDisplayBaseGamma) -> Float {
         guard baseGamma > 0, targetGamma > 0 else { return 1.0 }
         return Float(targetGamma / baseGamma)
+    }
+
+    /// Generates a monotonic 1D GPU LUT table of length `capacity` in [0, 1] for a given preset.
+    /// - `.purePower22`: `sRGB⁻¹(x^2.2)` — removes sRGB's milky near-black linear toe while keeping 50%~100% brightness unchanged!
+    /// - `.soft24` / `.cinema26`: pure relative power curve `x^(targetGamma / 2.2)`.
+    static func buildTable(capacity: Int, preset: EyeCareGammaPreset) -> [CGGammaValue] {
+        switch preset {
+        case .purePower22:
+            return buildPurePowerToeTable(capacity: capacity, targetGamma: 2.2)
+        case .soft24, .cinema26:
+            return buildGammaTable(capacity: capacity, exponent: relativeExponent(targetGamma: preset.targetGamma))
+        }
+    }
+
+    /// Exact sRGB -> Pure Power `targetGamma` LUT: `y(x) = sRGB⁻¹(x^targetGamma)`.
+    static func buildPurePowerToeTable(capacity: Int, targetGamma: Double = 2.2) -> [CGGammaValue] {
+        let count = max(2, capacity)
+        let gamma = max(1.0, min(3.5, targetGamma))
+        var table = [CGGammaValue](repeating: 0, count: count)
+        let denom = Double(count - 1)
+        for i in 0..<count {
+            let x = Double(i) / denom
+            let linear = pow(x, gamma)
+            table[i] = CGGammaValue(max(0.0, min(1.0, srgbInverse(linear))))
+        }
+        table[0] = 0.0
+        table[count - 1] = 1.0
+        return table
     }
 
     /// Generates a monotonic 1D GPU LUT table of length `capacity` in [0, 1].
@@ -58,6 +100,16 @@ enum EyeCareGammaMath {
     static func buildIdentityTable(capacity: Int) -> [CGGammaValue] {
         buildGammaTable(capacity: capacity, exponent: 1.0)
     }
+
+    static func expectedCheckValue(preset: EyeCareGammaPreset, fraction: Double = driftCheckFraction) -> Float {
+        let x = max(0.0, min(1.0, fraction))
+        switch preset {
+        case .purePower22:
+            return Float(srgbInverse(pow(x, 2.2)))
+        case .soft24, .cinema26:
+            return powf(Float(x), relativeExponent(targetGamma: preset.targetGamma))
+        }
+    }
 }
 
 enum EyeCareLegacyConfig {
@@ -72,7 +124,7 @@ enum EyeCareLegacyConfig {
 
 struct EyeCareBrightnessPreferences: Codable, Equatable {
     var isEnabled: Bool = false
-    var gammaPreset: EyeCareGammaPreset = .cinema26
+    var gammaPreset: EyeCareGammaPreset = .purePower22
     var autoSwitchToAppleDisplay600: Bool = true
 }
 
@@ -95,7 +147,7 @@ enum EyeCareBrightnessError: LocalizedError, Equatable {
 
 struct EyeCareBrightnessUIState: Equatable {
     var isEnabled: Bool = false
-    var gammaPreset: EyeCareGammaPreset = .cinema26
+    var gammaPreset: EyeCareGammaPreset = .purePower22
     var autoSwitchToAppleDisplay600: Bool = true
     var activePresetIndex: Int32 = -1
     var activePresetName: String? = nil
@@ -122,7 +174,7 @@ protocol EyeCareDisplayBackend: AnyObject {
     func invalidatePreset(displayID: CGDirectDisplayID, index: UInt32) -> Bool
     func gammaTableCapacity(displayID: CGDirectDisplayID) -> Int
     func applyGammaTable(displayID: CGDirectDisplayID, table: [CGGammaValue]) -> Bool
-    func readGammaMidpoint(displayID: CGDirectDisplayID) -> Float?
+    func readGammaSample(displayID: CGDirectDisplayID, fraction: Double) -> Float?
     func startObservingDisplayReconfiguration(_ handler: @escaping () -> Void)
     func stopObservingDisplayReconfiguration()
 }
@@ -270,7 +322,7 @@ final class LiveEyeCareDisplayBackend: EyeCareDisplayBackend {
         return err == .success
     }
 
-    func readGammaMidpoint(displayID: CGDirectDisplayID) -> Float? {
+    func readGammaSample(displayID: CGDirectDisplayID, fraction: Double) -> Float? {
         let cap = gammaTableCapacity(displayID: displayID)
         var r = [CGGammaValue](repeating: 0, count: cap)
         var g = [CGGammaValue](repeating: 0, count: cap)
@@ -280,7 +332,9 @@ final class LiveEyeCareDisplayBackend: EyeCareDisplayBackend {
               count >= 2 else {
             return nil
         }
-        return r[Int(count) / 2]
+        let clamped = max(0.0, min(1.0, fraction))
+        let idx = min(Int(count) - 1, Int(round(clamped * Double(count - 1))))
+        return r[idx]
     }
 
     func startObservingDisplayReconfiguration(_ handler: @escaping () -> Void) {
@@ -376,7 +430,12 @@ final class EyeCareBrightnessController {
         self.store = store
         self.settleDelays = settleDelays
         self.deliverOnMainQueue = deliverOnMainQueue
-        self.preferences = store.load() ?? EyeCareBrightnessPreferences()
+        var loaded = store.load() ?? EyeCareBrightnessPreferences()
+        if loaded.gammaPreset != .purePower22 {
+            loaded.gammaPreset = .purePower22
+            store.save(loaded)
+        }
+        self.preferences = loaded
     }
 
     deinit {
@@ -596,8 +655,7 @@ final class EyeCareBrightnessController {
             return .failure(.builtInDisplayUnavailable)
         }
         let cap = backend.gammaTableCapacity(displayID: did)
-        let expVal = EyeCareGammaMath.relativeExponent(targetGamma: preferences.gammaPreset.targetGamma)
-        let table = EyeCareGammaMath.buildGammaTable(capacity: cap, exponent: expVal)
+        let table = EyeCareGammaMath.buildTable(capacity: cap, preset: preferences.gammaPreset)
         guard backend.applyGammaTable(displayID: did, table: table) else {
             isGammaLUTApplied = false
             return .failure(.gammaTableApplyFailed)
@@ -627,11 +685,10 @@ final class EyeCareBrightnessController {
                 _ = backend.activatePreset(displayID: did, index: targetIdx)
                 _ = inspectPresetsOnQueue(displayID: did)
             }
-            // Only rewrite LUT if midpoint drifted (e.g. after wake or ColorSync reload) to stay silent and flicker-free
-            let expectedExp = EyeCareGammaMath.relativeExponent(targetGamma: preferences.gammaPreset.targetGamma)
-            let expectedMid = powf(0.5, expectedExp)
-            let currentMid = backend.readGammaMidpoint(displayID: did)
-            if currentMid == nil || abs(currentMid! - expectedMid) > 0.015 {
+            // Check 10% shadow sample (distinguishes purePower22 ~0.073 from identity ~0.100 without touching 50% mid-grey)
+            let expectedSample = EyeCareGammaMath.expectedCheckValue(preset: preferences.gammaPreset)
+            let currentSample = backend.readGammaSample(displayID: did, fraction: EyeCareGammaMath.driftCheckFraction)
+            if currentSample == nil || abs(currentSample! - expectedSample) > 0.008 {
                 _ = applyCurrentGammaOnQueue()
             } else {
                 isGammaLUTApplied = true

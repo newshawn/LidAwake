@@ -428,7 +428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(cleanKeyboardItem)
 
         eyeCareToggleItem = NSMenuItem(
-            title: "护眼模式（Digital Cinema 观感 · F1/F2 调光）",
+            title: "护眼模式（纯幂次暗部去灰 · F1/F2 调光）",
             action: #selector(toggleEyeCareBrightness),
             keyEquivalent: ""
         )
@@ -1346,7 +1346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let targetEnabled = !eyeCareState.isEnabled
         if targetEnabled {
             eyeCareController.setAutoSwitchToAppleDisplay600(true)
-            eyeCareController.setGammaPreset(.cinema26) { [weak self] result in
+            eyeCareController.setGammaPreset(.purePower22) { [weak self] result in
                 if case .failure(let err) = result {
                     self?.showAlert(title: "开启护眼模式失败", message: err.localizedDescription)
                 }
@@ -1384,8 +1384,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         eyeCareState = newState
         eyeCareToggleItem.state = newState.isEnabled ? .on : .off
         eyeCareToggleItem.title = newState.isEnabled
-            ? "护眼模式（Digital Cinema 观感 · 已开启）"
-            : "护眼模式（Digital Cinema 观感 · F1/F2 调光）"
+            ? "护眼模式（纯幂次暗部去灰 · 已开启）"
+            : "护眼模式（纯幂次暗部去灰 · F1/F2 调光）"
 
         let hasLegacy = newState.legacyPresetCount > 0
         eyeCareCleanLegacyItem.isHidden = !hasLegacy
@@ -1712,7 +1712,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             • 输入法保护：在密码框或锁屏触发系统强制切到 ABC 且未自动切回时，离开后立即自动恢复原输入法；平时手动切 ABC 绝不干预。
             • 功耗监测：显式开启后在菜单栏以双行小字实时拆解「屏幕 + 屏幕外」功耗，展开菜单展示实时 / 近 1 分钟 / 近 5 分钟均耗、双色 5 分钟折线图、芯片/外设占比与 Top 3 活跃应用；关闭后零后台采样。
             • WPS 后台清理：离开前台满 15 分钟自动优雅退出 WPS 并清光 wpscloudsvr / wpsbackend 等后台云进程（默认保护未保存文档不丢稿）；手动 ⌘Q 退出 WPS 时也会自动一并清光残留后台。
-            • 护眼模式：一键切至低功耗 P3-600 并叠加 Digital Cinema 同款 Gamma 2.6 护眼曲线，直接按原厂 F1/F2 零闪屏调亮度，同时保留夜览与原彩。
+            • 护眼模式：一键切至低功耗 P3-600 并通过显卡 1D LUT 叠加 sRGB⁻¹(x^2.2) 纯幂次曲线，白底与中灰完全不变暗、仅消除暗部发灰抬黑，直接按原厂 F1/F2 零闪屏调亮度。
 
             【安全底线】
             拔电不会中断咖啡因模式；仅在危急过热或电池 ≤ 20% 时才会自动保护休眠。
