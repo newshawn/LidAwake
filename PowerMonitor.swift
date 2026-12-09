@@ -430,7 +430,7 @@ struct BatteryRuntimeEstimate: Equatable {
     var fullWh: Double
     var netBatteryWatts: Double?
     var primaryRuntimeMinutes: Int?
-    var realtimeReferenceMinutes: Int?
+    var avg1mReferenceMinutes: Int?
     var chargeToFullMinutes: Int?
     var unpluggedRuntimeMinutes: Int?
     var basisShortLabel: String
@@ -443,7 +443,7 @@ enum BatteryRuntimeEstimator {
     static let minDisplayMinutes: Int = 5
     static let maxDisplayMinutes: Int = 1800 // 30 hours
     static let avg5mMinCoveredSeconds: TimeInterval = 45.0
-    static let avg1mMinCoveredSeconds: TimeInterval = 15.0
+    static let avg1mMinCoveredSeconds: TimeInterval = 10.0
 
     static func decodeSignedMilliAmps(_ raw: NSNumber) -> Int {
         Int(clamping: Int64(bitPattern: raw.uint64Value))
@@ -477,17 +477,14 @@ enum BatteryRuntimeEstimator {
             mode = .pluggedHold
         }
 
-        // Select best smoothed power window for stable runtime projection
+        // Select smoothed 5m / 1m window only (never use jumpy instant realtime watts)
         let chosen: (watts: Double, chargingLoss: Double, label: String)?
         if let a5 = avg5m, a5.coveredSeconds >= avg5mMinCoveredSeconds, a5.totalWatts > 0.1 {
             let loss = a5.subComponents.first(where: { $0.kind == .chargingLoss })?.watts ?? 0.0
-            chosen = (a5.totalWatts, loss, "近5分")
+            chosen = (a5.totalWatts, loss, "5分")
         } else if let a1 = avg1m, a1.coveredSeconds >= avg1mMinCoveredSeconds, a1.totalWatts > 0.1 {
             let loss = a1.subComponents.first(where: { $0.kind == .chargingLoss })?.watts ?? 0.0
-            chosen = (a1.totalWatts, loss, "近1分")
-        } else if let s = latest, s.totalWatts > 0.1 {
-            let loss = s.subComponents.first(where: { $0.kind == .chargingLoss })?.watts ?? 0.0
-            chosen = (s.totalWatts, loss, "实时")
+            chosen = (a1.totalWatts, loss, "1分")
         } else {
             chosen = nil
         }
@@ -528,13 +525,11 @@ enum BatteryRuntimeEstimator {
                 basisLabel = "计算中"
             }
 
-            let realtimeRef: Int?
-            if let s = latest, s.totalWatts >= 0.5, basisLabel != "实时" {
-                realtimeRef = minutesFrom(energyWh: remainingWh, drainWatts: s.totalWatts).mins
-            } else if let bms = snapshot.bmsTimeToEmptyMinutes, bms > 0, basisLabel != "系统BMS" {
-                realtimeRef = min(maxDisplayMinutes, max(minDisplayMinutes, bms))
+            let avg1mRef: Int?
+            if let a1 = avg1m, a1.coveredSeconds >= avg1mMinCoveredSeconds, a1.totalWatts > 0.1, basisLabel != "1分" {
+                avg1mRef = minutesFrom(energyWh: remainingWh, drainWatts: a1.totalWatts).mins
             } else {
-                realtimeRef = nil
+                avg1mRef = nil
             }
 
             return BatteryRuntimeEstimate(
@@ -544,7 +539,7 @@ enum BatteryRuntimeEstimator {
                 fullWh: fullWh,
                 netBatteryWatts: cleanNetWatts,
                 primaryRuntimeMinutes: primaryMins,
-                realtimeReferenceMinutes: realtimeRef,
+                avg1mReferenceMinutes: avg1mRef,
                 chargeToFullMinutes: nil,
                 unpluggedRuntimeMinutes: primaryMins,
                 basisShortLabel: basisLabel,
@@ -589,7 +584,7 @@ enum BatteryRuntimeEstimator {
                 fullWh: fullWh,
                 netBatteryWatts: cleanNetWatts,
                 primaryRuntimeMinutes: nil,
-                realtimeReferenceMinutes: nil,
+                avg1mReferenceMinutes: nil,
                 chargeToFullMinutes: chargeMins,
                 unpluggedRuntimeMinutes: unpluggedMins,
                 basisShortLabel: basisLabel,
@@ -621,7 +616,7 @@ enum BatteryRuntimeEstimator {
                 fullWh: fullWh,
                 netBatteryWatts: cleanNetWatts,
                 primaryRuntimeMinutes: nil,
-                realtimeReferenceMinutes: nil,
+                avg1mReferenceMinutes: nil,
                 chargeToFullMinutes: nil,
                 unpluggedRuntimeMinutes: unpluggedMins,
                 basisShortLabel: basisLabel,

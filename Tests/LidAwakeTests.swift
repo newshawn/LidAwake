@@ -3355,6 +3355,17 @@ runTest("BatteryRuntimeEstimator Wh math, signed mA, window priority, AC chargin
         monotonicTime: 300,
         raw: RawPowerSample(totalWatts: 10.0, displayWatts: 2.0, socWatts: 4.0, adapterWatts: nil, source: src)
     )
+    let avg1m10 = PowerWindowAverage(
+        totalWatts: 10.0,
+        displayWatts: 2.0,
+        otherWatts: 8.0,
+        socWatts: 4.0,
+        boardWatts: 4.0,
+        subComponents: [],
+        coveredSeconds: 60,
+        sampleCount: 30,
+        isFullWindow: true
+    )
     let avg5m75 = PowerWindowAverage(
         totalWatts: 7.5,
         displayWatts: 2.0,
@@ -3366,11 +3377,11 @@ runTest("BatteryRuntimeEstimator Wh math, signed mA, window priority, AC chargin
         sampleCount: 150,
         isFullWindow: true
     )
-    let estDis = BatteryRuntimeEstimator.estimate(snapshot: m5Discharging, latest: latest10W, avg1m: nil, avg5m: avg5m75)
-    check(estDis.mode == .discharging && estDis.basisShortLabel == "近5分", "Prefers avg5m when covered >= 45s")
+    let estDis = BatteryRuntimeEstimator.estimate(snapshot: m5Discharging, latest: latest10W, avg1m: avg1m10, avg5m: avg5m75)
+    check(estDis.mode == .discharging && estDis.basisShortLabel == "5分", "Prefers avg5m when covered >= 45s")
     check(abs(estDis.remainingWh - 33.231) < 0.05 && abs(estDis.fullWh - 65.778) < 0.05, "Computes accurate Wh with conservative 11.4V 3-cell cap (got \(estDis.remainingWh)/\(estDis.fullWh))")
     check(estDis.primaryRuntimeMinutes != nil && abs(estDis.primaryRuntimeMinutes! - 266) <= 2, "5m estimate ≈ 266m (got \(estDis.primaryRuntimeMinutes ?? -1))")
-    check(estDis.realtimeReferenceMinutes != nil && abs(estDis.realtimeReferenceMinutes! - 199) <= 2, "Realtime reference ≈ 199m (got \(estDis.realtimeReferenceMinutes ?? -1))")
+    check(estDis.avg1mReferenceMinutes != nil && abs(estDis.avg1mReferenceMinutes! - 199) <= 2, "1m reference ≈ 199m (got \(estDis.avg1mReferenceMinutes ?? -1))")
 
     // 3. High SOC (95%, 12.7V) caps effective discharge voltage at 11.40V so Wh does not inflate
     let highSoc = BatteryEnergySnapshot(
@@ -3385,15 +3396,16 @@ runTest("BatteryRuntimeEstimator Wh math, signed mA, window priority, AC chargin
         bmsTimeToEmptyMinutes: nil,
         bmsTimeToFullMinutes: nil
     )
-    let estHigh = BatteryRuntimeEstimator.estimate(snapshot: highSoc, latest: latest10W, avg1m: nil, avg5m: nil)
+    let estHigh = BatteryRuntimeEstimator.estimate(snapshot: highSoc, latest: latest10W, avg1m: avg1m10, avg5m: nil)
+    check(estHigh.basisShortLabel == "1分" && estHigh.avg1mReferenceMinutes == nil, "Uses 1m as primary before 5m window matures")
     check(estHigh.remainingWh <= estHigh.fullWh + 0.01 && abs(estHigh.remainingWh - 5.48 * 11.4) < 0.1, "High-SOC voltage conservatively capped at 11.4V")
 
     // 4. Cap extremes: near-0W caps >30h; near-0Wh caps <5m
-    let ultraLow = PowerSample.compose(
-        monotonicTime: 10,
-        raw: RawPowerSample(totalWatts: 0.4, displayWatts: 0.0, socWatts: 0.2, adapterWatts: nil, source: src)
+    let ultraLow1m = PowerWindowAverage(
+        totalWatts: 0.4, displayWatts: 0.0, otherWatts: 0.4, socWatts: 0.2, boardWatts: 0.2,
+        subComponents: [], coveredSeconds: 30, sampleCount: 15, isFullWindow: false
     )
-    let estCapHigh = BatteryRuntimeEstimator.estimate(snapshot: highSoc, latest: ultraLow, avg1m: nil, avg5m: nil)
+    let estCapHigh = BatteryRuntimeEstimator.estimate(snapshot: highSoc, latest: latest10W, avg1m: ultraLow1m, avg5m: nil)
     check(estCapHigh.isCappedHigh && PowerFormatters.runtimeLong(estCapHigh.primaryRuntimeMinutes ?? 0, cappedHigh: estCapHigh.isCappedHigh) == "> 30小时", "Caps extreme low-load runtime at > 30h")
 
     let emptySnap = BatteryEnergySnapshot(
@@ -3401,7 +3413,7 @@ runTest("BatteryRuntimeEstimator Wh math, signed mA, window priority, AC chargin
         instantAmperageMa: -800, externalConnected: false, isCharging: false, fullyCharged: false,
         bmsTimeToEmptyMinutes: nil, bmsTimeToFullMinutes: nil
     )
-    let estCapLow = BatteryRuntimeEstimator.estimate(snapshot: emptySnap, latest: latest10W, avg1m: nil, avg5m: nil)
+    let estCapLow = BatteryRuntimeEstimator.estimate(snapshot: emptySnap, latest: latest10W, avg1m: avg1m10, avg5m: nil)
     check(estCapLow.isCappedLow && PowerFormatters.runtimeLong(estCapLow.primaryRuntimeMinutes ?? 0, cappedLow: estCapLow.isCappedLow) == "< 5分钟", "Caps near-empty runtime at < 5m")
 
     // 5. AC Charging: subtracts chargingLoss when estimating unplugged runtime & falls back to Wh/netW when BMS=nil

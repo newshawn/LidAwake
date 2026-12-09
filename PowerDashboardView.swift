@@ -989,9 +989,12 @@ final class PowerMenuCardView: NSView {
             }
             if let mins = b.primaryRuntimeMinutes {
                 let dur = PowerFormatters.runtimeLong(mins, cappedLow: b.isCappedLow, cappedHigh: b.isCappedHigh)
+                let prefix = (b.basisShortLabel == "5分" || b.basisShortLabel == "1分")
+                    ? "\(b.basisShortLabel)续航"
+                    : "预计续航"
                 runtimeLeftLabel.attributedStringValue = makeRuntimeLeftText(
                     dotColor: dotColor,
-                    text: "预计续航 \(dur) · 剩 \(whStr)"
+                    text: "\(prefix) \(dur) · 剩 \(whStr)"
                 )
             } else {
                 runtimeLeftLabel.attributedStringValue = makeRuntimeLeftText(
@@ -999,8 +1002,10 @@ final class PowerMenuCardView: NSView {
                     text: "电池 \(b.percent)% · 剩 \(whStr)"
                 )
             }
-            if let ref = b.realtimeReferenceMinutes {
-                runtimeRightLabel.stringValue = "实时约 \(PowerFormatters.runtimeCompact(ref))"
+            if let ref1m = b.avg1mReferenceMinutes {
+                runtimeRightLabel.stringValue = "1分约 \(PowerFormatters.runtimeCompact(ref1m))"
+            } else if b.basisShortLabel == "1分" {
+                runtimeRightLabel.stringValue = "5分累计中"
             } else {
                 runtimeRightLabel.stringValue = "口径：\(b.basisShortLabel)"
             }
