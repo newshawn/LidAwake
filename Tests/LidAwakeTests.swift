@@ -3154,7 +3154,7 @@ runTest("PowerMonitor: Multi-rail conservation, AC charging-loss split, Top 3 ra
     check(soc5 > soc1 + 3.0, "5m SoC average (\(soc5)) reflects earlier high-load phase vs 1m (\(soc1))")
 }
 
-// MARK: - Eye-Care Stepped Brightness Tests
+// MARK: - Eye-Care Zero-Flicker Gamma & SDR-600 Tests
 
 final class InMemoryEyeCareStore: EyeCarePreferencesStore {
     var prefs: EyeCareBrightnessPreferences?
@@ -3165,24 +3165,33 @@ final class InMemoryEyeCareStore: EyeCarePreferencesStore {
 final class MockEyeCareDisplayBackend: EyeCareDisplayBackend {
     var builtInID: CGDirectDisplayID? = 1
     var presets: [RawDisplayPresetInfo] = []
-    var visibleFlags: [UInt32: Bool] = [:]
-    var currentActiveIndex: Int32 = 1
-    var mouseOnBuiltIn = true
-    var accessibilityTrusted = true
-    var tapActive = false
-    var tapHandler: ((BrightnessKeyAction) -> Bool)?
+    var currentActiveIndex: Int32 = 0 // Start on XDR 1600
+    var currentTable: [CGGammaValue] = EyeCareGammaMath.buildIdentityTable(capacity: 256)
     var activateHistory: [UInt32] = []
+    var applyTableCount = 0
     var invalidatedHistory: [UInt32] = []
+    var reconfigHandler: (() -> Void)?
 
-    init(userOccupiedCount: Int = 3) {
+    init(legacyCount: Int = 36) {
         for idx: UInt32 in 0..<11 {
-            let name = idx == 1 ? "Apple Display (P3-600 nits)" : (idx == 7 ? "Digital Cinema (P3-D65)" : "System #\(idx)")
+            let name: String
+            switch idx {
+            case 0: name = "Apple XDR Display (P3-1600 nits)"
+            case 1: name = "Apple Display (P3-600 nits)"
+            case 7: name = "Digital Cinema (P3-D65)"
+            default: name = "System #\(idx)"
+            }
             presets.append(RawDisplayPresetInfo(index: idx, name: name, isValid: true, isWritable: false))
         }
-        for offset in 0..<40 {
-            let idx = UInt32(11 + offset)
-            if offset < userOccupiedCount {
-                presets.append(RawDisplayPresetInfo(index: idx, name: "Digital Cinema (P3-D65)_亮度 \(150 + offset * 150)", isValid: true, isWritable: true))
+        // User's own manual presets #11..#13
+        for idx: UInt32 in 11...13 {
+            presets.append(RawDisplayPresetInfo(index: idx, name: "Digital Cinema (P3-D65)_亮度 \(150 + Int(idx - 11) * 150)", isValid: true, isWritable: true))
+        }
+        // Optional legacy LidAwake stepped presets #14..
+        for offset in 0..<37 {
+            let idx = UInt32(14 + offset)
+            if offset < legacyCount {
+                presets.append(RawDisplayPresetInfo(index: idx, name: "\(EyeCareLegacyConfig.legacyPresetNamePrefix)\(50 + offset * 10) nits", isValid: true, isWritable: true))
             } else {
                 presets.append(RawDisplayPresetInfo(index: idx, name: "Preset #\(idx)", isValid: false, isWritable: true))
             }
@@ -3200,18 +3209,6 @@ final class MockEyeCareDisplayBackend: EyeCareDisplayBackend {
         return true
     }
 
-    func writeEyeCarePreset(displayID: CGDirectDisplayID, index: UInt32, nits: Int, visibleInSystemMenu: Bool) -> Bool {
-        guard Int(index) < presets.count, presets[Int(index)].isWritable else { return false }
-        presets[Int(index)] = RawDisplayPresetInfo(
-            index: index,
-            name: EyeCareBrightnessConfig.presetName(forNits: nits),
-            isValid: true,
-            isWritable: true
-        )
-        visibleFlags[index] = visibleInSystemMenu
-        return true
-    }
-
     func invalidatePreset(displayID: CGDirectDisplayID, index: UInt32) -> Bool {
         guard Int(index) < presets.count, presets[Int(index)].isWritable else { return false }
         presets[Int(index)] = RawDisplayPresetInfo(index: index, name: "Preset #\(index)", isValid: false, isWritable: true)
@@ -3219,119 +3216,94 @@ final class MockEyeCareDisplayBackend: EyeCareDisplayBackend {
         return true
     }
 
-    func isMouseOnDisplay(_ displayID: CGDirectDisplayID) -> Bool { mouseOnBuiltIn }
-    func isAccessibilityTrusted(prompt: Bool) -> Bool { accessibilityTrusted }
+    func gammaTableCapacity(displayID: CGDirectDisplayID) -> Int { 256 }
 
-    func startBrightnessKeyTap(handler: @escaping (BrightnessKeyAction) -> Bool) -> Bool {
-        guard accessibilityTrusted else { return false }
-        tapActive = true
-        tapHandler = handler
+    func applyGammaTable(displayID: CGDirectDisplayID, table: [CGGammaValue]) -> Bool {
+        currentTable = table
+        applyTableCount += 1
         return true
     }
 
-    func stopBrightnessKeyTap() {
-        tapActive = false
-        tapHandler = nil
+    func readGammaMidpoint(displayID: CGDirectDisplayID) -> Float? {
+        currentTable[currentTable.count / 2]
+    }
+
+    func startObservingDisplayReconfiguration(_ handler: @escaping () -> Void) {
+        reconfigHandler = handler
+    }
+
+    func stopObservingDisplayReconfiguration() {
+        reconfigHandler = nil
     }
 }
 
-runTest("EyeCareBrightness config ladder and media key parser") {
-    let ladder = EyeCareBrightnessConfig.defaultNitsLadder
-    check(ladder.count == 36, "Default ladder has 36 steps (got \(ladder.count))")
-    check(ladder.first == 48 && ladder.last == 600, "Ladder spans Apple hardware valid range 48..600 nits")
-    check(ladder.contains(50) && ladder.contains(150) && ladder.contains(240) && ladder.contains(260) && ladder.contains(550), "Ladder has expected step boundaries")
-    for n in ladder {
-        let name = EyeCareBrightnessConfig.presetName(forNits: n)
-        check(EyeCareBrightnessConfig.parseNits(fromPresetName: name) == n, "Round-trip parseNits for \(n)")
-    }
-    check(EyeCareBrightnessConfig.parseNits(fromPresetName: "Digital Cinema (P3-D65)_亮度 150") == nil, "User custom preset name is never claimed as LidAwake preset")
-    check(EyeCareBrightnessConfig.parseNits(fromPresetName: "LidAwake 护眼 (P3-D65) · 0 nits") == nil, "Zero nits rejected")
+runTest("EyeCareGammaMath table curve and relative exponent") {
+    let exp26 = EyeCareGammaMath.relativeExponent(targetGamma: 2.6)
+    let exp24 = EyeCareGammaMath.relativeExponent(targetGamma: 2.4)
+    check(abs(exp26 - Float(2.6 / 2.2)) < 0.0001, "Relative exponent for Gamma 2.6 is 2.6/2.2")
+    check(abs(exp24 - Float(2.4 / 2.2)) < 0.0001, "Relative exponent for Gamma 2.4 is 2.4/2.2")
 
-    let upDown = (BrightnessMediaKeyParser.nxKeyTypeBrightnessUp << 16) | (BrightnessMediaKeyParser.nxKeyStateDown << 8)
-    let downDown = (BrightnessMediaKeyParser.nxKeyTypeBrightnessDown << 16) | (BrightnessMediaKeyParser.nxKeyStateDown << 8)
-    let upRelease = (BrightnessMediaKeyParser.nxKeyTypeBrightnessUp << 16) | (0x0B << 8)
-    let volDown = (0 << 16) | (BrightnessMediaKeyParser.nxKeyStateDown << 8)
-    check(BrightnessMediaKeyParser.parse(subtype: 8, data1: upDown) == .stepUp, "Parses F2 brightness up key-down")
-    check(BrightnessMediaKeyParser.parse(subtype: 8, data1: downDown) == .stepDown, "Parses F1 brightness down key-down")
-    check(BrightnessMediaKeyParser.parse(subtype: 8, data1: upRelease) == nil, "Ignores key-up event")
-    check(BrightnessMediaKeyParser.parse(subtype: 8, data1: volDown) == nil, "Ignores volume media key")
-    check(BrightnessMediaKeyParser.parse(subtype: 7, data1: upDown) == nil, "Ignores non-aux subtype")
+    let t26 = EyeCareGammaMath.buildGammaTable(capacity: 1024, exponent: exp26)
+    check(t26.count == 1024 && t26.first == 0.0 && t26.last == 1.0, "LUT preserves exact [0, 1] endpoints")
+    check(abs(t26[512] - powf(512.0 / 1023.0, exp26)) < 0.0005, "Midpoint matches pure power Gamma 2.6/2.2 (~0.4413)")
+    for i in 1..<t26.count {
+        check(t26[i] >= t26[i - 1], "LUT is strictly monotonic at index \(i)")
+    }
+
+    let idTable = EyeCareGammaMath.buildIdentityTable(capacity: 256)
+    check(abs(idTable[128] - Float(128.0 / 255.0)) < 0.0001, "Identity LUT is linear")
 }
 
-runTest("EyeCareBrightness install, key tap routing, manual switch yield, and safe uninstall") {
-    // 1. Insufficient slots check (5 user presets occupy #11..#15 -> only 35 free slots for 36 steps)
-    let tightBackend = MockEyeCareDisplayBackend(userOccupiedCount: 5)
-    let tightCtrl = EyeCareBrightnessController(
-        backend: tightBackend,
-        store: InMemoryEyeCareStore(),
-        debounceSeconds: 0.0,
-        deliverOnMainQueue: false
-    )
-    let tightRes = tightCtrl.installLadderSyncForTesting()
-    check(tightRes == .failure(.insufficientPresetSlots(needed: 36, available: 35)), "Cleanly fails when free slots < 36")
-
-    // 2. Normal 3 user presets (#11..#13 occupied, 37 free slots #14..#50)
-    let backend = MockEyeCareDisplayBackend(userOccupiedCount: 3)
+runTest("EyeCareBrightnessController zero-flicker P3-600 + Gamma LUT lifecycle and legacy cleanup") {
+    let backend = MockEyeCareDisplayBackend(legacyCount: 36)
     let store = InMemoryEyeCareStore()
     let ctrl = EyeCareBrightnessController(
         backend: backend,
         store: store,
-        debounceSeconds: 0.0,
+        settleDelays: [],
         deliverOnMainQueue: false
     )
-    var hudEvents: [(Int, Int, Int)] = []
-    ctrl.onHUDFeedback = { nits, idx, total in hudEvents.append((nits, idx, total)) }
 
-    let installRes = ctrl.installLadderSyncForTesting()
-    check(installRes == .success(36), "Installs 36 steps into #14..#49")
-    check(backend.presets[11].name.contains("_亮度") && backend.presets[12].name.contains("_亮度") && backend.presets[13].name.contains("_亮度"),
-          "Existing user custom presets #11..#13 are completely untouched")
-    check(backend.presets[50].isValid == false, "Slot #50 remains spare")
-    check(backend.visibleFlags.values.allSatisfy { $0 == false }, "All 36 presets written with visibleInSystemMenu=false")
+    ctrl.refreshSyncForTesting()
+    check(ctrl.state.legacyPresetCount == 36 && !ctrl.state.isEnabled, "Detects 36 legacy slots on initial refresh")
 
-    let enableRes = ctrl.enableSyncForTesting()
-    let enableOk: Bool = { if case .success = enableRes { return true } else { return false } }()
-    check(enableOk, "Enable succeeds with accessibility trusted")
-    check(ctrl.state.isEnabled && ctrl.state.activeNits == 150 && ctrl.state.isKeyTapActive, "Starts at default 150 nits with active key tap")
-    check(store.prefs?.previousNonEyeCarePresetIndex == 1, "Remembers previous Apple Display preset #1")
+    // 1. Enable from XDR #0 -> switches once to Apple Display (P3-600 nits) #1 and writes Gamma 2.6 LUT
+    let enRes = ctrl.setEnabledSyncForTesting(true)
+    let enOk: Bool = { if case .success = enRes { return true } else { return false } }()
+    check(enOk, "Enable succeeds cleanly")
+    check(backend.currentActiveIndex == 1 && backend.activateHistory == [1], "Switches once from XDR #0 to Apple Display #1")
+    check(ctrl.state.isEnabled && ctrl.state.isOnAppleDisplay600 && ctrl.state.isGammaLUTApplied, "State reports active P3-600 + Gamma 2.6")
+    let expectedMid26 = powf(128.0 / 255.0, Float(2.6 / 2.2))
+    check(abs((backend.readGammaMidpoint(displayID: 1) ?? 0) - expectedMid26) < 0.005, "Gamma 2.6 LUT written cleanly")
 
-    // Mouse on external display -> passes key through to BetterDisplay without altering nits
-    backend.mouseOnBuiltIn = false
-    let consumedExternal = ctrl.handleKeyActionSyncForTesting(.stepUp)
-    check(consumedExternal == false, "External display key press passes through unconsumed")
-    check(hudEvents.isEmpty && ctrl.state.activeNits == 150, "No HUD or nits change when mouse is on external display")
+    // 2. Switch Gamma 2.6 -> 2.4 -> ZERO preset switches, pure 0ms LUT swap
+    let beforeActivates = backend.activateHistory.count
+    let swRes = ctrl.setGammaPresetSyncForTesting(.soft24)
+    let swOk: Bool = { if case .success = swRes { return true } else { return false } }()
+    check(swOk && backend.activateHistory.count == beforeActivates, "Switching Gamma 2.6 -> 2.4 triggers zero preset switches (zero flicker)")
+    let expectedMid24 = powf(128.0 / 255.0, Float(2.4 / 2.2))
+    check(abs((backend.readGammaMidpoint(displayID: 1) ?? 0) - expectedMid24) < 0.005, "Gamma 2.4 LUT applied")
 
-    // Mouse on built-in display -> consumes F2 and steps 150 -> 160 nits
-    backend.mouseOnBuiltIn = true
-    let consumedBuiltIn = ctrl.handleKeyActionSyncForTesting(.stepUp)
-    check(consumedBuiltIn == true, "Built-in display key press consumed by EyeCare")
-    check(hudEvents.last?.0 == 160, "Immediate HUD feedback shows 160 nits")
-    ctrl.performSyncForTesting { _ in } // flush async queue work
-    check(ctrl.state.activeNits == 160, "Controller updated target to 160 nits")
+    // 3. Reconcile when LUT is intact -> zero redundant rewrites; when drifted (e.g. wake) -> auto-heals
+    let writesBefore = backend.applyTableCount
+    ctrl.refreshSyncForTesting()
+    check(backend.applyTableCount == writesBefore, "Does not redundantly rewrite LUT when midpoint matches")
+    backend.currentTable = EyeCareGammaMath.buildIdentityTable(capacity: 256) // simulate wake/ColorSync reset
+    ctrl.refreshSyncForTesting()
+    check(backend.applyTableCount == writesBefore + 1, "Auto-reapplies LUT when drifted after wake")
+    check(abs((backend.readGammaMidpoint(displayID: 1) ?? 0) - expectedMid24) < 0.005, "Restored Gamma 2.4 midpoint")
 
-    // User manually switches back to Apple Display #1 in System Settings -> next F1 yields cleanly
-    backend.currentActiveIndex = 1
-    let consumedAfterManual = ctrl.handleKeyActionSyncForTesting(.stepDown)
-    check(consumedAfterManual == false, "Yields F1 immediately when user switched preset in System Settings")
-    ctrl.performSyncForTesting { _ in }
-    check(!ctrl.state.isEnabled && !backend.tapActive, "Auto-disables EyeCare and stops key tap after manual switch")
+    // 4. Legacy 36-slot cleanup: even if currently active on legacy #26, switches to #1, removes 36 slots, preserves user #11..#13
+    backend.currentActiveIndex = 26
+    let cleaned = ctrl.cleanLegacyPresetsSyncForTesting()
+    check(cleaned == 36 && ctrl.state.legacyPresetCount == 0, "Cleans all 36 legacy LidAwake slots")
+    check(backend.currentActiveIndex == 1, "Switches back to Apple Display #1 before invalidating active legacy slot")
+    check(backend.presets[11].isValid && backend.presets[12].isValid && backend.presets[13].isValid, "User manual presets #11..#13 remain untouched")
 
-    // Re-enable without accessibility permission -> preset activates, reports permission needed
-    backend.accessibilityTrusted = false
-    let noAxRes = ctrl.enableSyncForTesting()
-    let noAxExpected: Bool = { if case .failure(.accessibilityPermissionDenied) = noAxRes { return true } else { return false } }()
-    check(noAxExpected, "Reports accessibility needed when untrusted")
-    check(ctrl.state.isEnabled && ctrl.state.needsAccessibilityPermission && !ctrl.state.isKeyTapActive, "Preset still active for menu stepping")
-
-    // Disable restores previous preset #1
-    ctrl.disableSyncForTesting()
-    check(!ctrl.state.isEnabled && backend.currentActiveIndex == 1 && !backend.tapActive, "Disable restores preset #1 and stops key tap")
-
-    // Uninstall removes only LidAwake's 36 slots and preserves user's #11..#13
-    let removed = ctrl.uninstallSyncForTesting()
-    check(removed == 36, "Uninstall cleans all 36 LidAwake presets")
-    check(backend.presets[11].isValid && backend.presets[12].isValid && backend.presets[13].isValid, "User custom presets remain valid after uninstall")
-    check(ctrl.state.installedSlots.isEmpty && !ctrl.state.isInstalled, "UI state reflects clean uninstall")
+    // 5. Disable restores linear identity LUT on built-in display
+    _ = ctrl.setEnabledSyncForTesting(false)
+    check(!ctrl.state.isEnabled && !ctrl.state.isGammaLUTApplied, "Disabled cleanly")
+    check(abs((backend.readGammaMidpoint(displayID: 1) ?? 0) - Float(128.0 / 255.0)) < 0.001, "Identity linear LUT restored on disable")
 }
 
 // MARK: - Summary
