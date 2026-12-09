@@ -3329,6 +3329,149 @@ runTest("EyeCareBrightnessController AC 65% floor, crossing boundary, BetterDisp
     check(gotNoAx && ctrl.state.needsAccessibilityPermission && !backend.tapActive, "Cleanly reports missing accessibility permission")
 }
 
+// MARK: - Battery Runtime & Charge Estimation Tests
+
+runTest("BatteryRuntimeEstimator Wh math, signed mA, window priority, AC chargingLoss subtraction, and card smoke") {
+    // 1. Two's complement signed mA decoding (real M5 AppleSmartBattery value)
+    let negNum = NSNumber(value: UInt64(18446744073709551202))
+    check(BatteryRuntimeEstimator.decodeSignedMilliAmps(negNum) == -414, "Decodes unsigned 64-bit two's complement -414mA")
+    check(BatteryRuntimeEstimator.decodeSignedMilliAmps(NSNumber(value: 3800)) == 3800, "Decodes positive +3800mA")
+
+    // 2. Real M5 battery snapshot (53%, 2915/5770 mAh, 11.605V) + avg5m 7.5W -> ~33.23Wh / 7.5W ≈ 266 min (4h26m)
+    let m5Discharging = BatteryEnergySnapshot(
+        percent: 53,
+        rawCurrentCapacityMah: 2915,
+        rawMaxCapacityMah: 5770,
+        voltageMv: 11605,
+        instantAmperageMa: -414,
+        externalConnected: false,
+        isCharging: false,
+        fullyCharged: false,
+        bmsTimeToEmptyMinutes: 241,
+        bmsTimeToFullMinutes: nil
+    )
+    let src = PowerSampleSource.smc(totalKey: "PSTR", displayKey: "PBLR", socKey: "PMVR", extraRailCount: 5)
+    let latest10W = PowerSample.compose(
+        monotonicTime: 300,
+        raw: RawPowerSample(totalWatts: 10.0, displayWatts: 2.0, socWatts: 4.0, adapterWatts: nil, source: src)
+    )
+    let avg5m75 = PowerWindowAverage(
+        totalWatts: 7.5,
+        displayWatts: 2.0,
+        otherWatts: 5.5,
+        socWatts: 3.0,
+        boardWatts: 2.5,
+        subComponents: [],
+        coveredSeconds: 300,
+        sampleCount: 150,
+        isFullWindow: true
+    )
+    let estDis = BatteryRuntimeEstimator.estimate(snapshot: m5Discharging, latest: latest10W, avg1m: nil, avg5m: avg5m75)
+    check(estDis.mode == .discharging && estDis.basisShortLabel == "近5分", "Prefers avg5m when covered >= 45s")
+    check(abs(estDis.remainingWh - 33.231) < 0.05 && abs(estDis.fullWh - 65.778) < 0.05, "Computes accurate Wh with conservative 11.4V 3-cell cap (got \(estDis.remainingWh)/\(estDis.fullWh))")
+    check(estDis.primaryRuntimeMinutes != nil && abs(estDis.primaryRuntimeMinutes! - 266) <= 2, "5m estimate ≈ 266m (got \(estDis.primaryRuntimeMinutes ?? -1))")
+    check(estDis.realtimeReferenceMinutes != nil && abs(estDis.realtimeReferenceMinutes! - 199) <= 2, "Realtime reference ≈ 199m (got \(estDis.realtimeReferenceMinutes ?? -1))")
+
+    // 3. High SOC (95%, 12.7V) caps effective discharge voltage at 11.40V so Wh does not inflate
+    let highSoc = BatteryEnergySnapshot(
+        percent: 95,
+        rawCurrentCapacityMah: 5480,
+        rawMaxCapacityMah: 5770,
+        voltageMv: 12700,
+        instantAmperageMa: -500,
+        externalConnected: false,
+        isCharging: false,
+        fullyCharged: false,
+        bmsTimeToEmptyMinutes: nil,
+        bmsTimeToFullMinutes: nil
+    )
+    let estHigh = BatteryRuntimeEstimator.estimate(snapshot: highSoc, latest: latest10W, avg1m: nil, avg5m: nil)
+    check(estHigh.remainingWh <= estHigh.fullWh + 0.01 && abs(estHigh.remainingWh - 5.48 * 11.4) < 0.1, "High-SOC voltage conservatively capped at 11.4V")
+
+    // 4. Cap extremes: near-0W caps >30h; near-0Wh caps <5m
+    let ultraLow = PowerSample.compose(
+        monotonicTime: 10,
+        raw: RawPowerSample(totalWatts: 0.4, displayWatts: 0.0, socWatts: 0.2, adapterWatts: nil, source: src)
+    )
+    let estCapHigh = BatteryRuntimeEstimator.estimate(snapshot: highSoc, latest: ultraLow, avg1m: nil, avg5m: nil)
+    check(estCapHigh.isCappedHigh && PowerFormatters.runtimeLong(estCapHigh.primaryRuntimeMinutes ?? 0, cappedHigh: estCapHigh.isCappedHigh) == "> 30小时", "Caps extreme low-load runtime at > 30h")
+
+    let emptySnap = BatteryEnergySnapshot(
+        percent: 1, rawCurrentCapacityMah: 5, rawMaxCapacityMah: 5770, voltageMv: 10500,
+        instantAmperageMa: -800, externalConnected: false, isCharging: false, fullyCharged: false,
+        bmsTimeToEmptyMinutes: nil, bmsTimeToFullMinutes: nil
+    )
+    let estCapLow = BatteryRuntimeEstimator.estimate(snapshot: emptySnap, latest: latest10W, avg1m: nil, avg5m: nil)
+    check(estCapLow.isCappedLow && PowerFormatters.runtimeLong(estCapLow.primaryRuntimeMinutes ?? 0, cappedLow: estCapLow.isCappedLow) == "< 5分钟", "Caps near-empty runtime at < 5m")
+
+    // 5. AC Charging: subtracts chargingLoss when estimating unplugged runtime & falls back to Wh/netW when BMS=nil
+    let chargingNoBMS = BatteryEnergySnapshot(
+        percent: 53,
+        rawCurrentCapacityMah: 2915,
+        rawMaxCapacityMah: 5770,
+        voltageMv: 12000,
+        instantAmperageMa: 3500, // +42W into battery
+        externalConnected: true,
+        isCharging: true,
+        fullyCharged: false,
+        bmsTimeToEmptyMinutes: nil,
+        bmsTimeToFullMinutes: nil
+    )
+    let acAvg5m = PowerWindowAverage(
+        totalWatts: 10.0, // includes 2.0W chargingLoss -> true unplugged draw is 8.0W
+        displayWatts: 2.0,
+        otherWatts: 8.0,
+        socWatts: 3.0,
+        boardWatts: 5.0,
+        subComponents: [
+            PowerSubComponent(kind: .soc, label: "芯片", watts: 3.0, ratio: 0.375),
+            PowerSubComponent(kind: .chargingLoss, label: "充电损耗", watts: 2.0, ratio: 0.25)
+        ],
+        coveredSeconds: 300,
+        sampleCount: 150,
+        isFullWindow: true
+    )
+    let estChg = BatteryRuntimeEstimator.estimate(snapshot: chargingNoBMS, latest: nil, avg1m: nil, avg5m: acAvg5m)
+    check(estChg.mode == .charging && estChg.chargeToFullMinutes != nil && abs(estChg.chargeToFullMinutes! - 46) <= 3,
+          "Fallback linear charge estimate ≈ 46m (got \(estChg.chargeToFullMinutes ?? -1))")
+    check(estChg.unpluggedRuntimeMinutes != nil && abs(estChg.unpluggedRuntimeMinutes! - 249) <= 3,
+          "Unplugged runtime subtracts 2.0W chargingLoss (33.23Wh / 8.0W ≈ 249m, got \(estChg.unpluggedRuntimeMinutes ?? -1))")
+
+    // When BMS AvgTimeToFull is valid (e.g. >80% CV taper), prefers BMS directly
+    var chargingWithBMS = chargingNoBMS
+    chargingWithBMS.percent = 85
+    chargingWithBMS.bmsTimeToFullMinutes = 35
+    let estChgBMS = BatteryRuntimeEstimator.estimate(snapshot: chargingWithBMS, latest: nil, avg1m: nil, avg5m: acAvg5m)
+    check(estChgBMS.chargeToFullMinutes == 35, "Prefers valid Apple BMS AvgTimeToFull (35m) during CV taper")
+
+    // 6. Menu bar .runtimeAndTotal rendering & PowerMenuCardView smoke across all modes
+    var ui = PowerMonitorUIState()
+    ui.isEnabled = true
+    ui.preferences.barMetric = .runtimeAndTotal
+    ui.latest = latest10W
+    ui.avg5m = avg5m75
+    ui.batteryEstimate = estDis
+    let barDis = PowerStatusBarRenderer.twoLineTexts(for: ui)
+    check(barDis.top.hasPrefix("剩 ") && barDis.bottom == "总 7.5W", "Menu bar renders runtime + total watts: \(barDis)")
+
+    let card = PowerMenuCardView(frame: .zero)
+    card.update(state: ui)
+    let hDis = card.frame.height
+    ui.batteryEstimate = estChgBMS
+    card.update(state: ui)
+    let hChg = card.frame.height
+    ui.batteryEstimate = BatteryRuntimeEstimator.estimate(
+        snapshot: BatteryEnergySnapshot(percent: 100, rawCurrentCapacityMah: 5770, rawMaxCapacityMah: 5770, voltageMv: 12600, instantAmperageMa: 0, externalConnected: true, isCharging: false, fullyCharged: true, bmsTimeToEmptyMinutes: nil, bmsTimeToFullMinutes: nil),
+        latest: latest10W, avg1m: nil, avg5m: avg5m75
+    )
+    card.update(state: ui)
+    let hFull = card.frame.height
+    ui.batteryEstimate = nil
+    card.update(state: ui)
+    let hNil = card.frame.height
+    check(hDis == hChg && hChg == hFull && hFull == hNil, "Fixed 24pt runtime strip keeps card height invariant across all battery states (\(hDis))")
+}
+
 // MARK: - Summary
 
 print("\nExecuted \(totalTests) checks, \(failedTests.count) failures.")

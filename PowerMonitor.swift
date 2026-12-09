@@ -9,6 +9,7 @@ enum PowerBarMetric: String, CaseIterable, Codable, Equatable {
     case realtime
     case avg1m
     case avg5m
+    case runtimeAndTotal
     case hidden
 
     var menuTitle: String {
@@ -16,6 +17,7 @@ enum PowerBarMetric: String, CaseIterable, Codable, Equatable {
         case .realtime: return "实时功耗"
         case .avg1m: return "近 1 分钟均值"
         case .avg5m: return "近 5 分钟均值"
+        case .runtimeAndTotal: return "剩余续航 + 整机功耗"
         case .hidden: return "不在菜单栏显示（仅展开查看）"
         }
     }
@@ -400,12 +402,308 @@ enum TopAppsStatus: Equatable {
     case ready([TopPowerApp])
 }
 
+// MARK: - Battery Energy & Runtime Estimation Models
+
+struct BatteryEnergySnapshot: Equatable {
+    var percent: Int
+    var rawCurrentCapacityMah: Int
+    var rawMaxCapacityMah: Int
+    var voltageMv: Int
+    var instantAmperageMa: Int
+    var externalConnected: Bool
+    var isCharging: Bool
+    var fullyCharged: Bool
+    var bmsTimeToEmptyMinutes: Int?
+    var bmsTimeToFullMinutes: Int?
+}
+
+enum BatteryRuntimeMode: Equatable {
+    case discharging
+    case charging
+    case pluggedHold
+}
+
+struct BatteryRuntimeEstimate: Equatable {
+    var mode: BatteryRuntimeMode
+    var percent: Int
+    var remainingWh: Double
+    var fullWh: Double
+    var netBatteryWatts: Double?
+    var primaryRuntimeMinutes: Int?
+    var realtimeReferenceMinutes: Int?
+    var chargeToFullMinutes: Int?
+    var unpluggedRuntimeMinutes: Int?
+    var basisShortLabel: String
+    var isCappedLow: Bool = false
+    var isCappedHigh: Bool = false
+}
+
+enum BatteryRuntimeEstimator {
+    static let minEffectiveDrainWatts: Double = 1.5
+    static let minDisplayMinutes: Int = 5
+    static let maxDisplayMinutes: Int = 1800 // 30 hours
+    static let avg5mMinCoveredSeconds: TimeInterval = 45.0
+    static let avg1mMinCoveredSeconds: TimeInterval = 15.0
+
+    static func decodeSignedMilliAmps(_ raw: NSNumber) -> Int {
+        Int(clamping: Int64(bitPattern: raw.uint64Value))
+    }
+
+    static func estimate(
+        snapshot: BatteryEnergySnapshot,
+        latest: PowerSample?,
+        avg1m: PowerWindowAverage?,
+        avg5m: PowerWindowAverage?
+    ) -> BatteryRuntimeEstimate {
+        let liveVoltage = max(3.0, Double(snapshot.voltageMv) / 1000.0)
+        let seriesCells = max(1, Int((liveVoltage / 3.85).rounded()))
+        let nominalPackVoltage = Double(seriesCells) * 3.80
+        let effectiveDischargeVoltage = min(liveVoltage, nominalPackVoltage)
+
+        let rawCurrentMah = max(0, snapshot.rawCurrentCapacityMah)
+        let rawMaxMah = max(rawCurrentMah, max(1, snapshot.rawMaxCapacityMah))
+        let remainingWh = (Double(rawCurrentMah) / 1000.0) * effectiveDischargeVoltage
+        let fullWh = max(remainingWh, (Double(rawMaxMah) / 1000.0) * nominalPackVoltage)
+
+        let netWatts = (Double(snapshot.instantAmperageMa) / 1000.0) * liveVoltage
+        let cleanNetWatts: Double? = netWatts.isFinite ? netWatts : nil
+
+        let mode: BatteryRuntimeMode
+        if !snapshot.externalConnected {
+            mode = .discharging
+        } else if snapshot.isCharging && !snapshot.fullyCharged {
+            mode = .charging
+        } else {
+            mode = .pluggedHold
+        }
+
+        // Select best smoothed power window for stable runtime projection
+        let chosen: (watts: Double, chargingLoss: Double, label: String)?
+        if let a5 = avg5m, a5.coveredSeconds >= avg5mMinCoveredSeconds, a5.totalWatts > 0.1 {
+            let loss = a5.subComponents.first(where: { $0.kind == .chargingLoss })?.watts ?? 0.0
+            chosen = (a5.totalWatts, loss, "近5分")
+        } else if let a1 = avg1m, a1.coveredSeconds >= avg1mMinCoveredSeconds, a1.totalWatts > 0.1 {
+            let loss = a1.subComponents.first(where: { $0.kind == .chargingLoss })?.watts ?? 0.0
+            chosen = (a1.totalWatts, loss, "近1分")
+        } else if let s = latest, s.totalWatts > 0.1 {
+            let loss = s.subComponents.first(where: { $0.kind == .chargingLoss })?.watts ?? 0.0
+            chosen = (s.totalWatts, loss, "实时")
+        } else {
+            chosen = nil
+        }
+
+        func minutesFrom(energyWh: Double, drainWatts: Double) -> (mins: Int, low: Bool, high: Bool) {
+            guard energyWh > 0.01 else { return (minDisplayMinutes, true, false) }
+            let effW = max(minEffectiveDrainWatts, drainWatts)
+            let rawMins = Int((energyWh / effW * 60.0).rounded())
+            if rawMins < minDisplayMinutes {
+                return (minDisplayMinutes, true, false)
+            }
+            if rawMins > maxDisplayMinutes {
+                return (maxDisplayMinutes, false, true)
+            }
+            return (rawMins, false, false)
+        }
+
+        switch mode {
+        case .discharging:
+            let primaryMins: Int?
+            let basisLabel: String
+            var cappedLow = false
+            var cappedHigh = false
+
+            if let c = chosen {
+                let res = minutesFrom(energyWh: remainingWh, drainWatts: c.watts)
+                primaryMins = res.mins
+                cappedLow = res.low
+                cappedHigh = res.high
+                basisLabel = c.label
+            } else if let bms = snapshot.bmsTimeToEmptyMinutes, bms > 0 {
+                primaryMins = min(maxDisplayMinutes, max(minDisplayMinutes, bms))
+                cappedLow = bms < minDisplayMinutes
+                cappedHigh = bms > maxDisplayMinutes
+                basisLabel = "系统BMS"
+            } else {
+                primaryMins = nil
+                basisLabel = "计算中"
+            }
+
+            let realtimeRef: Int?
+            if let s = latest, s.totalWatts >= 0.5, basisLabel != "实时" {
+                realtimeRef = minutesFrom(energyWh: remainingWh, drainWatts: s.totalWatts).mins
+            } else if let bms = snapshot.bmsTimeToEmptyMinutes, bms > 0, basisLabel != "系统BMS" {
+                realtimeRef = min(maxDisplayMinutes, max(minDisplayMinutes, bms))
+            } else {
+                realtimeRef = nil
+            }
+
+            return BatteryRuntimeEstimate(
+                mode: .discharging,
+                percent: snapshot.percent,
+                remainingWh: remainingWh,
+                fullWh: fullWh,
+                netBatteryWatts: cleanNetWatts,
+                primaryRuntimeMinutes: primaryMins,
+                realtimeReferenceMinutes: realtimeRef,
+                chargeToFullMinutes: nil,
+                unpluggedRuntimeMinutes: primaryMins,
+                basisShortLabel: basisLabel,
+                isCappedLow: cappedLow,
+                isCappedHigh: cappedHigh
+            )
+
+        case .charging:
+            // Prefer Apple BMS AvgTimeToFull when valid (accounts for >80% constant-voltage taper);
+            // fall back to linear Wh / netChargeWatts when BMS reports 65535 (unconverged).
+            let chargeMins: Int?
+            if let bmsFull = snapshot.bmsTimeToFullMinutes, bmsFull > 0 {
+                chargeMins = min(1440, bmsFull)
+            } else if let netW = cleanNetWatts, netW >= 2.0 {
+                let missingWh = max(0.0, fullWh - remainingWh)
+                let est = Int((missingWh / netW * 60.0).rounded())
+                chargeMins = max(1, min(1440, est))
+            } else {
+                chargeMins = nil
+            }
+
+            let unpluggedMins: Int?
+            let basisLabel: String
+            var cappedLow = false
+            var cappedHigh = false
+            if let c = chosen {
+                let eqDrain = max(minEffectiveDrainWatts, c.watts - c.chargingLoss)
+                let res = minutesFrom(energyWh: remainingWh, drainWatts: eqDrain)
+                unpluggedMins = res.mins
+                cappedLow = res.low
+                cappedHigh = res.high
+                basisLabel = c.label
+            } else {
+                unpluggedMins = nil
+                basisLabel = "计算中"
+            }
+
+            return BatteryRuntimeEstimate(
+                mode: .charging,
+                percent: snapshot.percent,
+                remainingWh: remainingWh,
+                fullWh: fullWh,
+                netBatteryWatts: cleanNetWatts,
+                primaryRuntimeMinutes: nil,
+                realtimeReferenceMinutes: nil,
+                chargeToFullMinutes: chargeMins,
+                unpluggedRuntimeMinutes: unpluggedMins,
+                basisShortLabel: basisLabel,
+                isCappedLow: cappedLow,
+                isCappedHigh: cappedHigh
+            )
+
+        case .pluggedHold:
+            let unpluggedMins: Int?
+            let basisLabel: String
+            var cappedLow = false
+            var cappedHigh = false
+            if let c = chosen {
+                let eqDrain = max(minEffectiveDrainWatts, c.watts - c.chargingLoss)
+                let res = minutesFrom(energyWh: remainingWh, drainWatts: eqDrain)
+                unpluggedMins = res.mins
+                cappedLow = res.low
+                cappedHigh = res.high
+                basisLabel = c.label
+            } else {
+                unpluggedMins = nil
+                basisLabel = "计算中"
+            }
+
+            return BatteryRuntimeEstimate(
+                mode: .pluggedHold,
+                percent: snapshot.percent,
+                remainingWh: remainingWh,
+                fullWh: fullWh,
+                netBatteryWatts: cleanNetWatts,
+                primaryRuntimeMinutes: nil,
+                realtimeReferenceMinutes: nil,
+                chargeToFullMinutes: nil,
+                unpluggedRuntimeMinutes: unpluggedMins,
+                basisShortLabel: basisLabel,
+                isCappedLow: cappedLow,
+                isCappedHigh: cappedHigh
+            )
+        }
+    }
+}
+
+protocol BatteryTelemetryReading: AnyObject {
+    func readBatterySnapshot() -> BatteryEnergySnapshot?
+}
+
+final class LiveBatteryTelemetryReader: BatteryTelemetryReading {
+    func readBatterySnapshot() -> BatteryEnergySnapshot? {
+        let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        guard svc != IO_OBJECT_NULL else { return nil }
+        defer { IOObjectRelease(svc) }
+
+        var propsRef: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(svc, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let props = propsRef?.takeRetainedValue() as? [String: Any] else {
+            return nil
+        }
+
+        let battData = props["BatteryData"] as? [String: Any]
+
+        func readInt(_ key: String) -> Int? {
+            if let n = props[key] as? NSNumber { return n.intValue }
+            if let n = battData?[key] as? NSNumber { return n.intValue }
+            return nil
+        }
+
+        guard let voltageMv = readInt("Voltage") ?? readInt("AppleRawBatteryVoltage"), voltageMv > 0 else {
+            return nil
+        }
+        guard let rawCurr = readInt("AppleRawCurrentCapacity") ?? readInt("RemainingCapacity"),
+              let rawMax = readInt("AppleRawMaxCapacity") ?? readInt("FullChargeCapacity") ?? readInt("NominalChargeCapacity"),
+              rawMax > 0 else {
+            return nil
+        }
+
+        let percent = max(0, min(100, readInt("CurrentCapacity") ?? Int((Double(rawCurr) / Double(rawMax) * 100.0).rounded())))
+        let externalConnected = (props["ExternalConnected"] as? Bool)
+            ?? ((props["ExternalConnected"] as? NSNumber)?.boolValue ?? false)
+        let isCharging = (props["IsCharging"] as? Bool)
+            ?? ((props["IsCharging"] as? NSNumber)?.boolValue ?? false)
+        let fullyCharged = (props["FullyCharged"] as? Bool)
+            ?? ((props["FullyCharged"] as? NSNumber)?.boolValue ?? false)
+
+        let ampNum = (props["InstantAmperage"] as? NSNumber) ?? (props["Amperage"] as? NSNumber)
+        let instantAmperageMa = ampNum.map { BatteryRuntimeEstimator.decodeSignedMilliAmps($0) } ?? 0
+
+        let rawEmpty = readInt("AvgTimeToEmpty")
+        let bmsEmpty: Int? = (rawEmpty != nil && rawEmpty! > 0 && rawEmpty! < 65535 && rawEmpty! <= 2880) ? rawEmpty : nil
+
+        let rawFull = readInt("AvgTimeToFull")
+        let bmsFull: Int? = (rawFull != nil && rawFull! > 0 && rawFull! < 65535 && rawFull! <= 1440) ? rawFull : nil
+
+        return BatteryEnergySnapshot(
+            percent: percent,
+            rawCurrentCapacityMah: rawCurr,
+            rawMaxCapacityMah: rawMax,
+            voltageMv: voltageMv,
+            instantAmperageMa: instantAmperageMa,
+            externalConnected: externalConnected,
+            isCharging: isCharging,
+            fullyCharged: fullyCharged,
+            bmsTimeToEmptyMinutes: bmsEmpty,
+            bmsTimeToFullMinutes: bmsFull
+        )
+    }
+}
+
 struct PowerMonitorUIState: Equatable {
     var isEnabled: Bool = false
     var preferences: PowerMonitorPreferences = PowerMonitorPreferences()
     var latest: PowerSample? = nil
     var avg1m: PowerWindowAverage? = nil
     var avg5m: PowerWindowAverage? = nil
+    var batteryEstimate: BatteryRuntimeEstimate? = nil
     var history: [PowerSample] = []
     var latestMonotonicTime: TimeInterval = 0
     var topAppsStatus: TopAppsStatus = .idle
@@ -429,8 +727,9 @@ struct PowerMonitorUIState: Equatable {
             if let a = avg1m { return (a.totalWatts, a.displayWatts, a.otherWatts) }
             if let s = latest { return (s.totalWatts, s.displayWatts, s.otherWatts) }
             return nil
-        case .avg5m:
+        case .avg5m, .runtimeAndTotal:
             if let a = avg5m { return (a.totalWatts, a.displayWatts, a.otherWatts) }
+            if let a1 = avg1m { return (a1.totalWatts, a1.displayWatts, a1.otherWatts) }
             if let s = latest { return (s.totalWatts, s.displayWatts, s.otherWatts) }
             return nil
         case .hidden:
@@ -438,10 +737,27 @@ struct PowerMonitorUIState: Equatable {
         }
     }
 
-    /// Rounded visual cache key so menu bar only redraws when visible 0.1W values actually change.
+    /// Rounded visual cache key so menu bar only redraws when visible values actually change.
     var barVisualCacheKey: String {
         guard isEnabled else { return "disabled" }
         guard showsInMenuBar else { return "hidden" }
+        if preferences.barMetric == .runtimeAndTotal {
+            let totalT = activeBarValues.map { Int(($0.total * 10.0).rounded()) } ?? -1
+            let modeKey: String
+            if let b = batteryEstimate {
+                switch b.mode {
+                case .discharging:
+                    modeKey = "dis:\(b.primaryRuntimeMinutes ?? -1):\(b.isCappedLow):\(b.isCappedHigh)"
+                case .charging:
+                    modeKey = "chg:\(b.chargeToFullMinutes ?? -1):\(b.percent)"
+                case .pluggedHold:
+                    modeKey = "ac:\(b.unpluggedRuntimeMinutes ?? -1):\(b.percent)"
+                }
+            } else {
+                modeKey = "nobatt"
+            }
+            return "runtime:\(modeKey):\(totalT)"
+        }
         guard let vals = activeBarValues else { return "enabled:pending" }
         let t = Int((vals.total * 10.0).rounded())
         let d = vals.display.map { Int(($0 * 10.0).rounded()) }
@@ -480,6 +796,32 @@ enum PowerFormatters {
             return "\(mins)m"
         }
         return "\(mins)m\(secs)s"
+    }
+
+    static func wattHours(_ wh: Double) -> String {
+        let clamped = max(0.0, wh.isFinite ? wh : 0.0)
+        return String(format: "%.1fWh", clamped)
+    }
+
+    static func runtimeLong(_ minutes: Int, cappedLow: Bool = false, cappedHigh: Bool = false) -> String {
+        if cappedLow { return "< 5分钟" }
+        if cappedHigh { return "> 30小时" }
+        let m = max(1, minutes)
+        let h = m / 60
+        let rem = m % 60
+        if h == 0 { return "\(rem)分钟" }
+        if rem == 0 { return "\(h)小时" }
+        return "\(h)小时\(rem)分"
+    }
+
+    static func runtimeCompact(_ minutes: Int, cappedLow: Bool = false, cappedHigh: Bool = false) -> String {
+        if cappedLow { return "<5m" }
+        if cappedHigh { return ">30h" }
+        let m = max(1, minutes)
+        let h = m / 60
+        let rem = m % 60
+        if h == 0 { return "\(rem)m" }
+        return String(format: "%dh%02dm", h, rem)
     }
 }
 
@@ -1119,6 +1461,7 @@ final class UserDefaultsPowerMonitorStore: PowerMonitorPreferencesStore {
 final class PowerMonitorController {
     private let queue = DispatchQueue(label: "com.local.lidawake.powermonitor", qos: .utility)
     private let reader: PowerTelemetryReading
+    private let batteryReader: BatteryTelemetryReading
     private let processReader: ProcessSnapshotReading
     private let store: PowerMonitorPreferencesStore
     private let monotonicNow: () -> TimeInterval
@@ -1129,6 +1472,8 @@ final class PowerMonitorController {
     private var preferences: PowerMonitorPreferences
     private var window = PowerRollingWindow()
     private var latestSample: PowerSample?
+    private var latestBatterySnapshot: BatteryEnergySnapshot?
+    private var lastBatteryReadTime: TimeInterval = -1000.0
     private var lastProcessSnapshot: ProcessRawSnapshot?
     private var topAppsStatus: TopAppsStatus = .idle
     private var isDisplayAsleep = false
@@ -1146,6 +1491,7 @@ final class PowerMonitorController {
 
     init(
         reader: PowerTelemetryReading = LiveSMCPowerReader(),
+        batteryReader: BatteryTelemetryReading = LiveBatteryTelemetryReader(),
         processReader: ProcessSnapshotReading = LiveProcessSnapshotReader(),
         store: PowerMonitorPreferencesStore = UserDefaultsPowerMonitorStore(),
         monotonicNow: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
@@ -1153,6 +1499,7 @@ final class PowerMonitorController {
         deliverOnCommonMainRunLoop: Bool = true
     ) {
         self.reader = reader
+        self.batteryReader = batteryReader
         self.processReader = processReader
         self.store = store
         self.monotonicNow = monotonicNow
@@ -1199,6 +1546,8 @@ final class PowerMonitorController {
             topAppsStatus = .idle
             window.reset()
             latestSample = nil
+            latestBatterySnapshot = nil
+            lastBatteryReadTime = -1000.0
             reader.close()
             emitStateOnQueue(notify: false)
         }
@@ -1344,6 +1693,8 @@ final class PowerMonitorController {
         if enabled {
             window.reset()
             latestSample = nil
+            latestBatterySnapshot = nil
+            lastBatteryReadTime = -1000.0
             lastProcessSnapshot = nil
             topAppsStatus = isMenuOpen ? .sampling : .idle
             sampleOnceOnQueue(includeProcesses: isMenuOpen)
@@ -1355,6 +1706,8 @@ final class PowerMonitorController {
             cancelTimersOnQueue()
             window.reset()
             latestSample = nil
+            latestBatterySnapshot = nil
+            lastBatteryReadTime = -1000.0
             lastProcessSnapshot = nil
             topAppsStatus = .idle
             reader.close()
@@ -1470,6 +1823,13 @@ final class PowerMonitorController {
             window.prune(now: now)
         }
 
+        // Throttle AppleSmartBattery IORegistry reads to 4s while menu closed (zero extra wakeups), immediate when open
+        let batteryStale = (now - lastBatteryReadTime) >= (isMenuOpen ? 1.5 : 4.0) || latestBatterySnapshot == nil
+        if batteryStale {
+            latestBatterySnapshot = batteryReader.readBatterySnapshot()
+            lastBatteryReadTime = now
+        }
+
         if includeProcesses {
             sampleProcessesOnlyOnQueue()
         } else if lastProcessSnapshot != nil {
@@ -1490,6 +1850,18 @@ final class PowerMonitorController {
             ? window.average(windowSeconds: PowerRollingWindow.maxWindowSeconds, now: now, assumedSampleInterval: interval)
             : nil
 
+        let batteryEstimate: BatteryRuntimeEstimate?
+        if preferences.isEnabled, let batt = latestBatterySnapshot {
+            batteryEstimate = BatteryRuntimeEstimator.estimate(
+                snapshot: batt,
+                latest: latestSample,
+                avg1m: avg1m,
+                avg5m: avg5m
+            )
+        } else {
+            batteryEstimate = nil
+        }
+
         let sensorDesc: String
         if !preferences.isEnabled {
             sensorDesc = "未开启（关闭时不采样，零后台开销）"
@@ -1505,6 +1877,7 @@ final class PowerMonitorController {
             latest: latestSample,
             avg1m: avg1m,
             avg5m: avg5m,
+            batteryEstimate: batteryEstimate,
             history: preferences.isEnabled ? window.samples : [],
             latestMonotonicTime: now,
             topAppsStatus: preferences.isEnabled ? topAppsStatus : .idle,

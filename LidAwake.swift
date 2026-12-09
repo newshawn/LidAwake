@@ -816,7 +816,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let effectiveTooltip: String
+        var effectiveTooltip: String
         if showPowerInBar, let vals = powerMonitorState.activeBarValues {
             if let d = vals.display, let o = vals.other {
                 effectiveTooltip = "\(tooltip) · 功耗 \(PowerFormatters.watts(vals.total))（屏 \(PowerFormatters.watts(d)) + 余 \(PowerFormatters.watts(o))）"
@@ -825,6 +825,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         } else {
             effectiveTooltip = tooltip
+        }
+        if powerMonitorState.isEnabled, let batt = powerMonitorState.batteryEstimate {
+            switch batt.mode {
+            case .discharging:
+                if let mins = batt.primaryRuntimeMinutes {
+                    effectiveTooltip += " · 预计续航 \(PowerFormatters.runtimeLong(mins, cappedLow: batt.isCappedLow, cappedHigh: batt.isCappedHigh))"
+                }
+            case .charging:
+                if let chg = batt.chargeToFullMinutes {
+                    effectiveTooltip += " · 约 \(PowerFormatters.runtimeLong(chg)) 充满"
+                }
+            case .pluggedHold:
+                if let unp = batt.unpluggedRuntimeMinutes {
+                    effectiveTooltip += " · 拔电约可用 \(PowerFormatters.runtimeLong(unp, cappedLow: batt.isCappedLow, cappedHigh: batt.isCappedHigh))"
+                }
+            }
         }
 
         let powerVisualKey = powerMonitorState.barVisualCacheKey
@@ -1705,7 +1721,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             • 低电量模式：直接切换当前电源（电池或插电）对应的 macOS 系统低电量模式，与系统设置双向同步。
             • 清理键盘模式：临时屏蔽键盘与顶部功能键，仅保留触控板可用，擦完后用触控板点悬浮条按钮或菜单栏一键恢复（首次使用需授予「辅助功能」权限）。
             • 输入法保护：在密码框或锁屏触发系统强制切到 ABC 且未自动切回时，离开后立即自动恢复原输入法；平时手动切 ABC 绝不干预。
-            • 功耗监测：显式开启后在菜单栏以双行小字实时拆解「屏幕 + 屏幕外」功耗，展开菜单展示实时 / 近 1 分钟 / 近 5 分钟均耗、双色 5 分钟折线图、芯片/外设占比与 Top 3 活跃应用；关闭后零后台采样。
+            • 功耗监测：显式开启后在菜单栏以双行小字实时拆解「屏幕 + 屏幕外」功耗（或切为「剩余续航 + 整机功耗」），展开菜单展示实时 / 近 1 分钟 / 近 5 分钟均耗、电池剩余能量与续航/充电时长估算、双色 5 分钟折线图、多子轨硬件占比与 Top 3 活跃应用；关闭后零后台采样。
             • WPS 后台清理：离开前台满 15 分钟自动优雅退出 WPS 并清光 wpscloudsvr / wpsbackend 等后台云进程（默认保护未保存文档不丢稿）；手动 ⌘Q 退出 WPS 时也会自动一并清光残留后台。
             • 插电防频闪调光：插电时内置屏低于 65% 自动将硬件背光托底在 65% 避开低占空比强 PWM，并用线性光 1D LUT 平滑降亮（≥65% 纯原厂硬件调光，鼠标移至外接屏放行 BetterDisplay）；拔电切电池瞬间无缝还原纯硬件调光保续航。
 

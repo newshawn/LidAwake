@@ -5,6 +5,29 @@ import Foundation
 
 enum PowerStatusBarRenderer {
     static func twoLineTexts(for state: PowerMonitorUIState) -> (top: String, bottom: String) {
+        if state.preferences.barMetric == .runtimeAndTotal {
+            let totalStr = state.activeBarValues.map { "总 \(PowerFormatters.watts($0.total))" } ?? "总 --"
+            if let b = state.batteryEstimate {
+                switch b.mode {
+                case .discharging:
+                    if let mins = b.primaryRuntimeMinutes {
+                        return ("剩 \(PowerFormatters.runtimeCompact(mins, cappedLow: b.isCappedLow, cappedHigh: b.isCappedHigh))", totalStr)
+                    }
+                    return ("电池 \(b.percent)%", totalStr)
+                case .charging:
+                    if let chg = b.chargeToFullMinutes {
+                        return ("充 \(PowerFormatters.runtimeCompact(chg))", totalStr)
+                    }
+                    return ("充电 \(b.percent)%", totalStr)
+                case .pluggedHold:
+                    if let unp = b.unpluggedRuntimeMinutes {
+                        return ("拔 \(PowerFormatters.runtimeCompact(unp, cappedLow: b.isCappedLow, cappedHigh: b.isCappedHigh))", totalStr)
+                    }
+                    return ("插电 \(b.percent)%", totalStr)
+                }
+            }
+            return ("续航 --", totalStr)
+        }
         guard let values = state.activeBarValues else {
             return ("屏 --", "余 --")
         }
@@ -420,6 +443,11 @@ final class PowerMenuCardView: NSView {
     private let statTotals: [NSTextField]
     private let statSubtitles: [NSTextField]
 
+    // Battery Runtime / Charge Estimate Strip (fixed 24pt slot)
+    private let runtimeStripView = FlippedContainerView(frame: .zero)
+    private let runtimeLeftLabel = NSTextField(labelWithString: "")
+    private let runtimeRightLabel = NSTextField(labelWithString: "")
+
     // 5-Min Chart + Legend
     private let chartView = PowerHistoryChartView(frame: .zero)
     private let chartLegendLabel = NSTextField(labelWithString: "")
@@ -488,7 +516,7 @@ final class PowerMenuCardView: NSView {
         self.appMetricLabels = metrics
 
         // Start at stable Top-3 height so NSMenu never clips top header on first open
-        super.init(frame: NSRect(x: 0, y: 0, width: Self.cardWidth, height: 362))
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.cardWidth, height: 392))
         setupSubviews()
         layoutSubviews(slotSubRailCount: Self.fixedTop3Rows)
     }
@@ -534,6 +562,22 @@ final class PowerMenuCardView: NSView {
             box.addSubview(statSubtitles[i])
             addSubview(box)
         }
+
+        // Battery Runtime Strip
+        runtimeStripView.wantsLayer = true
+        runtimeStripView.layer?.cornerRadius = 6
+        runtimeLeftLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        runtimeLeftLabel.textColor = .labelColor
+        runtimeLeftLabel.lineBreakMode = .byTruncatingTail
+        runtimeLeftLabel.maximumNumberOfLines = 1
+        runtimeRightLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
+        runtimeRightLabel.textColor = .secondaryLabelColor
+        runtimeRightLabel.alignment = .right
+        runtimeRightLabel.lineBreakMode = .byTruncatingHead
+        runtimeRightLabel.maximumNumberOfLines = 1
+        runtimeStripView.addSubview(runtimeLeftLabel)
+        runtimeStripView.addSubview(runtimeRightLabel)
+        addSubview(runtimeStripView)
 
         // Chart + Legend
         addSubview(chartView)
@@ -654,7 +698,15 @@ final class PowerMenuCardView: NSView {
             statTotals[i].frame = NSRect(x: 7, y: 16, width: boxW - 14, height: 16)
             statSubtitles[i].frame = NSRect(x: 7, y: 32, width: boxW - 14, height: 12)
         }
-        y += boxH + 8
+        y += boxH + 6
+
+        // 2b. Compact Battery Runtime / Charge Strip (fixed 24pt slot prevents NSMenu open-state resize)
+        let runtimeH: CGFloat = 24
+        runtimeStripView.frame = NSRect(x: padX, y: y, width: contentW, height: runtimeH)
+        let rightW: CGFloat = 94
+        runtimeLeftLabel.frame = NSRect(x: 8, y: 4.5, width: contentW - rightW - 14, height: 15)
+        runtimeRightLabel.frame = NSRect(x: contentW - rightW - 6, y: 5.5, width: rightW, height: 13)
+        y += runtimeH + 7
 
         // 3. 5-Minute Stacked Chart + micro legend
         chartView.frame = NSRect(x: padX, y: y, width: contentW, height: 66)
@@ -727,6 +779,9 @@ final class PowerMenuCardView: NSView {
                 box.layer?.borderColor = isSelected ? activeBorder : border
                 box.layer?.borderWidth = isSelected ? 1.0 : 0.75
             }
+            runtimeStripView.layer?.backgroundColor = fill
+            runtimeStripView.layer?.borderColor = border
+            runtimeStripView.layer?.borderWidth = 0.75
         }
     }
 
@@ -787,6 +842,9 @@ final class PowerMenuCardView: NSView {
             statTotals[2].stringValue = "--"
             statSubtitles[2].stringValue = "累计中"
         }
+
+        // 2b. Battery Runtime / Charge Strip
+        updateRuntimeStrip(state.batteryEstimate)
 
         // 3. 5-Minute Stacked Chart
         chartView.update(samples: state.history, latestTime: state.latestMonotonicTime)
@@ -906,6 +964,105 @@ final class PowerMenuCardView: NSView {
                 }
             }
         }
+    }
+
+    private func updateRuntimeStrip(_ estimate: BatteryRuntimeEstimate?) {
+        guard let b = estimate else {
+            runtimeLeftLabel.attributedStringValue = makeRuntimeLeftText(
+                dotColor: NSColor.tertiaryLabelColor,
+                text: "续航估算：读取电池能量中…"
+            )
+            runtimeRightLabel.stringValue = ""
+            return
+        }
+
+        let whStr = PowerFormatters.wattHours(b.remainingWh)
+        switch b.mode {
+        case .discharging:
+            let dotColor: NSColor
+            if b.percent <= 20 {
+                dotColor = .systemRed
+            } else if b.percent <= 40 {
+                dotColor = .systemOrange
+            } else {
+                dotColor = .systemGreen
+            }
+            if let mins = b.primaryRuntimeMinutes {
+                let dur = PowerFormatters.runtimeLong(mins, cappedLow: b.isCappedLow, cappedHigh: b.isCappedHigh)
+                runtimeLeftLabel.attributedStringValue = makeRuntimeLeftText(
+                    dotColor: dotColor,
+                    text: "预计续航 \(dur) · 剩 \(whStr)"
+                )
+            } else {
+                runtimeLeftLabel.attributedStringValue = makeRuntimeLeftText(
+                    dotColor: dotColor,
+                    text: "电池 \(b.percent)% · 剩 \(whStr)"
+                )
+            }
+            if let ref = b.realtimeReferenceMinutes {
+                runtimeRightLabel.stringValue = "实时约 \(PowerFormatters.runtimeCompact(ref))"
+            } else {
+                runtimeRightLabel.stringValue = "口径：\(b.basisShortLabel)"
+            }
+
+        case .charging:
+            let dotColor = NSColor.systemGreen
+            if let chg = b.chargeToFullMinutes {
+                let dur = PowerFormatters.runtimeLong(chg)
+                if let netW = b.netBatteryWatts, netW >= 0.5 {
+                    runtimeLeftLabel.attributedStringValue = makeRuntimeLeftText(
+                        dotColor: dotColor,
+                        text: "约 \(dur) 充满 · +\(PowerFormatters.watts(netW))"
+                    )
+                } else {
+                    runtimeLeftLabel.attributedStringValue = makeRuntimeLeftText(
+                        dotColor: dotColor,
+                        text: "约 \(dur) 充满 · \(b.percent)%"
+                    )
+                }
+            } else if let netW = b.netBatteryWatts, netW >= 0.5 {
+                runtimeLeftLabel.attributedStringValue = makeRuntimeLeftText(
+                    dotColor: dotColor,
+                    text: "充电中 +\(PowerFormatters.watts(netW)) · 剩 \(whStr)"
+                )
+            } else {
+                runtimeLeftLabel.attributedStringValue = makeRuntimeLeftText(
+                    dotColor: dotColor,
+                    text: "充电中 \(b.percent)% · 剩 \(whStr)"
+                )
+            }
+            if let unp = b.unpluggedRuntimeMinutes {
+                runtimeRightLabel.stringValue = "拔电约 \(PowerFormatters.runtimeCompact(unp, cappedLow: b.isCappedLow, cappedHigh: b.isCappedHigh))"
+            } else {
+                runtimeRightLabel.stringValue = "剩 \(whStr)"
+            }
+
+        case .pluggedHold:
+            let dotColor = NSColor.systemBlue
+            let statusPrefix = b.percent >= 99 ? "已充满" : "插电保持 \(b.percent)%"
+            runtimeLeftLabel.attributedStringValue = makeRuntimeLeftText(
+                dotColor: dotColor,
+                text: "\(statusPrefix) · \(whStr)"
+            )
+            if let unp = b.unpluggedRuntimeMinutes {
+                runtimeRightLabel.stringValue = "拔电约 \(PowerFormatters.runtimeCompact(unp, cappedLow: b.isCappedLow, cappedHigh: b.isCappedHigh))"
+            } else {
+                runtimeRightLabel.stringValue = "\(b.percent)%"
+            }
+        }
+    }
+
+    private func makeRuntimeLeftText(dotColor: NSColor, text: String) -> NSAttributedString {
+        let res = NSMutableAttributedString()
+        res.append(NSAttributedString(string: "● ", attributes: [
+            .font: NSFont.systemFont(ofSize: 8.5, weight: .bold),
+            .foregroundColor: dotColor
+        ]))
+        res.append(NSAttributedString(string: text, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium),
+            .foregroundColor: NSColor.labelColor
+        ]))
+        return res
     }
 
     private func formatSubSplit(display: Double?, other: Double?) -> String {
