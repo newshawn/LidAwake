@@ -3154,6 +3154,186 @@ runTest("PowerMonitor: Multi-rail conservation, AC charging-loss split, Top 3 ra
     check(soc5 > soc1 + 3.0, "5m SoC average (\(soc5)) reflects earlier high-load phase vs 1m (\(soc1))")
 }
 
+// MARK: - Eye-Care Stepped Brightness Tests
+
+final class InMemoryEyeCareStore: EyeCarePreferencesStore {
+    var prefs: EyeCareBrightnessPreferences?
+    func load() -> EyeCareBrightnessPreferences? { prefs }
+    func save(_ prefs: EyeCareBrightnessPreferences) { self.prefs = prefs }
+}
+
+final class MockEyeCareDisplayBackend: EyeCareDisplayBackend {
+    var builtInID: CGDirectDisplayID? = 1
+    var presets: [RawDisplayPresetInfo] = []
+    var visibleFlags: [UInt32: Bool] = [:]
+    var currentActiveIndex: Int32 = 1
+    var mouseOnBuiltIn = true
+    var accessibilityTrusted = true
+    var tapActive = false
+    var tapHandler: ((BrightnessKeyAction) -> Bool)?
+    var activateHistory: [UInt32] = []
+    var invalidatedHistory: [UInt32] = []
+
+    init(userOccupiedCount: Int = 3) {
+        for idx: UInt32 in 0..<11 {
+            let name = idx == 1 ? "Apple Display (P3-600 nits)" : (idx == 7 ? "Digital Cinema (P3-D65)" : "System #\(idx)")
+            presets.append(RawDisplayPresetInfo(index: idx, name: name, isValid: true, isWritable: false))
+        }
+        for offset in 0..<40 {
+            let idx = UInt32(11 + offset)
+            if offset < userOccupiedCount {
+                presets.append(RawDisplayPresetInfo(index: idx, name: "Digital Cinema (P3-D65)_亮度 \(150 + offset * 150)", isValid: true, isWritable: true))
+            } else {
+                presets.append(RawDisplayPresetInfo(index: idx, name: "Preset #\(idx)", isValid: false, isWritable: true))
+            }
+        }
+    }
+
+    func builtInDisplayID() -> CGDirectDisplayID? { builtInID }
+    func listPresets(displayID: CGDirectDisplayID) -> [RawDisplayPresetInfo] { presets }
+    func activePresetIndex(displayID: CGDirectDisplayID) -> Int32 { currentActiveIndex }
+
+    func activatePreset(displayID: CGDirectDisplayID, index: UInt32) -> Bool {
+        guard Int(index) < presets.count, presets[Int(index)].isValid else { return false }
+        currentActiveIndex = Int32(index)
+        activateHistory.append(index)
+        return true
+    }
+
+    func writeEyeCarePreset(displayID: CGDirectDisplayID, index: UInt32, nits: Int, visibleInSystemMenu: Bool) -> Bool {
+        guard Int(index) < presets.count, presets[Int(index)].isWritable else { return false }
+        presets[Int(index)] = RawDisplayPresetInfo(
+            index: index,
+            name: EyeCareBrightnessConfig.presetName(forNits: nits),
+            isValid: true,
+            isWritable: true
+        )
+        visibleFlags[index] = visibleInSystemMenu
+        return true
+    }
+
+    func invalidatePreset(displayID: CGDirectDisplayID, index: UInt32) -> Bool {
+        guard Int(index) < presets.count, presets[Int(index)].isWritable else { return false }
+        presets[Int(index)] = RawDisplayPresetInfo(index: index, name: "Preset #\(index)", isValid: false, isWritable: true)
+        invalidatedHistory.append(index)
+        return true
+    }
+
+    func isMouseOnDisplay(_ displayID: CGDirectDisplayID) -> Bool { mouseOnBuiltIn }
+    func isAccessibilityTrusted(prompt: Bool) -> Bool { accessibilityTrusted }
+
+    func startBrightnessKeyTap(handler: @escaping (BrightnessKeyAction) -> Bool) -> Bool {
+        guard accessibilityTrusted else { return false }
+        tapActive = true
+        tapHandler = handler
+        return true
+    }
+
+    func stopBrightnessKeyTap() {
+        tapActive = false
+        tapHandler = nil
+    }
+}
+
+runTest("EyeCareBrightness config ladder and media key parser") {
+    let ladder = EyeCareBrightnessConfig.defaultNitsLadder
+    check(ladder.count == 36, "Default ladder has 36 steps (got \(ladder.count))")
+    check(ladder.first == 20 && ladder.last == 600, "Ladder spans 20..600 nits")
+    check(ladder.contains(150) && ladder.contains(200) && ladder.contains(220) && ladder.contains(550), "Ladder has expected step boundaries")
+    for n in ladder {
+        let name = EyeCareBrightnessConfig.presetName(forNits: n)
+        check(EyeCareBrightnessConfig.parseNits(fromPresetName: name) == n, "Round-trip parseNits for \(n)")
+    }
+    check(EyeCareBrightnessConfig.parseNits(fromPresetName: "Digital Cinema (P3-D65)_亮度 150") == nil, "User custom preset name is never claimed as LidAwake preset")
+    check(EyeCareBrightnessConfig.parseNits(fromPresetName: "LidAwake 护眼 (P3-D65) · 0 nits") == nil, "Zero nits rejected")
+
+    let upDown = (BrightnessMediaKeyParser.nxKeyTypeBrightnessUp << 16) | (BrightnessMediaKeyParser.nxKeyStateDown << 8)
+    let downDown = (BrightnessMediaKeyParser.nxKeyTypeBrightnessDown << 16) | (BrightnessMediaKeyParser.nxKeyStateDown << 8)
+    let upRelease = (BrightnessMediaKeyParser.nxKeyTypeBrightnessUp << 16) | (0x0B << 8)
+    let volDown = (0 << 16) | (BrightnessMediaKeyParser.nxKeyStateDown << 8)
+    check(BrightnessMediaKeyParser.parse(subtype: 8, data1: upDown) == .stepUp, "Parses F2 brightness up key-down")
+    check(BrightnessMediaKeyParser.parse(subtype: 8, data1: downDown) == .stepDown, "Parses F1 brightness down key-down")
+    check(BrightnessMediaKeyParser.parse(subtype: 8, data1: upRelease) == nil, "Ignores key-up event")
+    check(BrightnessMediaKeyParser.parse(subtype: 8, data1: volDown) == nil, "Ignores volume media key")
+    check(BrightnessMediaKeyParser.parse(subtype: 7, data1: upDown) == nil, "Ignores non-aux subtype")
+}
+
+runTest("EyeCareBrightness install, key tap routing, manual switch yield, and safe uninstall") {
+    // 1. Insufficient slots check (5 user presets occupy #11..#15 -> only 35 free slots for 36 steps)
+    let tightBackend = MockEyeCareDisplayBackend(userOccupiedCount: 5)
+    let tightCtrl = EyeCareBrightnessController(
+        backend: tightBackend,
+        store: InMemoryEyeCareStore(),
+        debounceSeconds: 0.0,
+        deliverOnMainQueue: false
+    )
+    let tightRes = tightCtrl.installLadderSyncForTesting()
+    check(tightRes == .failure(.insufficientPresetSlots(needed: 36, available: 35)), "Cleanly fails when free slots < 36")
+
+    // 2. Normal 3 user presets (#11..#13 occupied, 37 free slots #14..#50)
+    let backend = MockEyeCareDisplayBackend(userOccupiedCount: 3)
+    let store = InMemoryEyeCareStore()
+    let ctrl = EyeCareBrightnessController(
+        backend: backend,
+        store: store,
+        debounceSeconds: 0.0,
+        deliverOnMainQueue: false
+    )
+    var hudEvents: [(Int, Int, Int)] = []
+    ctrl.onHUDFeedback = { nits, idx, total in hudEvents.append((nits, idx, total)) }
+
+    let installRes = ctrl.installLadderSyncForTesting()
+    check(installRes == .success(36), "Installs 36 steps into #14..#49")
+    check(backend.presets[11].name.contains("_亮度") && backend.presets[12].name.contains("_亮度") && backend.presets[13].name.contains("_亮度"),
+          "Existing user custom presets #11..#13 are completely untouched")
+    check(backend.presets[50].isValid == false, "Slot #50 remains spare")
+    check(backend.visibleFlags.values.allSatisfy { $0 == false }, "All 36 presets written with visibleInSystemMenu=false")
+
+    let enableRes = ctrl.enableSyncForTesting()
+    let enableOk: Bool = { if case .success = enableRes { return true } else { return false } }()
+    check(enableOk, "Enable succeeds with accessibility trusted")
+    check(ctrl.state.isEnabled && ctrl.state.activeNits == 150 && ctrl.state.isKeyTapActive, "Starts at default 150 nits with active key tap")
+    check(store.prefs?.previousNonEyeCarePresetIndex == 1, "Remembers previous Apple Display preset #1")
+
+    // Mouse on external display -> passes key through to BetterDisplay without altering nits
+    backend.mouseOnBuiltIn = false
+    let consumedExternal = ctrl.handleKeyActionSyncForTesting(.stepUp)
+    check(consumedExternal == false, "External display key press passes through unconsumed")
+    check(hudEvents.isEmpty && ctrl.state.activeNits == 150, "No HUD or nits change when mouse is on external display")
+
+    // Mouse on built-in display -> consumes F2 and steps 150 -> 160 nits
+    backend.mouseOnBuiltIn = true
+    let consumedBuiltIn = ctrl.handleKeyActionSyncForTesting(.stepUp)
+    check(consumedBuiltIn == true, "Built-in display key press consumed by EyeCare")
+    check(hudEvents.last?.0 == 160, "Immediate HUD feedback shows 160 nits")
+    ctrl.performSyncForTesting { _ in } // flush async queue work
+    check(ctrl.state.activeNits == 160, "Controller updated target to 160 nits")
+
+    // User manually switches back to Apple Display #1 in System Settings -> next F1 yields cleanly
+    backend.currentActiveIndex = 1
+    let consumedAfterManual = ctrl.handleKeyActionSyncForTesting(.stepDown)
+    check(consumedAfterManual == false, "Yields F1 immediately when user switched preset in System Settings")
+    ctrl.performSyncForTesting { _ in }
+    check(!ctrl.state.isEnabled && !backend.tapActive, "Auto-disables EyeCare and stops key tap after manual switch")
+
+    // Re-enable without accessibility permission -> preset activates, reports permission needed
+    backend.accessibilityTrusted = false
+    let noAxRes = ctrl.enableSyncForTesting()
+    let noAxExpected: Bool = { if case .failure(.accessibilityPermissionDenied) = noAxRes { return true } else { return false } }()
+    check(noAxExpected, "Reports accessibility needed when untrusted")
+    check(ctrl.state.isEnabled && ctrl.state.needsAccessibilityPermission && !ctrl.state.isKeyTapActive, "Preset still active for menu stepping")
+
+    // Disable restores previous preset #1
+    ctrl.disableSyncForTesting()
+    check(!ctrl.state.isEnabled && backend.currentActiveIndex == 1 && !backend.tapActive, "Disable restores preset #1 and stops key tap")
+
+    // Uninstall removes only LidAwake's 36 slots and preserves user's #11..#13
+    let removed = ctrl.uninstallSyncForTesting()
+    check(removed == 36, "Uninstall cleans all 36 LidAwake presets")
+    check(backend.presets[11].isValid && backend.presets[12].isValid && backend.presets[13].isValid, "User custom presets remain valid after uninstall")
+    check(ctrl.state.installedSlots.isEmpty && !ctrl.state.isInstalled, "UI state reflects clean uninstall")
+}
+
 // MARK: - Summary
 
 print("\nExecuted \(totalTests) checks, \(failedTests.count) failures.")

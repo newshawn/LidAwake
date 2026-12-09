@@ -118,6 +118,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var powerMonitorState = PowerMonitorUIState()
     private let wpsCleanerController = WPSAutoCleanerController()
     private var wpsCleanerState = WPSCleanerUIState()
+    private let eyeCareController = EyeCareBrightnessController()
+    private var eyeCareState = EyeCareBrightnessUIState()
+    private let eyeCareHUDController = EyeCareBrightnessHUDController()
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isTogglingTrayItems = false
     private let interactiveStateLock = NSLock()
@@ -183,6 +186,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var wpsCleanerProtectUnsavedItem: NSMenuItem!
     private var wpsCleanerCleanNowItem: NSMenuItem!
 
+    // Grouped Eye-Care Stepped Brightness Submenu
+    private var eyeCareMenuItem: NSMenuItem!
+    private var eyeCareStatusItem: NSMenuItem!
+    private var eyeCareToggleItem: NSMenuItem!
+    private var eyeCareAccessibilityItem: NSMenuItem!
+    private var eyeCareStepUpItem: NSMenuItem!
+    private var eyeCareStepDownItem: NSMenuItem!
+    private var eyeCareQuickNitsItems: [Int: NSMenuItem] = [:]
+    private var eyeCareUninstallItem: NSMenuItem!
+
     private var latestState: SessionUIState?
     private var lastLaunchAtLoginState: Bool?
     private var lastStatusVisualKey: String?
@@ -209,11 +222,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         wpsCleanerController.onStateChanged = { [weak self] cleanerState in
             self?.applyWPSCleanerState(cleanerState)
         }
+        eyeCareController.onStateChanged = { [weak self] eyeState in
+            self?.applyEyeCareBrightnessState(eyeState)
+        }
+        eyeCareController.onHUDFeedback = { [weak self] nits, stepIdx, totalSteps in
+            guard let self else { return }
+            let watts = self.powerMonitorState.isEnabled ? self.powerMonitorState.latest?.displayWatts : nil
+            self.eyeCareHUDController.show(nits: nits, stepIndex: stepIdx, totalSteps: totalSteps, displayWatts: watts)
+        }
         setupWorkspaceObservers()
         powerMonitorController.start()
         applyPowerMonitorState(powerMonitorController.state)
         wpsCleanerController.start()
         applyWPSCleanerState(wpsCleanerController.state)
+        eyeCareController.start()
+        applyEyeCareBrightnessState(eyeCareController.state)
 
         engineQueue.async { [weak self] in
             guard let self else { return }
@@ -265,6 +288,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
         workspaceObservers.removeAll()
+        eyeCareController.stop()
+        eyeCareHUDController.dismiss()
         wpsCleanerController.stop()
         powerMonitorController.stop()
         inputSourceGuardController.stop()
@@ -706,6 +731,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         wpsCleanerMenuItem.submenu = wpsSubmenu
         menu.addItem(wpsCleanerMenuItem)
 
+        // 5e. Eye-Care Stepped Brightness Submenu
+        eyeCareMenuItem = NSMenuItem(title: "护眼阶梯调光", action: nil, keyEquivalent: "")
+        eyeCareMenuItem.image = menuIcon("eye")
+        let eyeCareSubmenu = NSMenu()
+
+        eyeCareStatusItem = NSMenuItem(title: "状态：读取中…", action: nil, keyEquivalent: "")
+        eyeCareStatusItem.isEnabled = false
+        eyeCareSubmenu.addItem(eyeCareStatusItem)
+
+        eyeCareSubmenu.addItem(.separator())
+
+        eyeCareToggleItem = NSMenuItem(
+            title: "开启护眼阶梯调光（Gamma 2.6 · 36 档）",
+            action: #selector(toggleEyeCareBrightness),
+            keyEquivalent: ""
+        )
+        eyeCareToggleItem.target = self
+        eyeCareSubmenu.addItem(eyeCareToggleItem)
+
+        eyeCareAccessibilityItem = NSMenuItem(
+            title: "授予「辅助功能」权限以接管 F1/F2…",
+            action: #selector(promptEyeCareAccessibilityPermission),
+            keyEquivalent: ""
+        )
+        eyeCareAccessibilityItem.target = self
+        eyeCareAccessibilityItem.isHidden = true
+        eyeCareSubmenu.addItem(eyeCareAccessibilityItem)
+
+        eyeCareSubmenu.addItem(.separator())
+
+        eyeCareStepUpItem = NSMenuItem(
+            title: "调亮一档",
+            action: #selector(eyeCareStepUp),
+            keyEquivalent: ""
+        )
+        eyeCareStepUpItem.target = self
+        eyeCareSubmenu.addItem(eyeCareStepUpItem)
+
+        eyeCareStepDownItem = NSMenuItem(
+            title: "调暗一档",
+            action: #selector(eyeCareStepDown),
+            keyEquivalent: ""
+        )
+        eyeCareStepDownItem.target = self
+        eyeCareSubmenu.addItem(eyeCareStepDownItem)
+
+        let quickNitsMenuItem = NSMenuItem(title: "常用亮度直达", action: nil, keyEquivalent: "")
+        let quickNitsSubmenu = NSMenu()
+        let quickLevels: [(Int, String)] = [
+            (60, "60 尼特（暗室 / 深夜）"),
+            (100, "100 尼特（室内偏暗）"),
+            (150, "150 尼特（室内办公推荐）"),
+            (200, "200 尼特（明亮室内）"),
+            (300, "300 尼特（靠窗 / 白天）"),
+            (400, "400 尼特（强光环境）"),
+            (500, "500 尼特（高亮度）"),
+            (600, "600 尼特（SDR 满血）")
+        ]
+        for (nits, title) in quickLevels {
+            let item = NSMenuItem(title: title, action: #selector(selectEyeCareQuickNits(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = nits
+            eyeCareQuickNitsItems[nits] = item
+            quickNitsSubmenu.addItem(item)
+        }
+        quickNitsMenuItem.submenu = quickNitsSubmenu
+        eyeCareSubmenu.addItem(quickNitsMenuItem)
+
+        eyeCareSubmenu.addItem(.separator())
+
+        eyeCareUninstallItem = NSMenuItem(
+            title: "卸载并清除全部护眼阶梯预置…",
+            action: #selector(uninstallEyeCarePresets),
+            keyEquivalent: ""
+        )
+        eyeCareUninstallItem.target = self
+        eyeCareSubmenu.addItem(eyeCareUninstallItem)
+
+        eyeCareMenuItem.submenu = eyeCareSubmenu
+        menu.addItem(eyeCareMenuItem)
+
         menu.addItem(.separator())
 
         // 6. Guide & Quit
@@ -727,6 +833,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             launchAtLoginItem.state = launchAtLogin ? .on : .off
         }
         inputSourceGuardController.refresh()
+        eyeCareController.refresh()
         refreshMenuBarToolsUI()
         if powerMonitorState.isEnabled {
             powerCardView.update(state: powerMonitorState)
@@ -1256,6 +1363,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         workspaceObservers.append(
             nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.powerMonitorController.setDisplayAsleep(false)
+                self?.eyeCareController.refresh()
             }
         )
         workspaceObservers.append(
@@ -1267,6 +1375,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.powerMonitorController.setSystemAsleep(false)
                 self?.wpsCleanerController.handleSystemDidWake()
+                self?.eyeCareController.refresh()
             }
         )
         workspaceObservers.append(
@@ -1307,6 +1416,103 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func cleanWPSNow() {
         wpsCleanerController.cleanNow()
+    }
+
+    // MARK: - Eye-Care Stepped Brightness Actions
+
+    @objc private func toggleEyeCareBrightness() {
+        let targetEnabled = !eyeCareState.isEnabled
+        eyeCareController.setEnabled(targetEnabled) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success:
+                break
+            case .failure(.accessibilityPermissionDenied):
+                self.presentEyeCareAccessibilityAlert()
+            case .failure(let err):
+                self.showAlert(title: targetEnabled ? "开启护眼阶梯调光失败" : "关闭护眼阶梯调光失败", message: err.localizedDescription)
+            }
+        }
+    }
+
+    @objc private func promptEyeCareAccessibilityPermission() {
+        presentEyeCareAccessibilityAlert()
+    }
+
+    @objc private func eyeCareStepUp() {
+        eyeCareController.stepBrightness(.stepUp)
+    }
+
+    @objc private func eyeCareStepDown() {
+        eyeCareController.stepBrightness(.stepDown)
+    }
+
+    @objc private func selectEyeCareQuickNits(_ sender: NSMenuItem) {
+        eyeCareController.selectNits(sender.tag)
+    }
+
+    @objc private func uninstallEyeCarePresets() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "卸载全部护眼阶梯预置？"
+        alert.informativeText = "将恢复原内置屏显示预置，并清除 LidAwake 写入的 \(eyeCareState.installedSlots.count) 个护眼预置槽位（不会触碰你手动创建的任何自定义预置）。"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "卸载并恢复")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        eyeCareController.uninstallLadder { [weak self] removed in
+            self?.showAlert(
+                title: "已清除护眼阶梯预置",
+                message: removed > 0
+                    ? "已清理 \(removed) 个 LidAwake 护眼预置槽位，并已切回原显示预置。"
+                    : "当前未检测到已安装的 LidAwake 护眼预置。"
+            )
+        }
+    }
+
+    private func presentEyeCareAccessibilityAlert() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "授予「辅助功能」权限以接管 F1/F2 亮度键"
+        alert.informativeText = "护眼硬件预置已激活（现在即可通过菜单切档）。\n\n授予「辅助功能」权限后，当鼠标位于内置屏时，直接按键盘 F1 / F2 即可顺滑切换 20~600 尼特 36 档真硬件亮度；鼠标移到外接显示器时会自动放行给 BetterDisplay / 系统处理。"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "稍后再说")
+        if alert.runModal() == .alertFirstButtonReturn {
+            _ = keyboardCleaningController.isAccessibilityTrusted(prompt: true)
+            LiveKeyboardBlockerBackend.openAccessibilitySettings()
+        }
+    }
+
+    private func applyEyeCareBrightnessState(_ newState: EyeCareBrightnessUIState) {
+        eyeCareState = newState
+        if newState.isEnabled, let nits = newState.activeNits {
+            eyeCareMenuItem.title = "护眼阶梯调光（\(nits) 尼特）"
+            if newState.needsAccessibilityPermission {
+                eyeCareStatusItem.title = "当前：\(nits) 尼特（⚠️ 待授权辅助功能接管 F1/F2）"
+            } else if newState.isKeyTapActive {
+                eyeCareStatusItem.title = "当前：\(nits) 尼特（Gamma 2.6 · F1/F2 已接管）"
+            } else {
+                eyeCareStatusItem.title = "当前：\(nits) 尼特（Pure Power Gamma 2.6）"
+            }
+        } else if newState.isInstalled {
+            eyeCareMenuItem.title = "护眼阶梯调光"
+            eyeCareStatusItem.title = "状态：未开启（\(newState.installedSlots.count) 档护眼预置已就绪，零后台开销）"
+        } else {
+            eyeCareMenuItem.title = "护眼阶梯调光"
+            eyeCareStatusItem.title = "状态：未开启（首次开启自动写入 36 档护眼预置）"
+        }
+
+        eyeCareToggleItem.state = newState.isEnabled ? .on : .off
+        eyeCareAccessibilityItem.isHidden = !newState.needsAccessibilityPermission
+        eyeCareStepUpItem.isEnabled = newState.isEnabled && newState.isInstalled
+        eyeCareStepDownItem.isEnabled = newState.isEnabled && newState.isInstalled
+        for (nits, item) in eyeCareQuickNitsItems {
+            item.state = (newState.isEnabled && newState.activeNits == nits) ? .on : .off
+            item.isEnabled = newState.isInstalled
+        }
+        eyeCareUninstallItem.isEnabled = newState.isInstalled
     }
 
     private func applyWPSCleanerState(_ newState: WPSCleanerUIState) {
@@ -1627,6 +1833,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             • 输入法保护：在密码框或锁屏触发系统强制切到 ABC 且未自动切回时，离开后立即自动恢复原输入法；平时手动切 ABC 绝不干预。
             • 功耗监测：显式开启后在菜单栏以双行小字实时拆解「屏幕 + 屏幕外」功耗，展开菜单展示实时 / 近 1 分钟 / 近 5 分钟均耗、双色 5 分钟折线图、芯片/外设占比与 Top 3 活跃应用；关闭后零后台采样。
             • WPS 后台清理：离开前台满 15 分钟自动优雅退出 WPS 并清光 wpscloudsvr / wpsbackend 等后台云进程（默认保护未保存文档不丢稿）；手动 ⌘Q 退出 WPS 时也会自动一并清光残留后台。
+            • 护眼阶梯调光：基于 Digital Cinema (P3-D65) Pure Power Gamma 2.6 自动生成 36 档护眼参考预置（20~600 尼特），关闭 HDR 与动态对比度并实现真硬件背光降功耗；开启后内置屏直接用 F1/F2 切档，鼠标移至外接屏自动放行 BetterDisplay。
 
             【安全底线】
             拔电不会中断咖啡因模式；仅在危急过热或电池 ≤ 20% 时才会自动保护休眠。
