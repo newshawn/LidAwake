@@ -9,19 +9,20 @@ import ObjectiveC
 enum EyeCareBrightnessConfig {
     static let presetNamePrefix = "LidAwake 护眼 (P3-D65) · "
 
-    /// 36 carefully spaced steps fitting cleanly within macOS's 40 writable user preset slots (#11..#50)
-    /// while leaving existing user presets untouched:
-    /// - 20..200 nits: 10-nit steps (19 levels, fine control in indoor/night range)
-    /// - 220..500 nits: 20-nit steps (15 levels, perceptually matched at higher luminance)
+    /// 36 carefully spaced steps within macOS's verified hardware preset range (48..600 nits)
+    /// fitting cleanly into macOS's 40 writable user preset slots (#11..#50) without touching existing user presets:
+    /// - 48 nits: exact Apple Digital Cinema P3-D65 hardware reference floor
+    /// - 50..240 nits: 10-nit steps (20 levels, fine control across indoor & bright-room range)
+    /// - 260..500 nits: 20-nit steps (13 levels, perceptually matched at higher luminance)
     /// - 550, 600 nits: 2 top daylight levels (full M5 SDR ceiling)
     static let defaultNitsLadder: [Int] = {
-        var levels: [Int] = []
-        var n = 20
-        while n <= 200 {
+        var levels: [Int] = [48]
+        var n = 50
+        while n <= 240 {
             levels.append(n)
             n += 10
         }
-        n = 220
+        n = 260
         while n <= 500 {
             levels.append(n)
             n += 20
@@ -91,7 +92,24 @@ struct EyeCareBrightnessUIState: Equatable {
     var isInEyeCareMode: Bool = false
     var isKeyTapActive: Bool = false
     var needsAccessibilityPermission: Bool = false
+    var isInstalling: Bool = false
+    var installProgress: (done: Int, total: Int)? = nil
     var lastStatusMessage: String? = nil
+
+    static func == (lhs: EyeCareBrightnessUIState, rhs: EyeCareBrightnessUIState) -> Bool {
+        lhs.isEnabled == rhs.isEnabled &&
+        lhs.isInstalled == rhs.isInstalled &&
+        lhs.installedSlots == rhs.installedSlots &&
+        lhs.activeNits == rhs.activeNits &&
+        lhs.activePresetIndex == rhs.activePresetIndex &&
+        lhs.isInEyeCareMode == rhs.isInEyeCareMode &&
+        lhs.isKeyTapActive == rhs.isKeyTapActive &&
+        lhs.needsAccessibilityPermission == rhs.needsAccessibilityPermission &&
+        lhs.isInstalling == rhs.isInstalling &&
+        lhs.installProgress?.done == rhs.installProgress?.done &&
+        lhs.installProgress?.total == rhs.installProgress?.total &&
+        lhs.lastStatusMessage == rhs.lastStatusMessage
+    }
 }
 
 // MARK: - Media Key Filter (Pure & Testable)
@@ -467,6 +485,8 @@ final class EyeCareBrightnessController {
     private var activePresetIndex: Int32 = -1
     private var isKeyTapActive = false
     private var needsAccessibility = false
+    private var isInstalling = false
+    private var installProgress: (done: Int, total: Int)?
     private var lastStatusMessage: String?
     private var pendingSwitchWork: DispatchWorkItem?
     private var isStopped = false
@@ -483,6 +503,7 @@ final class EyeCareBrightnessController {
 
     var onStateChanged: ((EyeCareBrightnessUIState) -> Void)?
     var onHUDFeedback: ((Int, Int, Int) -> Void)? // (nits, stepIdx, totalSteps)
+    var onInstallProgressHUD: ((Int, Int, Int) -> Void)? // (done, total, currentNits)
 
     init(
         backend: EyeCareDisplayBackend = LiveEyeCareDisplayBackend(),
@@ -553,7 +574,7 @@ final class EyeCareBrightnessController {
     /// Enables/disables Eye-Care Stepped Mode. If disabling, restores the previous non-Eye-Care preset (e.g. Apple Display P3-600).
     func setEnabled(_ enabled: Bool, completion: ((Result<Void, EyeCareBrightnessError>) -> Void)? = nil) {
         queue.async { [weak self] in
-            guard let self, !self.isStopped else { return }
+            guard let self, !self.isStopped, !self.isInstalling else { return }
             let res: Result<Void, EyeCareBrightnessError>
             if enabled {
                 if self.installedSlots.count < self.ladder.count {
@@ -716,10 +737,19 @@ final class EyeCareBrightnessController {
             return .failure(.insufficientPresetSlots(needed: missingNits.count, available: freeWritableIndices.count))
         }
 
+        if !missingNits.isEmpty {
+            isInstalling = true
+            installProgress = (0, missingNits.count)
+            emitStateOnQueue()
+        }
+        defer {
+            isInstalling = false
+            installProgress = nil
+        }
+
         var createdCount = 0
         for (idx, nits) in missingNits.enumerated() {
             let slotIdx = freeWritableIndices[idx]
-            // Keep presets hidden from System Settings dropdown so we never clutter the user's 10-item display list
             let ok = backend.writeEyeCarePreset(
                 displayID: did,
                 index: slotIdx,
@@ -727,13 +757,18 @@ final class EyeCareBrightnessController {
                 visibleInSystemMenu: false
             )
             guard ok else {
+                installedSlots = scanInstalledSlotsOnQueue(displayID: did)
+                syncTapSnapshotOnQueue(displayID: did)
                 return .failure(.presetCreationFailed("写入 \(nits) 尼特到槽位 #\(slotIdx) 失败"))
             }
             createdCount += 1
+            installProgress = (createdCount, missingNits.count)
+            emitStateOnQueue()
+            notifyInstallProgressHUD(done: createdCount, total: missingNits.count, nits: nits)
         }
 
         installedSlots = scanInstalledSlotsOnQueue(displayID: did)
-        lastStatusMessage = "已就绪 \(installedSlots.count) 档护眼预置（\(installedSlots.first?.nits ?? 20)~ \(installedSlots.last?.nits ?? 600) 尼特）"
+        lastStatusMessage = "已就绪 \(installedSlots.count) 档护眼预置（\(installedSlots.first?.nits ?? 48)~\(installedSlots.last?.nits ?? 600) 尼特）"
         syncTapSnapshotOnQueue(displayID: did)
         return .success(createdCount)
     }
@@ -987,6 +1022,15 @@ final class EyeCareBrightnessController {
         }
     }
 
+    private func notifyInstallProgressHUD(done: Int, total: Int, nits: Int) {
+        guard let cb = onInstallProgressHUD else { return }
+        if deliverOnMainQueue {
+            DispatchQueue.main.async { cb(done, total, nits) }
+        } else {
+            cb(done, total, nits)
+        }
+    }
+
     private func emitStateOnQueue() {
         let inMode = installedSlots.contains { Int32($0.presetIndex) == activePresetIndex }
             || (preferences.isEnabled && currentTargetNits != nil)
@@ -999,6 +1043,8 @@ final class EyeCareBrightnessController {
             isInEyeCareMode: inMode,
             isKeyTapActive: isKeyTapActive,
             needsAccessibilityPermission: needsAccessibility,
+            isInstalling: isInstalling,
+            installProgress: installProgress,
             lastStatusMessage: lastStatusMessage
         )
         stateLock.lock()
@@ -1050,6 +1096,26 @@ final class EyeCareBrightnessHUDController {
         }
         hideWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.15, execute: work)
+    }
+
+    func showInstallProgress(done: Int, total: Int, nits: Int) {
+        hideWorkItem?.cancel()
+        let p = ensurePanel()
+        titleLabel?.stringValue = "写入护眼预置 \(done)/\(total)（\(nits) 尼特）"
+        let ratio = total > 0 ? CGFloat(done) / CGFloat(total) : 1.0
+        if let barView, let fillView {
+            let barW = barView.bounds.width
+            fillView.frame = NSRect(x: 0, y: 0, width: max(4.0, barW * max(0.0, min(1.0, ratio))), height: barView.bounds.height)
+        }
+        positionOnBuiltInScreen(p)
+        p.alphaValue = 1.0
+        p.orderFrontRegardless()
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.dismiss()
+        }
+        hideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
 
     func dismiss() {

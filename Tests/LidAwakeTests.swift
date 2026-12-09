@@ -3238,8 +3238,8 @@ final class MockEyeCareDisplayBackend: EyeCareDisplayBackend {
 runTest("EyeCareBrightness config ladder and media key parser") {
     let ladder = EyeCareBrightnessConfig.defaultNitsLadder
     check(ladder.count == 36, "Default ladder has 36 steps (got \(ladder.count))")
-    check(ladder.first == 20 && ladder.last == 600, "Ladder spans 20..600 nits")
-    check(ladder.contains(150) && ladder.contains(200) && ladder.contains(220) && ladder.contains(550), "Ladder has expected step boundaries")
+    check(ladder.first == 48 && ladder.last == 600, "Ladder spans Apple hardware valid range 48..600 nits")
+    check(ladder.contains(50) && ladder.contains(150) && ladder.contains(240) && ladder.contains(260) && ladder.contains(550), "Ladder has expected step boundaries")
     for n in ladder {
         let name = EyeCareBrightnessConfig.presetName(forNits: n)
         check(EyeCareBrightnessConfig.parseNits(fromPresetName: name) == n, "Round-trip parseNits for \(n)")
