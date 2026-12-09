@@ -145,6 +145,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var sleepDisplayNowItem: NSMenuItem!
     private var lowPowerModeItem: NSMenuItem!
     private var cleanKeyboardItem: NSMenuItem!
+    private var eyeCareToggleItem: NSMenuItem!
+    private var eyeCareCleanLegacyItem: NSMenuItem!
 
     // Grouped Settings Submenu
     private var settingsMenuItem: NSMenuItem!
@@ -184,15 +186,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var wpsCleanerManualQuitItem: NSMenuItem!
     private var wpsCleanerProtectUnsavedItem: NSMenuItem!
     private var wpsCleanerCleanNowItem: NSMenuItem!
-
-    // Grouped Eye-Care Zero-Flicker Submenu
-    private var eyeCareMenuItem: NSMenuItem!
-    private var eyeCareStatusItem: NSMenuItem!
-    private var eyeCareToggleItem: NSMenuItem!
-    private var eyeCareGammaItems: [EyeCareGammaPreset: NSMenuItem] = [:]
-    private var eyeCareAutoSDR600Item: NSMenuItem!
-    private var eyeCareCleanLegacySeparator: NSMenuItem!
-    private var eyeCareCleanLegacyItem: NSMenuItem!
 
     private var latestState: SessionUIState?
     private var lastLaunchAtLoginState: Bool?
@@ -433,6 +426,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cleanKeyboardItem.target = self
         cleanKeyboardItem.image = menuIcon("keyboard")
         menu.addItem(cleanKeyboardItem)
+
+        eyeCareToggleItem = NSMenuItem(
+            title: "护眼模式（Digital Cinema 观感 · F1/F2 调光）",
+            action: #selector(toggleEyeCareBrightness),
+            keyEquivalent: ""
+        )
+        eyeCareToggleItem.target = self
+        eyeCareToggleItem.image = menuIcon("eye")
+        menu.addItem(eyeCareToggleItem)
+
+        eyeCareCleanLegacyItem = NSMenuItem(
+            title: "清理旧版阶梯预置槽位…",
+            action: #selector(cleanLegacyEyeCarePresets),
+            keyEquivalent: ""
+        )
+        eyeCareCleanLegacyItem.target = self
+        eyeCareCleanLegacyItem.isHidden = true
+        menu.addItem(eyeCareCleanLegacyItem)
 
         menu.addItem(.separator())
 
@@ -722,65 +733,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         wpsCleanerMenuItem.submenu = wpsSubmenu
         menu.addItem(wpsCleanerMenuItem)
-
-        // 5e. Eye-Care Zero-Flicker Display Submenu
-        eyeCareMenuItem = NSMenuItem(title: "护眼显示", action: nil, keyEquivalent: "")
-        eyeCareMenuItem.image = menuIcon("eye")
-        let eyeCareSubmenu = NSMenu()
-
-        eyeCareStatusItem = NSMenuItem(title: "状态：读取中…", action: nil, keyEquivalent: "")
-        eyeCareStatusItem.isEnabled = false
-        eyeCareSubmenu.addItem(eyeCareStatusItem)
-
-        eyeCareSubmenu.addItem(.separator())
-
-        eyeCareToggleItem = NSMenuItem(
-            title: "开启零闪屏护眼（P3-600 + Gamma 补偿）",
-            action: #selector(toggleEyeCareBrightness),
-            keyEquivalent: ""
-        )
-        eyeCareToggleItem.target = self
-        eyeCareSubmenu.addItem(eyeCareToggleItem)
-
-        eyeCareSubmenu.addItem(.separator())
-
-        let gammaHeader = NSMenuItem(title: "硬件 Gamma 曲线（0 闪屏叠加）", action: nil, keyEquivalent: "")
-        gammaHeader.isEnabled = false
-        eyeCareSubmenu.addItem(gammaHeader)
-
-        for preset in EyeCareGammaPreset.allCases {
-            let item = NSMenuItem(title: preset.menuTitle, action: #selector(selectEyeCareGammaPreset(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = preset.rawValue
-            eyeCareGammaItems[preset] = item
-            eyeCareSubmenu.addItem(item)
-        }
-
-        eyeCareSubmenu.addItem(.separator())
-
-        eyeCareAutoSDR600Item = NSMenuItem(
-            title: "开启时自动切至 Apple Display (P3-600 nits) 降屏耗",
-            action: #selector(toggleEyeCareAutoSDR600),
-            keyEquivalent: ""
-        )
-        eyeCareAutoSDR600Item.target = self
-        eyeCareSubmenu.addItem(eyeCareAutoSDR600Item)
-
-        eyeCareCleanLegacySeparator = NSMenuItem.separator()
-        eyeCareCleanLegacySeparator.isHidden = true
-        eyeCareSubmenu.addItem(eyeCareCleanLegacySeparator)
-
-        eyeCareCleanLegacyItem = NSMenuItem(
-            title: "清理旧版阶梯预置槽位…",
-            action: #selector(cleanLegacyEyeCarePresets),
-            keyEquivalent: ""
-        )
-        eyeCareCleanLegacyItem.target = self
-        eyeCareCleanLegacyItem.isHidden = true
-        eyeCareSubmenu.addItem(eyeCareCleanLegacyItem)
-
-        eyeCareMenuItem.submenu = eyeCareSubmenu
-        menu.addItem(eyeCareMenuItem)
 
         menu.addItem(.separator())
 
@@ -1392,26 +1344,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleEyeCareBrightness() {
         let targetEnabled = !eyeCareState.isEnabled
-        eyeCareController.setEnabled(targetEnabled) { [weak self] result in
-            guard let self else { return }
-            if case .failure(let err) = result {
-                self.showAlert(title: targetEnabled ? "开启零闪屏护眼失败" : "关闭零闪屏护眼失败", message: err.localizedDescription)
+        if targetEnabled {
+            eyeCareController.setAutoSwitchToAppleDisplay600(true)
+            eyeCareController.setGammaPreset(.cinema26) { [weak self] result in
+                if case .failure(let err) = result {
+                    self?.showAlert(title: "开启护眼模式失败", message: err.localizedDescription)
+                }
+            }
+        } else {
+            eyeCareController.setEnabled(false) { [weak self] result in
+                if case .failure(let err) = result {
+                    self?.showAlert(title: "关闭护眼模式失败", message: err.localizedDescription)
+                }
             }
         }
-    }
-
-    @objc private func selectEyeCareGammaPreset(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let preset = EyeCareGammaPreset(rawValue: raw) else { return }
-        eyeCareController.setGammaPreset(preset) { [weak self] result in
-            if case .failure(let err) = result {
-                self?.showAlert(title: "切换护眼 Gamma 失败", message: err.localizedDescription)
-            }
-        }
-    }
-
-    @objc private func toggleEyeCareAutoSDR600() {
-        eyeCareController.setAutoSwitchToAppleDisplay600(!eyeCareState.autoSwitchToAppleDisplay600)
     }
 
     @objc private func cleanLegacyEyeCarePresets() {
@@ -1436,32 +1382,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func applyEyeCareBrightnessState(_ newState: EyeCareBrightnessUIState) {
         eyeCareState = newState
-        if newState.isEnabled {
-            eyeCareMenuItem.title = "护眼显示（\(newState.gammaPreset.shortLabel)）"
-            if newState.isOnAppleDisplay600 {
-                eyeCareStatusItem.title = "当前：P3-600 + \(newState.gammaPreset.shortLabel)（原生 F1/F2 零闪屏 · 支持夜览原彩）"
-            } else if let name = newState.activePresetName {
-                eyeCareStatusItem.title = "当前：\(name) + \(newState.gammaPreset.shortLabel) 硬件 LUT"
-            } else {
-                eyeCareStatusItem.title = "当前：\(newState.gammaPreset.shortLabel) 硬件 LUT 已生效"
-            }
-        } else {
-            eyeCareMenuItem.title = "护眼显示"
-            if let name = newState.activePresetName {
-                eyeCareStatusItem.title = "状态：未开启（当前预置：\(name)）"
-            } else {
-                eyeCareStatusItem.title = "状态：未开启（原生 F1/F2 零闪屏，零后台开销）"
-            }
-        }
-
         eyeCareToggleItem.state = newState.isEnabled ? .on : .off
-        for (preset, item) in eyeCareGammaItems {
-            item.state = (newState.isEnabled && preset == newState.gammaPreset) ? .on : .off
-        }
-        eyeCareAutoSDR600Item.state = newState.autoSwitchToAppleDisplay600 ? .on : .off
+        eyeCareToggleItem.title = newState.isEnabled
+            ? "护眼模式（Digital Cinema 观感 · 已开启）"
+            : "护眼模式（Digital Cinema 观感 · F1/F2 调光）"
 
         let hasLegacy = newState.legacyPresetCount > 0
-        eyeCareCleanLegacySeparator.isHidden = !hasLegacy
         eyeCareCleanLegacyItem.isHidden = !hasLegacy
         if hasLegacy {
             eyeCareCleanLegacyItem.title = "清理旧版 \(newState.legacyPresetCount) 个阶梯预置槽位…"
@@ -1786,7 +1712,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             • 输入法保护：在密码框或锁屏触发系统强制切到 ABC 且未自动切回时，离开后立即自动恢复原输入法；平时手动切 ABC 绝不干预。
             • 功耗监测：显式开启后在菜单栏以双行小字实时拆解「屏幕 + 屏幕外」功耗，展开菜单展示实时 / 近 1 分钟 / 近 5 分钟均耗、双色 5 分钟折线图、芯片/外设占比与 Top 3 活跃应用；关闭后零后台采样。
             • WPS 后台清理：离开前台满 15 分钟自动优雅退出 WPS 并清光 wpscloudsvr / wpsbackend 等后台云进程（默认保护未保存文档不丢稿）；手动 ⌘Q 退出 WPS 时也会自动一并清光残留后台。
-            • 护眼显示：切至原生 Apple Display (P3-600 nits) 消除 XDR 高屏耗并恢复原生 F1/F2 零闪屏硬件调光与夜览/原彩，同时通过显卡 1D LUT 零延迟叠加 Gamma 2.4 / 2.6 护眼曲线（免辅助功能权限、与 BetterDisplay 零冲突）。
+            • 护眼模式：一键切至低功耗 P3-600 并叠加 Digital Cinema 同款 Gamma 2.6 护眼曲线，直接按原厂 F1/F2 零闪屏调亮度，同时保留夜览与原彩。
 
             【安全底线】
             拔电不会中断咖啡因模式；仅在危急过热或电池 ≤ 20% 时才会自动保护休眠。
