@@ -3176,6 +3176,7 @@ final class MockEyeCareDisplayBackend: EyeCareDisplayBackend {
 
     func builtInDisplayID() -> CGDirectDisplayID? { builtInID }
     func readHardwareBrightness(displayID: CGDirectDisplayID) -> Double? { hardwareBrightness }
+    func readHardwareNits(displayID: CGDirectDisplayID) -> Double? { 600.0 * pow(hardwareBrightness, AntiPWMBrightnessConfig.sliderGammaExponent) }
 
     func setHardwareBrightness(displayID: CGDirectDisplayID, value: Double) -> Bool {
         hardwareBrightness = max(0.0, min(1.0, value))

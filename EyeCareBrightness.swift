@@ -3,6 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 import ObjectiveC
+import QuartzCore
 
 // MARK: - AC Anti-PWM Hardware Floor Configuration & Optical Math
 
@@ -172,6 +173,8 @@ struct AntiPWMHUDPayload: Equatable {
     var virtualBrightness: Double
     var hardwareBrightness: Double
     var hardwareFloor: Double
+    var linearGain: Double
+    var effectiveNits: Int
     var isSoftwareDimmingActive: Bool
 }
 
@@ -180,6 +183,7 @@ struct AntiPWMHUDPayload: Equatable {
 protocol EyeCareDisplayBackend: AnyObject {
     func builtInDisplayID() -> CGDirectDisplayID?
     func readHardwareBrightness(displayID: CGDirectDisplayID) -> Double?
+    func readHardwareNits(displayID: CGDirectDisplayID) -> Double?
     func setHardwareBrightness(displayID: CGDirectDisplayID, value: Double) -> Bool
     func gammaTableCapacity(displayID: CGDirectDisplayID) -> Int
     func applyGammaTable(displayID: CGDirectDisplayID, table: [CGGammaValue]) -> Bool
@@ -199,8 +203,11 @@ final class LiveEyeCareDisplayBackend: EyeCareDisplayBackend {
     private typealias SetBrightnessFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
 
     private let dsHandle: UnsafeMutableRawPointer?
+    private let cbHandle: UnsafeMutableRawPointer?
     private let getBrightnessFn: GetBrightnessFn?
     private let setBrightnessFn: SetBrightnessFn?
+    private let cbClient: NSObject?
+    private let cbCopyPropertySel = NSSelectorFromString("copyPropertyForKey:")
 
     private let tapLock = NSLock()
     private var eventTap: CFMachPort?
@@ -222,12 +229,18 @@ final class LiveEyeCareDisplayBackend: EyeCareDisplayBackend {
 
     init() {
         dsHandle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_NOW)
+        cbHandle = dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW)
         func sym<T>(_ handle: UnsafeMutableRawPointer?, _ name: String) -> T? {
             guard let h = handle, let p = dlsym(h, name) else { return nil }
             return unsafeBitCast(p, to: T.self)
         }
         getBrightnessFn = sym(dsHandle, "DisplayServicesGetBrightness")
         setBrightnessFn = sym(dsHandle, "DisplayServicesSetBrightness")
+        if let cls = NSClassFromString("BrightnessSystemClient") as? NSObject.Type {
+            cbClient = cls.init()
+        } else {
+            cbClient = nil
+        }
     }
 
     deinit {
@@ -252,6 +265,15 @@ final class LiveEyeCareDisplayBackend: EyeCareDisplayBackend {
         var val: Float = 0
         guard fn(displayID, &val) == 0 else { return nil }
         return max(0.0, min(1.0, Double(val)))
+    }
+
+    func readHardwareNits(displayID: CGDirectDisplayID) -> Double? {
+        guard let client = cbClient, client.responds(to: cbCopyPropertySel),
+              let num = client.perform(cbCopyPropertySel, with: "DisplayNitsKey" as NSString)?.takeRetainedValue() as? NSNumber else {
+            return nil
+        }
+        let nits = num.doubleValue
+        return nits.isFinite && nits >= 0 ? nits : nil
     }
 
     func setHardwareBrightness(displayID: CGDirectDisplayID, value: Double) -> Bool {
@@ -460,6 +482,7 @@ final class EyeCareBrightnessController {
     private var tapVirtualBrightness: Double = 0.5
     private var tapWasSoftwareDimming = false
     private var tapInFlightCount = 0
+    private var tapFloorNits: Double = 600.0 * pow(AntiPWMBrightnessConfig.defaultHardwareFloor, AntiPWMBrightnessConfig.sliderGammaExponent)
 
     private let stateLock = NSLock()
     private var cachedState = EyeCareBrightnessUIState()
@@ -754,6 +777,7 @@ final class EyeCareBrightnessController {
         var curVirtual = tapVirtualBrightness
         let wasSoftware = tapWasSoftwareDimming
         let hasInFlight = tapInFlightCount > 0
+        let cachedFloorNits = tapFloorNits
         tapLock.unlock()
 
         guard active, let did else { return false }
@@ -781,11 +805,19 @@ final class EyeCareBrightnessController {
         tapInFlightCount += 1
         tapLock.unlock()
 
+        let nextGain = nextIsSoftware ? AntiPWMLUTMath.linearGain(virtualBrightness: nextVirtual, floor: floor) : 1.0
+        let estPureNits = 600.0 * pow(nextVirtual, AntiPWMBrightnessConfig.sliderGammaExponent)
+        let effectiveNits: Int = nextIsSoftware
+            ? max(1, Int(round(cachedFloorNits * nextGain)))
+            : max(1, Int(round(estPureNits)))
+
         let hudPayload = AntiPWMHUDPayload(
             displayID: did,
             virtualBrightness: nextVirtual,
             hardwareBrightness: nextIsSoftware ? floor : nextVirtual,
             hardwareFloor: floor,
+            linearGain: nextGain,
+            effectiveNits: effectiveNits,
             isSoftwareDimmingActive: nextIsSoftware
         )
         notifyHUD(hudPayload)
@@ -835,12 +867,20 @@ final class EyeCareBrightnessController {
     }
 
     private func syncTapSnapshotOnQueue(displayID: CGDirectDisplayID) {
+        let estFloorNits = 600.0 * pow(preferences.hardwareFloor, AntiPWMBrightnessConfig.sliderGammaExponent)
+        var measuredFloorNits = estFloorNits
+        if isSoftwareDimmingActive,
+           let liveNits = backend.readHardwareNits(displayID: displayID),
+           liveNits >= estFloorNits * 0.85 {
+            measuredFloorNits = liveNits
+        }
         tapLock.lock()
         tapActiveForAC = preferences.isEnabled && powerSource == .ac
         tapDisplayID = displayID
         tapFloor = preferences.hardwareFloor
         tapVirtualBrightness = virtualBrightness
         tapWasSoftwareDimming = isSoftwareDimmingActive
+        tapFloorNits = measuredFloorNits
         tapLock.unlock()
     }
 
@@ -878,39 +918,279 @@ final class EyeCareBrightnessController {
     }
 }
 
-// MARK: - Native macOS System Brightness OSD (OSD.framework)
+// MARK: - Liquid Glass Pill Brightness OSD (Percentage + Nits Callout)
 
-final class EyeCareBrightnessHUDController {
-    private typealias SharedManagerIMP = @convention(c) (AnyClass, Selector) -> AnyObject?
-    private typealias ShowChicletsIMP = @convention(c) (AnyObject, Selector, Int64, UInt32, UInt32, UInt32, UInt32, UInt32, Bool) -> Void
+private final class LiquidGlassBrightnessOSDView: NSView {
+    private var progress: CGFloat = 0.5
+    private var percentText: String = "50% · 130 尼特"
 
-    private let osdHandle: UnsafeMutableRawPointer?
-    private let sharedManagerSel = NSSelectorFromString("sharedManager")
-    private let showChicletsSel = NSSelectorFromString("showImage:onDisplayID:priority:msecUntilFade:filledChiclets:totalChiclets:locked:")
-
-    init() {
-        osdHandle = dlopen("/System/Library/PrivateFrameworks/OSD.framework/OSD", RTLD_NOW)
+    func update(virtualBrightness: Double, effectiveNits: Int) {
+        progress = CGFloat(max(0.0, min(1.0, virtualBrightness)))
+        let pct = Int(round(virtualBrightness * 100.0))
+        percentText = "\(pct)% · \(effectiveNits) 尼特"
+        needsDisplay = true
     }
 
+    override var isFlipped: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+
+        let bounds = self.bounds
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+
+        // 1. Subtle inner glass sheen + specular border (complements NSGlassEffectView / NSVisualEffectView)
+        let outerPath = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.75, dy: 0.75), xRadius: bounds.height / 2.0, yRadius: bounds.height / 2.0)
+        (isDark ? NSColor.white.withAlphaComponent(0.18) : NSColor.white.withAlphaComponent(0.55)).setStroke()
+        outerPath.lineWidth = 1.0
+        outerPath.stroke()
+
+        // 2. Crisp left sun icon (SF Symbol sun.max.fill with white palette tint)
+        let iconSize: CGFloat = 29
+        let iconRect = NSRect(x: 20, y: floor((bounds.height - iconSize) / 2.0), width: iconSize, height: iconSize)
+        let symCfg = NSImage.SymbolConfiguration(pointSize: 25, weight: .regular)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [NSColor.white.withAlphaComponent(0.95)]))
+        if let sunImg = NSImage(systemSymbolName: "sun.max.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(symCfg) {
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: -0.5), blur: 3.0, color: NSColor.black.withAlphaComponent(0.14).cgColor)
+            let drawSize = sunImg.size
+            let drawOrigin = NSPoint(
+                x: iconRect.midX - drawSize.width / 2.0,
+                y: iconRect.midY - drawSize.height / 2.0
+            )
+            sunImg.draw(at: drawOrigin, from: .zero, operation: .sourceOver, fraction: 1.0)
+            ctx.restoreGState()
+        }
+
+        // 3. 16-segment pill bar (matches macOS / BetterDisplay HUD geometry)
+        let segmentCount = 16
+        let barX: CGFloat = 62
+        let barW: CGFloat = bounds.width - barX - 24
+        let barH: CGFloat = 7.0
+        let barY: CGFloat = 24.0
+        let gap: CGFloat = 2.0
+        let segW = (barW - gap * CGFloat(segmentCount - 1)) / CGFloat(segmentCount)
+        let filledExact = progress * CGFloat(segmentCount)
+
+        let trackColor = isDark
+            ? NSColor.white.withAlphaComponent(0.20)
+            : NSColor.black.withAlphaComponent(0.11)
+        let fillColor = NSColor.white.withAlphaComponent(0.96)
+
+        for i in 0..<segmentCount {
+            let sx = barX + CGFloat(i) * (segW + gap)
+            let segRect = NSRect(x: sx, y: barY, width: segW, height: barH)
+            let isFirst = (i == 0)
+            let isLast = (i == segmentCount - 1)
+            let segPath = segmentPath(rect: segRect, roundLeft: isFirst, roundRight: isLast)
+
+            trackColor.setFill()
+            segPath.fill()
+
+            let segFill = max(0.0, min(1.0, filledExact - CGFloat(i)))
+            if segFill > 0.001 {
+                ctx.saveGState()
+                segPath.addClip()
+                let fillRect = NSRect(x: sx, y: barY, width: segW * segFill, height: barH)
+                ctx.setShadow(offset: .zero, blur: 2.0, color: NSColor.black.withAlphaComponent(0.10).cgColor)
+                fillColor.setFill()
+                NSBezierPath(rect: fillRect).fill()
+                ctx.restoreGState()
+            }
+        }
+
+        // 4. Floating callout pill bubble ("XX% · YYY 尼特") with downward triangle pointer tracking fill tip
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+        let textColor = isDark
+            ? NSColor.white.withAlphaComponent(0.85)
+            : NSColor.black.withAlphaComponent(0.55)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: textColor
+        ]
+        let textSize = (percentText as NSString).size(withAttributes: attrs)
+        let bubbleW = ceil(textSize.width) + 22.0
+        let bubbleH: CGFloat = 23.0
+        let caretH: CGFloat = 5.0
+        let bubbleY = barY + barH + 8.0
+
+        let tipX = barX + barW * progress
+        let minCenterX = barX + bubbleW / 2.0
+        let maxCenterX = barX + barW - bubbleW / 2.0
+        let bubbleCenterX = max(minCenterX, min(maxCenterX, tipX))
+        let bubbleX = bubbleCenterX - bubbleW / 2.0
+        let caretTipX = max(bubbleX + 12.0, min(bubbleX + bubbleW - 12.0, tipX))
+
+        let bubbleRect = NSRect(x: bubbleX, y: bubbleY, width: bubbleW, height: bubbleH)
+        let bubblePath = calloutBubblePath(rect: bubbleRect, caretX: caretTipX, caretHeight: caretH)
+
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -1.0), blur: 5.0, color: NSColor.black.withAlphaComponent(0.10).cgColor)
+        let bubbleFill = isDark
+            ? NSColor.white.withAlphaComponent(0.18)
+            : NSColor.white.withAlphaComponent(0.68)
+        bubbleFill.setFill()
+        bubblePath.fill()
+        ctx.restoreGState()
+
+        (isDark ? NSColor.white.withAlphaComponent(0.24) : NSColor.white.withAlphaComponent(0.65)).setStroke()
+        bubblePath.lineWidth = 0.75
+        bubblePath.stroke()
+
+        let textOrigin = NSPoint(
+            x: bubbleRect.midX - textSize.width / 2.0,
+            y: bubbleRect.midY - textSize.height / 2.0
+        )
+        (percentText as NSString).draw(at: textOrigin, withAttributes: attrs)
+    }
+
+    private func segmentPath(rect: NSRect, roundLeft: Bool, roundRight: Bool) -> NSBezierPath {
+        let rL: CGFloat = roundLeft ? rect.height / 2.0 : 1.0
+        let rR: CGFloat = roundRight ? rect.height / 2.0 : 1.0
+        let p = NSBezierPath()
+        p.move(to: NSPoint(x: rect.minX + rL, y: rect.minY))
+        p.line(to: NSPoint(x: rect.maxX - rR, y: rect.minY))
+        p.appendArc(from: NSPoint(x: rect.maxX, y: rect.minY), to: NSPoint(x: rect.maxX, y: rect.midY), radius: rR)
+        p.appendArc(from: NSPoint(x: rect.maxX, y: rect.maxY), to: NSPoint(x: rect.maxX - rR, y: rect.maxY), radius: rR)
+        p.line(to: NSPoint(x: rect.minX + rL, y: rect.maxY))
+        p.appendArc(from: NSPoint(x: rect.minX, y: rect.maxY), to: NSPoint(x: rect.minX, y: rect.midY), radius: rL)
+        p.appendArc(from: NSPoint(x: rect.minX, y: rect.minY), to: NSPoint(x: rect.minX + rL, y: rect.minY), radius: rL)
+        p.close()
+        return p
+    }
+
+    private func calloutBubblePath(rect: NSRect, caretX: CGFloat, caretHeight: CGFloat) -> NSBezierPath {
+        let r = rect.height / 2.0
+        let halfCaret: CGFloat = 5.0
+        let p = NSBezierPath()
+        p.move(to: NSPoint(x: rect.minX + r, y: rect.minY))
+        p.line(to: NSPoint(x: caretX - halfCaret, y: rect.minY))
+        p.line(to: NSPoint(x: caretX, y: rect.minY - caretHeight))
+        p.line(to: NSPoint(x: caretX + halfCaret, y: rect.minY))
+        p.line(to: NSPoint(x: rect.maxX - r, y: rect.minY))
+        p.appendArc(from: NSPoint(x: rect.maxX, y: rect.minY), to: NSPoint(x: rect.maxX, y: rect.midY), radius: r)
+        p.appendArc(from: NSPoint(x: rect.maxX, y: rect.maxY), to: NSPoint(x: rect.maxX - r, y: rect.maxY), radius: r)
+        p.line(to: NSPoint(x: rect.minX + r, y: rect.maxY))
+        p.appendArc(from: NSPoint(x: rect.minX, y: rect.maxY), to: NSPoint(x: rect.minX, y: rect.midY), radius: r)
+        p.appendArc(from: NSPoint(x: rect.minX, y: rect.minY), to: NSPoint(x: rect.minX + r, y: rect.minY), radius: r)
+        p.close()
+        return p
+    }
+}
+
+final class EyeCareBrightnessHUDController {
+    private var panel: NSPanel?
+    private var osdView: LiquidGlassBrightnessOSDView?
+    private var hideWorkItem: DispatchWorkItem?
+    private var hideGeneration: UInt64 = 0
+
     func show(_ payload: AntiPWMHUDPayload) {
-        guard osdHandle != nil,
-              let cls = NSClassFromString("OSDManager"),
-              let sharedMethod = class_getClassMethod(cls, sharedManagerSel) else {
-            return
+        hideWorkItem?.cancel()
+        hideGeneration &+= 1
+        let gen = hideGeneration
+
+        let p = ensurePanel()
+        osdView?.update(virtualBrightness: payload.virtualBrightness, effectiveNits: payload.effectiveNits)
+        positionOnDisplay(p, displayID: payload.displayID)
+
+        NSAnimationContext.beginGrouping()
+        NSAnimationContext.current.duration = 0.0
+        p.animator().alphaValue = 1.0
+        NSAnimationContext.endGrouping()
+        p.alphaValue = 1.0
+        p.orderFrontRegardless()
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.fadeOutAndDismiss(generation: gen)
         }
-        let sharedFn = unsafeBitCast(method_getImplementation(sharedMethod), to: SharedManagerIMP.self)
-        guard let mgr = sharedFn(cls, sharedManagerSel),
-              let showMethod = class_getInstanceMethod(cls, showChicletsSel) else {
-            return
-        }
-        let showFn = unsafeBitCast(method_getImplementation(showMethod), to: ShowChicletsIMP.self)
-        let totalChiclets: UInt32 = 64
-        let filled = UInt32(max(0, min(Int(totalChiclets), Int(round(payload.virtualBrightness * Double(totalChiclets))))))
-        // Graphic 1 = native macOS brightness sun icon; priority 0x1F4 = standard system OSD
-        showFn(mgr, showChicletsSel, 1, payload.displayID, 0x1F4, 1000, filled, totalChiclets, false)
+        hideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.05, execute: work)
     }
 
     func dismiss() {
-        // System OSDUIHelper auto-fades natively; zero AppKit panels held in memory.
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
+        hideGeneration &+= 1
+        panel?.orderOut(nil)
+        panel = nil
+        osdView = nil
+    }
+
+    private func fadeOutAndDismiss(generation: UInt64) {
+        guard generation == hideGeneration, let p = panel else { return }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.22
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            p.animator().alphaValue = 0.0
+        }, completionHandler: { [weak self] in
+            guard let self, self.hideGeneration == generation else { return }
+            self.dismiss()
+        })
+    }
+
+    private func ensurePanel() -> NSPanel {
+        if let existing = panel { return existing }
+        let width: CGFloat = 344
+        let height: CGFloat = 76
+        let frame = NSRect(x: 0, y: 0, width: width, height: height)
+
+        let p = NSPanel(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isFloatingPanel = true
+        p.level = .statusBar
+        p.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle, .stationary]
+        p.backgroundColor = .clear
+        p.isOpaque = false
+        p.hasShadow = true
+        p.ignoresMouseEvents = true
+
+        let drawView = LiquidGlassBrightnessOSDView(frame: frame)
+        drawView.autoresizingMask = [.width, .height]
+
+        // Prefer genuine macOS Liquid Glass (NSGlassEffectView) on macOS 26/27+; fall back cleanly to NSVisualEffectView
+        if let glassCls = NSClassFromString("NSGlassEffectView") as? NSView.Type {
+            let glass = glassCls.init(frame: frame)
+            glass.setValue(NSNumber(value: Double(height / 2.0)), forKey: "cornerRadius")
+            glass.setValue(drawView, forKey: "contentView")
+            p.contentView = glass
+        } else {
+            let effect = NSVisualEffectView(frame: frame)
+            effect.material = .hudWindow
+            effect.state = .active
+            effect.wantsLayer = true
+            effect.layer?.cornerRadius = height / 2.0
+            effect.layer?.masksToBounds = true
+            effect.addSubview(drawView)
+            p.contentView = effect
+        }
+
+        panel = p
+        osdView = drawView
+        return p
+    }
+
+    private func positionOnDisplay(_ panel: NSPanel, displayID: CGDirectDisplayID) {
+        let targetScreen = NSScreen.screens.first { screen in
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                return num.uint32Value == displayID
+            }
+            return false
+        } ?? NSScreen.screens.first { screen in
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                return CGDisplayIsBuiltin(num.uint32Value) != 0
+            }
+            return false
+        } ?? NSScreen.main ?? NSScreen.screens.first
+        guard let screen = targetScreen else { return }
+        let vf = screen.visibleFrame
+        let x = vf.midX - panel.frame.width / 2.0
+        let y = vf.minY + 112.0
+        panel.setFrameOrigin(NSPoint(x: floor(x), y: floor(y)))
     }
 }
