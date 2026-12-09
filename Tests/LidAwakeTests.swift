@@ -3154,7 +3154,7 @@ runTest("PowerMonitor: Multi-rail conservation, AC charging-loss split, Top 3 ra
     check(soc5 > soc1 + 3.0, "5m SoC average (\(soc5)) reflects earlier high-load phase vs 1m (\(soc1))")
 }
 
-// MARK: - Eye-Care Zero-Flicker Gamma & SDR-600 Tests
+// MARK: - AC 65% Anti-PWM Floor Brightness Tests
 
 final class InMemoryEyeCareStore: EyeCarePreferencesStore {
     var prefs: EyeCareBrightnessPreferences?
@@ -3164,55 +3164,22 @@ final class InMemoryEyeCareStore: EyeCarePreferencesStore {
 
 final class MockEyeCareDisplayBackend: EyeCareDisplayBackend {
     var builtInID: CGDirectDisplayID? = 1
-    var presets: [RawDisplayPresetInfo] = []
-    var currentActiveIndex: Int32 = 0 // Start on XDR 1600
-    var currentTable: [CGGammaValue] = EyeCareGammaMath.buildIdentityTable(capacity: 256)
-    var activateHistory: [UInt32] = []
+    var hardwareBrightness: Double = 0.50
+    var currentTable: [CGGammaValue] = AntiPWMLUTMath.buildIdentityTable(capacity: 256)
+    var mouseOnBuiltIn = true
+    var accessibilityTrusted = true
+    var tapActive = false
+    var tapHandler: ((BrightnessKeyEvent) -> Bool)?
+    var setHardwareHistory: [Double] = []
     var applyTableCount = 0
-    var invalidatedHistory: [UInt32] = []
     var reconfigHandler: (() -> Void)?
 
-    init(legacyCount: Int = 36) {
-        for idx: UInt32 in 0..<11 {
-            let name: String
-            switch idx {
-            case 0: name = "Apple XDR Display (P3-1600 nits)"
-            case 1: name = "Apple Display (P3-600 nits)"
-            case 7: name = "Digital Cinema (P3-D65)"
-            default: name = "System #\(idx)"
-            }
-            presets.append(RawDisplayPresetInfo(index: idx, name: name, isValid: true, isWritable: false))
-        }
-        // User's own manual presets #11..#13
-        for idx: UInt32 in 11...13 {
-            presets.append(RawDisplayPresetInfo(index: idx, name: "Digital Cinema (P3-D65)_亮度 \(150 + Int(idx - 11) * 150)", isValid: true, isWritable: true))
-        }
-        // Optional legacy LidAwake stepped presets #14..
-        for offset in 0..<37 {
-            let idx = UInt32(14 + offset)
-            if offset < legacyCount {
-                presets.append(RawDisplayPresetInfo(index: idx, name: "\(EyeCareLegacyConfig.legacyPresetNamePrefix)\(50 + offset * 10) nits", isValid: true, isWritable: true))
-            } else {
-                presets.append(RawDisplayPresetInfo(index: idx, name: "Preset #\(idx)", isValid: false, isWritable: true))
-            }
-        }
-    }
-
     func builtInDisplayID() -> CGDirectDisplayID? { builtInID }
-    func listPresets(displayID: CGDirectDisplayID) -> [RawDisplayPresetInfo] { presets }
-    func activePresetIndex(displayID: CGDirectDisplayID) -> Int32 { currentActiveIndex }
+    func readHardwareBrightness(displayID: CGDirectDisplayID) -> Double? { hardwareBrightness }
 
-    func activatePreset(displayID: CGDirectDisplayID, index: UInt32) -> Bool {
-        guard Int(index) < presets.count, presets[Int(index)].isValid else { return false }
-        currentActiveIndex = Int32(index)
-        activateHistory.append(index)
-        return true
-    }
-
-    func invalidatePreset(displayID: CGDirectDisplayID, index: UInt32) -> Bool {
-        guard Int(index) < presets.count, presets[Int(index)].isWritable else { return false }
-        presets[Int(index)] = RawDisplayPresetInfo(index: index, name: "Preset #\(index)", isValid: false, isWritable: true)
-        invalidatedHistory.append(index)
+    func setHardwareBrightness(displayID: CGDirectDisplayID, value: Double) -> Bool {
+        hardwareBrightness = max(0.0, min(1.0, value))
+        setHardwareHistory.append(hardwareBrightness)
         return true
     }
 
@@ -3224,10 +3191,23 @@ final class MockEyeCareDisplayBackend: EyeCareDisplayBackend {
         return true
     }
 
-    func readGammaSample(displayID: CGDirectDisplayID, fraction: Double) -> Float? {
-        let clamped = max(0.0, min(1.0, fraction))
-        let idx = min(currentTable.count - 1, Int(round(clamped * Double(currentTable.count - 1))))
-        return currentTable[idx]
+    func readGammaWhiteEndpoint(displayID: CGDirectDisplayID) -> Float? {
+        currentTable.last
+    }
+
+    func isMouseOnDisplay(_ displayID: CGDirectDisplayID) -> Bool { mouseOnBuiltIn }
+    func isAccessibilityTrusted(prompt: Bool) -> Bool { accessibilityTrusted }
+
+    func startBrightnessKeyTap(handler: @escaping (BrightnessKeyEvent) -> Bool) -> Bool {
+        guard accessibilityTrusted else { return false }
+        tapActive = true
+        tapHandler = handler
+        return true
+    }
+
+    func stopBrightnessKeyTap() {
+        tapActive = false
+        tapHandler = nil
     }
 
     func startObservingDisplayReconfiguration(_ handler: @escaping () -> Void) {
@@ -3239,68 +3219,113 @@ final class MockEyeCareDisplayBackend: EyeCareDisplayBackend {
     }
 }
 
-runTest("EyeCareGammaMath pure-power shadow-toe curve preserves mid-grey and tightens darks") {
-    let tPure = EyeCareGammaMath.buildTable(capacity: 1024, preset: .purePower22)
-    check(tPure.count == 1024 && tPure.first == 0.0 && tPure.last == 1.0, "Pure-power LUT preserves exact [0, 1] endpoints")
-    // 50% mid-grey & 75% light-grey must NOT darken (>= 0.50 and >= 0.75)
-    check(tPure[512] >= 0.500 && tPure[512] <= 0.510, "50% mid-grey stays un-darkened (got \(tPure[512]))")
-    check(tPure[768] >= 0.750 && tPure[768] <= 0.765, "75% light-grey stays un-darkened (got \(tPure[768]))")
-    // 5% & 10% near-black toe tightens cleanly to eliminate sRGB milky grey lift
-    let idx05 = Int(round(0.05 * 1023.0))
-    let idx10 = Int(round(0.10 * 1023.0))
-    check(tPure[idx05] < 0.025, "5% near-black toe tightened cleanly (got \(tPure[idx05]))")
-    check(tPure[idx10] > 0.065 && tPure[idx10] < 0.080, "10% dark-grey tightened without crushing (got \(tPure[idx10]))")
-    for i in 1..<tPure.count {
-        check(tPure[i] >= tPure[i - 1], "Pure-power LUT is strictly monotonic at index \(i)")
+runTest("AntiPWMLUTMath optical linear-light scaling, 65% boundary continuity, and key parser") {
+    // sRGB round-trip
+    for x in [0.0, 0.01, 0.05, 0.25, 0.5, 0.75, 1.0] {
+        let rt = AntiPWMLUTMath.linearToSrgb(AntiPWMLUTMath.srgbToLinear(x))
+        check(abs(rt - x) < 0.0001, "sRGB round-trip accurate at \(x) (got \(rt))")
     }
 
-    let idTable = EyeCareGammaMath.buildIdentityTable(capacity: 256)
-    check(abs(idTable[128] - Float(128.0 / 255.0)) < 0.0001, "Identity LUT is linear")
+    // 65% boundary continuity
+    check(AntiPWMLUTMath.linearGain(virtualBrightness: 0.65) == 1.0, "Gain at exact 65% floor is 1.0")
+    check(AntiPWMLUTMath.linearGain(virtualBrightness: 0.90) == 1.0, "Gain above 65% floor is 1.0")
+    let g50 = AntiPWMLUTMath.linearGain(virtualBrightness: 0.50)
+    let g30 = AntiPWMLUTMath.linearGain(virtualBrightness: 0.30)
+    let g05 = AntiPWMLUTMath.linearGain(virtualBrightness: 0.05)
+    check(g50 < 0.65 && g50 > 0.45, "Gain at 50% is smooth perceptual ratio (got \(g50))")
+    check(g30 < g50 && g05 == AntiPWMBrightnessConfig.minLinearGain, "Gain decreases monotonically and clamps at minLinearGain")
+
+    let idTable = AntiPWMLUTMath.buildDimmingTable(capacity: 1024, linearGain: 1.0)
+    check(idTable.first == 0.0 && idTable.last == 1.0 && abs(idTable[512] - Float(512.0 / 1023.0)) < 0.0002, "Gain=1.0 produces strict linear identity")
+
+    let dimTable = AntiPWMLUTMath.buildDimmingTable(capacity: 1024, linearGain: 0.50)
+    check(dimTable.first == 0.0 && abs(dimTable.last! - Float(AntiPWMLUTMath.linearToSrgb(0.50))) < 0.001, "Dimming LUT scales white in linear light")
+    for i in 1..<dimTable.count {
+        check(dimTable[i] >= dimTable[i - 1], "Dimming LUT strictly monotonic at \(i)")
+    }
+
+    // Key parser normal vs Option+Shift fine step
+    let upDown = (BrightnessMediaKeyParser.nxKeyTypeBrightnessUp << 16) | (BrightnessMediaKeyParser.nxKeyStateDown << 8)
+    let downDown = (BrightnessMediaKeyParser.nxKeyTypeBrightnessDown << 16) | (BrightnessMediaKeyParser.nxKeyStateDown << 8)
+    let upRelease = (BrightnessMediaKeyParser.nxKeyTypeBrightnessUp << 16) | (0x0B << 8)
+    let parsedNormal = BrightnessMediaKeyParser.parse(subtype: 8, data1: upDown, modifierFlags: [])
+    let parsedFine = BrightnessMediaKeyParser.parse(subtype: 8, data1: downDown, modifierFlags: [.option, .shift])
+    check(parsedNormal == BrightnessKeyEvent(direction: .up, isFineStep: false) && abs(parsedNormal!.delta - 1.0 / 16.0) < 0.0001, "Parses normal F2 step")
+    check(parsedFine == BrightnessKeyEvent(direction: .down, isFineStep: true) && abs(parsedFine!.delta + 1.0 / 64.0) < 0.0001, "Parses Option+Shift fine F1 step")
+    check(BrightnessMediaKeyParser.parse(subtype: 8, data1: upRelease, modifierFlags: []) == nil, "Ignores key-up")
 }
 
-runTest("EyeCareBrightnessController zero-flicker P3-600 + pure-power LUT lifecycle and legacy cleanup") {
-    let backend = MockEyeCareDisplayBackend(legacyCount: 36)
+runTest("EyeCareBrightnessController AC 65% floor, crossing boundary, BetterDisplay handoff, and AC/Battery transitions") {
+    let backend = MockEyeCareDisplayBackend()
+    backend.hardwareBrightness = 0.50
     let store = InMemoryEyeCareStore()
     let ctrl = EyeCareBrightnessController(
         backend: backend,
         store: store,
-        settleDelays: [],
+        initialPowerSource: .ac,
         deliverOnMainQueue: false
     )
+    var hudEvents: [AntiPWMHUDPayload] = []
+    ctrl.onHUDFeedback = { hudEvents.append($0) }
 
-    ctrl.refreshSyncForTesting()
-    check(ctrl.state.legacyPresetCount == 36 && !ctrl.state.isEnabled, "Detects 36 legacy slots on initial refresh")
-
-    // 1. Enable from XDR #0 -> switches once to Apple Display (P3-600 nits) #1 and writes purePower22 LUT
+    // 1. Enable on AC while brightness is 50% (< 65%) -> pins HW at 65%, dims via LUT, starts tap
     let enRes = ctrl.setEnabledSyncForTesting(true)
     let enOk: Bool = { if case .success = enRes { return true } else { return false } }()
-    check(enOk, "Enable succeeds cleanly")
-    check(backend.currentActiveIndex == 1 && backend.activateHistory == [1], "Switches once from XDR #0 to Apple Display #1")
-    check(ctrl.state.isEnabled && ctrl.state.isOnAppleDisplay600 && ctrl.state.isGammaLUTApplied, "State reports active P3-600 + purePower22")
-    let expected10 = EyeCareGammaMath.expectedCheckValue(preset: .purePower22)
-    check(abs((backend.readGammaSample(displayID: 1, fraction: 0.10) ?? 0) - expected10) < 0.005, "10% shadow sample matches purePower22 (~0.073)")
-    check((backend.readGammaSample(displayID: 1, fraction: 0.50) ?? 0) >= 0.500, "50% mid-grey is NOT darkened")
+    check(enOk, "Enable on AC succeeds with accessibility trusted")
+    check(abs(backend.hardwareBrightness - 0.65) < 0.001, "Hardware pinned at 65% floor on AC when virtual=50%")
+    check(ctrl.state.isSoftwareDimmingActive && (backend.readGammaWhiteEndpoint(displayID: 1) ?? 1.0) < 0.80, "Software LUT attenuates linear light")
+    check(backend.tapActive && ctrl.state.isKeyTapActive, "Key tap active on AC")
 
-    // 2. Reconcile when LUT is intact -> zero redundant rewrites; when drifted (e.g. wake) -> auto-heals
-    let writesBefore = backend.applyTableCount
-    ctrl.refreshSyncForTesting()
-    check(backend.applyTableCount == writesBefore, "Does not redundantly rewrite LUT when 10% shadow sample matches")
-    backend.currentTable = EyeCareGammaMath.buildIdentityTable(capacity: 256) // simulate wake/ColorSync reset
-    ctrl.refreshSyncForTesting()
-    check(backend.applyTableCount == writesBefore + 1, "Auto-reapplies LUT when drifted back to linear after wake")
-    check(abs((backend.readGammaSample(displayID: 1, fraction: 0.10) ?? 0) - expected10) < 0.005, "Restored purePower22 shadow curve")
+    // 2. Mouse on external Q27P10 -> F1/F2 passes through unconsumed to BetterDisplay
+    backend.mouseOnBuiltIn = false
+    check(ctrl.handleKeyEventSyncForTesting(BrightnessKeyEvent(direction: .up, isFineStep: false)) == false, "External monitor key press passes through")
+    check(hudEvents.isEmpty, "No HUD shown when mouse is on external display")
 
-    // 3. Legacy 36-slot cleanup: switches to #1, removes 36 slots, preserves user #11..#13
-    backend.currentActiveIndex = 26
-    let cleaned = ctrl.cleanLegacyPresetsSyncForTesting()
-    check(cleaned == 36 && ctrl.state.legacyPresetCount == 0, "Cleans all 36 legacy LidAwake slots")
-    check(backend.currentActiveIndex == 1, "Switches back to Apple Display #1 before invalidating active legacy slot")
-    check(backend.presets[11].isValid && backend.presets[12].isValid && backend.presets[13].isValid, "User manual presets #11..#13 remain untouched")
+    // 3. Mouse on built-in -> step UP 3 times from 50% (+18.75% -> 68.75% >= 65%) -> exits software dimming cleanly!
+    backend.mouseOnBuiltIn = true
+    for _ in 0..<3 {
+        check(ctrl.handleKeyEventSyncForTesting(BrightnessKeyEvent(direction: .up, isFineStep: false)) == true, "Consumes F2 on built-in display")
+    }
+    ctrl.performSyncForTesting { _ in }
+    check(abs(ctrl.state.virtualBrightness - 0.6875) < 0.002, "Virtual brightness reached 68.75%")
+    check(abs(backend.hardwareBrightness - 0.6875) < 0.002, "Above 65%, hardware tracks exact virtual brightness")
+    check(!ctrl.state.isSoftwareDimmingActive && abs((backend.readGammaWhiteEndpoint(displayID: 1) ?? 0) - 1.0) < 0.001, "Above 65%, LUT resets strictly to identity 1.0")
+    check(hudEvents.last?.isSoftwareDimmingActive == false, "HUD reports pure hardware mode above 65%")
 
-    // 4. Disable restores linear identity LUT on built-in display
+    // 4. Step DOWN twice (68.75% -> 56.25% < 65%) -> re-pins hardware at 65%, smooth LUT dimming
+    for _ in 0..<2 {
+        check(ctrl.handleKeyEventSyncForTesting(BrightnessKeyEvent(direction: .down, isFineStep: false)) == true, "Consumes F1 on built-in display")
+    }
+    ctrl.performSyncForTesting { _ in }
+    check(abs(ctrl.state.virtualBrightness - 0.5625) < 0.002, "Virtual brightness stepped down to 56.25%")
+    check(abs(backend.hardwareBrightness - 0.65) < 0.001, "Hardware re-pinned at 65% floor")
+    check(ctrl.state.isSoftwareDimmingActive && (backend.readGammaWhiteEndpoint(displayID: 1) ?? 1.0) < 0.90, "LUT smoothly dims below 65%")
+
+    // 5. Unplug AC -> Battery: stops key tap, drops hardware seamlessly to 56.25%, clears LUT to 1.0
+    ctrl.handlePowerSourceChangedSyncForTesting(.battery)
+    check(!backend.tapActive && !ctrl.state.isKeyTapActive, "Key tap stopped immediately on Battery")
+    check(!ctrl.state.isSoftwareDimmingActive, "Software dimming inactive on Battery")
+    check(abs(backend.hardwareBrightness - 0.5625) < 0.002, "Hardware seamlessly drops to virtual 56.25% on Battery to save power")
+    check(abs((backend.readGammaWhiteEndpoint(displayID: 1) ?? 0) - 1.0) < 0.001, "LUT restored to identity 1.0 on Battery")
+
+    // 6. User adjusts hardware brightness on Battery to 45%, then plugs AC back in -> raises HW to 65% + matching LUT!
+    backend.hardwareBrightness = 0.45
+    ctrl.handlePowerSourceChangedSyncForTesting(.ac)
+    check(backend.tapActive && ctrl.state.isSoftwareDimmingActive, "Re-engages floor and key tap on AC plug-in")
+    check(abs(ctrl.state.virtualBrightness - 0.45) < 0.002, "Preserves 45% perceived brightness from Battery")
+    check(abs(backend.hardwareBrightness - 0.65) < 0.001, "Raises hardware back to 65% PWM floor on AC")
+
+    // 7. Disable while AC dimmed at 45% -> smoothly restores HW to 45% and LUT to 1.0 (no sudden flash bright!)
     _ = ctrl.setEnabledSyncForTesting(false)
-    check(!ctrl.state.isEnabled && !ctrl.state.isGammaLUTApplied, "Disabled cleanly")
-    check(abs((backend.readGammaSample(displayID: 1, fraction: 0.10) ?? 0) - 0.10) < 0.005, "Identity linear LUT restored on disable")
+    check(!ctrl.state.isEnabled && !backend.tapActive, "Disabled cleanly")
+    check(abs(backend.hardwareBrightness - 0.45) < 0.002, "Disable restores hardware to 45% instead of leaving pinned at 65%")
+    check(abs((backend.readGammaWhiteEndpoint(displayID: 1) ?? 0) - 1.0) < 0.001, "Disable restores identity LUT")
+
+    // 8. Accessibility denied on AC reports clean error while still activating floor
+    backend.accessibilityTrusted = false
+    let noAx = ctrl.setEnabledSyncForTesting(true)
+    let gotNoAx: Bool = { if case .failure(.accessibilityPermissionDenied) = noAx { return true } else { return false } }()
+    check(gotNoAx && ctrl.state.needsAccessibilityPermission && !backend.tapActive, "Cleanly reports missing accessibility permission")
 }
 
 // MARK: - Summary

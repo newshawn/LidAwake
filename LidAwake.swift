@@ -120,6 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var wpsCleanerState = WPSCleanerUIState()
     private let eyeCareController = EyeCareBrightnessController()
     private var eyeCareState = EyeCareBrightnessUIState()
+    private let eyeCareHUDController = EyeCareBrightnessHUDController()
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isTogglingTrayItems = false
     private let interactiveStateLock = NSLock()
@@ -146,7 +147,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lowPowerModeItem: NSMenuItem!
     private var cleanKeyboardItem: NSMenuItem!
     private var eyeCareToggleItem: NSMenuItem!
-    private var eyeCareCleanLegacyItem: NSMenuItem!
 
     // Grouped Settings Submenu
     private var settingsMenuItem: NSMenuItem!
@@ -216,6 +216,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         eyeCareController.onStateChanged = { [weak self] eyeState in
             self?.applyEyeCareBrightnessState(eyeState)
         }
+        eyeCareController.onHUDFeedback = { [weak self] payload in
+            guard let self else { return }
+            let watts = self.powerMonitorState.isEnabled ? self.powerMonitorState.latest?.displayWatts : nil
+            self.eyeCareHUDController.show(payload, displayWatts: watts)
+        }
         setupWorkspaceObservers()
         powerMonitorController.start()
         applyPowerMonitorState(powerMonitorController.state)
@@ -275,6 +280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         workspaceObservers.removeAll()
         eyeCareController.stop()
+        eyeCareHUDController.dismiss()
         wpsCleanerController.stop()
         powerMonitorController.stop()
         inputSourceGuardController.stop()
@@ -428,22 +434,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(cleanKeyboardItem)
 
         eyeCareToggleItem = NSMenuItem(
-            title: "护眼模式（纯幂次暗部去灰 · F1/F2 调光）",
+            title: "插电防频闪调光（65% 硬件托底）",
             action: #selector(toggleEyeCareBrightness),
             keyEquivalent: ""
         )
         eyeCareToggleItem.target = self
         eyeCareToggleItem.image = menuIcon("eye")
         menu.addItem(eyeCareToggleItem)
-
-        eyeCareCleanLegacyItem = NSMenuItem(
-            title: "清理旧版阶梯预置槽位…",
-            action: #selector(cleanLegacyEyeCarePresets),
-            keyEquivalent: ""
-        )
-        eyeCareCleanLegacyItem.target = self
-        eyeCareCleanLegacyItem.isHidden = true
-        menu.addItem(eyeCareCleanLegacyItem)
 
         menu.addItem(.separator())
 
@@ -781,6 +778,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         latestState = state
         lastLaunchAtLoginState = launchAtLogin
+        eyeCareController.handlePowerSourceChanged(state.snapshot.powerSource)
         updateStatusButton(state)
         updateMenuItems(state, launchAtLogin: launchAtLogin)
     }
@@ -1340,57 +1338,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         wpsCleanerController.cleanNow()
     }
 
-    // MARK: - Eye-Care Zero-Flicker Actions
+    // MARK: - AC Anti-PWM Floor Brightness Actions
 
     @objc private func toggleEyeCareBrightness() {
         let targetEnabled = !eyeCareState.isEnabled
-        if targetEnabled {
-            eyeCareController.setAutoSwitchToAppleDisplay600(true)
-            eyeCareController.setGammaPreset(.purePower22) { [weak self] result in
-                if case .failure(let err) = result {
-                    self?.showAlert(title: "开启护眼模式失败", message: err.localizedDescription)
-                }
-            }
-        } else {
-            eyeCareController.setEnabled(false) { [weak self] result in
-                if case .failure(let err) = result {
-                    self?.showAlert(title: "关闭护眼模式失败", message: err.localizedDescription)
-                }
+        eyeCareController.setEnabled(targetEnabled) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success:
+                break
+            case .failure(.accessibilityPermissionDenied):
+                self.presentAntiPWMAccessibilityAlert()
+            case .failure(let err):
+                self.showAlert(
+                    title: targetEnabled ? "开启插电防频闪调光失败" : "关闭插电防频闪调光失败",
+                    message: err.localizedDescription
+                )
             }
         }
     }
 
-    @objc private func cleanLegacyEyeCarePresets() {
+    private func presentAntiPWMAccessibilityAlert() {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "清理旧版 \(eyeCareState.legacyPresetCount) 个阶梯预置槽位？"
-        alert.informativeText = "将切回原生 Apple Display (P3-600 nits) 并清除此前写入的 \(eyeCareState.legacyPresetCount) 个「LidAwake 护眼」预置（绝不触碰你手动创建的任何自定义预置），让系统设置显示器预置列表恢复清爽。"
+        alert.messageText = "授予「辅助功能」权限以接管插电 F1/F2 调光"
+        alert.informativeText = "插电防频闪调光已开启（硬件托底已生效）。\n\n在「隐私与安全性 → 辅助功能」中勾选 LidAwake 后，插电且鼠标位于内置屏时按 F1/F2 即可在 65% 以下无缝软件降亮、65% 以上纯硬件调光；鼠标移到外接屏照常放行给 BetterDisplay，拔电切电池自动停用监听。"
         alert.alertStyle = .informational
-        alert.addButton(withTitle: "立即清理")
-        alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-
-        eyeCareController.cleanLegacyPresets { [weak self] removed in
-            self?.showAlert(
-                title: "已清理旧版阶梯预置",
-                message: removed > 0
-                    ? "已清除 \(removed) 个旧版「LidAwake 护眼」预置槽位，你的自定义预置完整保留。"
-                    : "当前未检测到旧版「LidAwake 护眼」预置槽位。"
-            )
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "稍后再说")
+        if alert.runModal() == .alertFirstButtonReturn {
+            _ = keyboardCleaningController.isAccessibilityTrusted(prompt: true)
+            LiveKeyboardBlockerBackend.openAccessibilitySettings()
         }
     }
 
     private func applyEyeCareBrightnessState(_ newState: EyeCareBrightnessUIState) {
         eyeCareState = newState
         eyeCareToggleItem.state = newState.isEnabled ? .on : .off
-        eyeCareToggleItem.title = newState.isEnabled
-            ? "护眼模式（纯幂次暗部去灰 · 已开启）"
-            : "护眼模式（纯幂次暗部去灰 · F1/F2 调光）"
-
-        let hasLegacy = newState.legacyPresetCount > 0
-        eyeCareCleanLegacyItem.isHidden = !hasLegacy
-        if hasLegacy {
-            eyeCareCleanLegacyItem.title = "清理旧版 \(newState.legacyPresetCount) 个阶梯预置槽位…"
+        let floorPct = Int(round(newState.hardwareFloor * 100.0))
+        if !newState.isEnabled {
+            eyeCareToggleItem.title = "插电防频闪调光（\(floorPct)% 硬件托底）"
+        } else if !newState.isOnAC {
+            eyeCareToggleItem.title = "插电防频闪调光（电池中 · 纯硬件省电）"
+        } else if newState.needsAccessibilityPermission {
+            eyeCareToggleItem.title = "插电防频闪调光（⚠️ 待授权辅助功能接管 F1/F2）"
+        } else if newState.isSoftwareDimmingActive {
+            let pct = Int(round(newState.virtualBrightness * 100.0))
+            eyeCareToggleItem.title = "插电防频闪调光（\(pct)% · 硬件 \(floorPct)% 托底）"
+        } else {
+            let pct = Int(round(newState.virtualBrightness * 100.0))
+            eyeCareToggleItem.title = "插电防频闪调光（\(pct)% · ≥\(floorPct)% 纯硬件）"
         }
     }
 
@@ -1712,7 +1709,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             • 输入法保护：在密码框或锁屏触发系统强制切到 ABC 且未自动切回时，离开后立即自动恢复原输入法；平时手动切 ABC 绝不干预。
             • 功耗监测：显式开启后在菜单栏以双行小字实时拆解「屏幕 + 屏幕外」功耗，展开菜单展示实时 / 近 1 分钟 / 近 5 分钟均耗、双色 5 分钟折线图、芯片/外设占比与 Top 3 活跃应用；关闭后零后台采样。
             • WPS 后台清理：离开前台满 15 分钟自动优雅退出 WPS 并清光 wpscloudsvr / wpsbackend 等后台云进程（默认保护未保存文档不丢稿）；手动 ⌘Q 退出 WPS 时也会自动一并清光残留后台。
-            • 护眼模式：一键切至低功耗 P3-600 并通过显卡 1D LUT 叠加 sRGB⁻¹(x^2.2) 纯幂次曲线，白底与中灰完全不变暗、仅消除暗部发灰抬黑，直接按原厂 F1/F2 零闪屏调亮度。
+            • 插电防频闪调光：插电时内置屏低于 65% 自动将硬件背光托底在 65% 避开低占空比强 PWM，并用线性光 1D LUT 平滑降亮（≥65% 纯原厂硬件调光，鼠标移至外接屏放行 BetterDisplay）；拔电切电池瞬间无缝还原纯硬件调光保续航。
 
             【安全底线】
             拔电不会中断咖啡因模式；仅在危急过热或电池 ≤ 20% 时才会自动保护休眠。

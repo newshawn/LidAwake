@@ -1,210 +1,215 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
-import ObjectiveC
 
-// MARK: - Eye-Care Zero-Flicker Gamma & SDR-600 Models
+// MARK: - AC Anti-PWM Hardware Floor Configuration & Optical Math
 
-enum EyeCareGammaPreset: String, CaseIterable, Codable, Equatable {
-    case purePower22 = "pure_power_2_2"
-    case soft24 = "gamma_2_4"
-    case cinema26 = "gamma_2_6"
-
-    var targetGamma: Double {
-        switch self {
-        case .purePower22: return 2.2
-        case .soft24: return 2.4
-        case .cinema26: return 2.6
-        }
-    }
-
-    var shortLabel: String {
-        switch self {
-        case .purePower22: return "纯幂次暗部去灰"
-        case .soft24: return "Gamma 2.4"
-        case .cinema26: return "Gamma 2.6"
-        }
-    }
-
-    var menuTitle: String {
-        switch self {
-        case .purePower22: return "纯幂次暗部去灰（不压暗中灰，消除暗部发灰）"
-        case .soft24: return "柔和护眼（Gamma 2.4 · 轻度压暗中灰）"
-        case .cinema26: return "影院护眼（Gamma 2.6 · 深度压暗中灰）"
-        }
-    }
+enum AntiPWMBrightnessConfig {
+    /// Hardware backlight floor on AC power (65% slider ≈ 200-220 nits, ~35% linear hardware duty cycle).
+    static let defaultHardwareFloor: Double = 0.65
+    /// Standard macOS brightness step (1/16 = 6.25%) and fine step with Option+Shift (1/64 = 1.5625%).
+    static let normalStep: Double = 1.0 / 16.0
+    static let fineStep: Double = 1.0 / 64.0
+    /// Minimum virtual slider floor (5%) & minimum linear optical gain (12% ≈ ~25 nits) so screen never turns unreadable.
+    static let minVirtualBrightness: Double = 0.05
+    static let maxVirtualBrightness: Double = 1.0
+    static let minLinearGain: Double = 0.12
+    /// Empirically matched perceptual-to-linear exponent for Apple Silicon Mini-LED brightness slider (47% -> 16.6% linear).
+    static let sliderGammaExponent: Double = 2.38
 }
 
-enum EyeCareGammaMath {
-    static let appleDisplayBaseGamma: Double = 2.2
-    static let driftCheckFraction: Double = 0.10
-
-    /// Standard sRGB OETF (linear light [0, 1] -> sRGB encoded [0, 1]).
-    static func srgbInverse(_ linear: Double) -> Double {
-        let clamped = max(0.0, min(1.0, linear))
-        if clamped <= 0.0031308 {
-            return 12.92 * clamped
+enum AntiPWMLUTMath {
+    /// Standard sRGB EOTF: encoded [0, 1] -> linear light [0, 1].
+    static func srgbToLinear(_ encoded: Double) -> Double {
+        let c = max(0.0, min(1.0, encoded))
+        if c <= 0.04045 {
+            return c / 12.92
         }
-        return 1.055 * pow(clamped, 1.0 / 2.4) - 0.055
+        return pow((c + 0.055) / 1.055, 2.4)
     }
 
-    /// Relative exponent applied on top of Apple Display (P3-600 nits)'s 2.2 native curve.
-    static func relativeExponent(targetGamma: Double, baseGamma: Double = appleDisplayBaseGamma) -> Float {
-        guard baseGamma > 0, targetGamma > 0 else { return 1.0 }
-        return Float(targetGamma / baseGamma)
-    }
-
-    /// Generates a monotonic 1D GPU LUT table of length `capacity` in [0, 1] for a given preset.
-    /// - `.purePower22`: `sRGB⁻¹(x^2.2)` — removes sRGB's milky near-black linear toe while keeping 50%~100% brightness unchanged!
-    /// - `.soft24` / `.cinema26`: pure relative power curve `x^(targetGamma / 2.2)`.
-    static func buildTable(capacity: Int, preset: EyeCareGammaPreset) -> [CGGammaValue] {
-        switch preset {
-        case .purePower22:
-            return buildPurePowerToeTable(capacity: capacity, targetGamma: 2.2)
-        case .soft24, .cinema26:
-            return buildGammaTable(capacity: capacity, exponent: relativeExponent(targetGamma: preset.targetGamma))
+    /// Standard sRGB OETF: linear light [0, 1] -> encoded [0, 1].
+    static func linearToSrgb(_ linear: Double) -> Double {
+        let c = max(0.0, min(1.0, linear))
+        if c <= 0.0031308 {
+            return 12.92 * c
         }
+        return 1.055 * pow(c, 1.0 / 2.4) - 0.055
     }
 
-    /// Exact sRGB -> Pure Power `targetGamma` LUT: `y(x) = sRGB⁻¹(x^targetGamma)`.
-    static func buildPurePowerToeTable(capacity: Int, targetGamma: Double = 2.2) -> [CGGammaValue] {
+    /// Computes exact linear-light attenuation factor `g ∈ [minLinearGain, 1.0]` when `virtualBrightness < floor`.
+    /// At `virtualBrightness >= floor`, returns `1.0` strictly so crossing the 65% boundary is seamless with zero jump.
+    static func linearGain(
+        virtualBrightness: Double,
+        floor: Double = AntiPWMBrightnessConfig.defaultHardwareFloor
+    ) -> Double {
+        let v = max(0.0, min(1.0, virtualBrightness))
+        guard v < floor, floor > 0 else { return 1.0 }
+        let ratio = max(0.0, min(1.0, v / floor))
+        let raw = pow(ratio, AntiPWMBrightnessConfig.sliderGammaExponent)
+        return max(AntiPWMBrightnessConfig.minLinearGain, min(1.0, raw))
+    }
+
+    /// Builds a monotonic 1D GPU LUT scaling linear light by `linearGain`: `y(x) = sRGB⁻¹(g · sRGB(x))`.
+    /// Preserves exact sRGB color & relative contrast without hue shift or shadow washout.
+    static func buildDimmingTable(capacity: Int, linearGain: Double) -> [CGGammaValue] {
         let count = max(2, capacity)
-        let gamma = max(1.0, min(3.5, targetGamma))
+        let g = max(AntiPWMBrightnessConfig.minLinearGain, min(1.0, linearGain))
         var table = [CGGammaValue](repeating: 0, count: count)
         let denom = Double(count - 1)
+        if g >= 0.9999 {
+            for i in 0..<count {
+                table[i] = CGGammaValue(Double(i) / denom)
+            }
+            table[0] = 0.0
+            table[count - 1] = 1.0
+            return table
+        }
         for i in 0..<count {
             let x = Double(i) / denom
-            let linear = pow(x, gamma)
-            table[i] = CGGammaValue(max(0.0, min(1.0, srgbInverse(linear))))
+            let scaledLinear = g * srgbToLinear(x)
+            table[i] = CGGammaValue(max(0.0, min(1.0, linearToSrgb(scaledLinear))))
         }
         table[0] = 0.0
-        table[count - 1] = 1.0
-        return table
-    }
-
-    /// Generates a monotonic 1D GPU LUT table of length `capacity` in [0, 1].
-    static func buildGammaTable(capacity: Int, exponent: Float) -> [CGGammaValue] {
-        let count = max(2, capacity)
-        let expVal = max(0.2, min(4.0, exponent))
-        var table = [CGGammaValue](repeating: 0, count: count)
-        let denom = Float(count - 1)
-        for i in 0..<count {
-            let x = Float(i) / denom
-            table[i] = (expVal == 1.0) ? x : powf(x, expVal)
-        }
-        table[0] = 0.0
-        table[count - 1] = 1.0
         return table
     }
 
     static func buildIdentityTable(capacity: Int) -> [CGGammaValue] {
-        buildGammaTable(capacity: capacity, exponent: 1.0)
+        buildDimmingTable(capacity: capacity, linearGain: 1.0)
     }
 
-    static func expectedCheckValue(preset: EyeCareGammaPreset, fraction: Double = driftCheckFraction) -> Float {
-        let x = max(0.0, min(1.0, fraction))
-        switch preset {
-        case .purePower22:
-            return Float(srgbInverse(pow(x, 2.2)))
-        case .soft24, .cinema26:
-            return powf(Float(x), relativeExponent(targetGamma: preset.targetGamma))
+    /// Expected white-endpoint value (`table[last]`) for drift verification.
+    static func expectedWhiteOutput(linearGain: Double) -> Float {
+        let g = max(AntiPWMBrightnessConfig.minLinearGain, min(1.0, linearGain))
+        if g >= 0.9999 { return 1.0 }
+        return Float(linearToSrgb(g))
+    }
+}
+
+// MARK: - Media Key Filter (Pure & Testable)
+
+struct BrightnessKeyEvent: Equatable {
+    enum Direction: Equatable {
+        case up
+        case down
+    }
+    var direction: Direction
+    var isFineStep: Bool
+
+    var delta: Double {
+        let step = isFineStep ? AntiPWMBrightnessConfig.fineStep : AntiPWMBrightnessConfig.normalStep
+        return direction == .up ? step : -step
+    }
+}
+
+enum BrightnessMediaKeyParser {
+    // IOKit/hidsystem/ev_keymap.h constants
+    static let nxKeyTypeBrightnessUp: Int = 2
+    static let nxKeyTypeBrightnessDown: Int = 3
+    static let nxKeyStateDown: Int = 0x0A
+    static let systemDefinedSubtypeAuxControlButtons: Int16 = 8
+
+    static func parse(subtype: Int16, data1: Int, modifierFlags: NSEvent.ModifierFlags) -> BrightnessKeyEvent? {
+        guard subtype == systemDefinedSubtypeAuxControlButtons else { return nil }
+        let keyCode = (data1 & 0xFFFF0000) >> 16
+        let keyFlags = data1 & 0x0000FFFF
+        let keyState = (keyFlags & 0xFF00) >> 8
+        guard keyState == nxKeyStateDown else { return nil }
+
+        let isFine = modifierFlags.contains(.option) && modifierFlags.contains(.shift)
+        if keyCode == nxKeyTypeBrightnessUp {
+            return BrightnessKeyEvent(direction: .up, isFineStep: isFine)
         }
+        if keyCode == nxKeyTypeBrightnessDown {
+            return BrightnessKeyEvent(direction: .down, isFineStep: isFine)
+        }
+        return nil
     }
 }
 
-enum EyeCareLegacyConfig {
-    static let legacyPresetNamePrefix = "LidAwake 护眼 (P3-D65) · "
-    static let appleDisplay600Name = "Apple Display (P3-600 nits)"
-    static let appleDisplay600FallbackIndex: UInt32 = 1
-
-    static func isLegacyLidAwakePresetName(_ name: String) -> Bool {
-        name.hasPrefix(legacyPresetNamePrefix)
-    }
-}
+// MARK: - Preferences & UI State
 
 struct EyeCareBrightnessPreferences: Codable, Equatable {
     var isEnabled: Bool = false
-    var gammaPreset: EyeCareGammaPreset = .purePower22
-    var autoSwitchToAppleDisplay600: Bool = true
+    var hardwareFloor: Double = AntiPWMBrightnessConfig.defaultHardwareFloor
 }
 
 enum EyeCareBrightnessError: LocalizedError, Equatable {
     case builtInDisplayUnavailable
-    case gammaTableApplyFailed
-    case presetSwitchFailed(String)
+    case accessibilityPermissionDenied
+    case brightnessControlFailed
 
     var errorDescription: String? {
         switch self {
         case .builtInDisplayUnavailable:
             return "未检测到内置显示屏。"
-        case .gammaTableApplyFailed:
-            return "写入内置屏显卡 Gamma 1D LUT 失败。"
-        case .presetSwitchFailed(let detail):
-            return "切换内置屏预置失败：\(detail)"
+        case .accessibilityPermissionDenied:
+            return "缺少「辅助功能」权限，无法在插电时接管内置屏 F1/F2 实现 65% 托底调光。"
+        case .brightnessControlFailed:
+            return "无法调节内置屏亮度或显卡查色表。"
         }
     }
 }
 
 struct EyeCareBrightnessUIState: Equatable {
     var isEnabled: Bool = false
-    var gammaPreset: EyeCareGammaPreset = .purePower22
-    var autoSwitchToAppleDisplay600: Bool = true
-    var activePresetIndex: Int32 = -1
-    var activePresetName: String? = nil
-    var isOnAppleDisplay600: Bool = false
-    var isGammaLUTApplied: Bool = false
-    var legacyPresetCount: Int = 0
-    var lastStatusMessage: String? = nil
+    var hardwareFloor: Double = AntiPWMBrightnessConfig.defaultHardwareFloor
+    var powerSource: PowerSourceKind = .unknown
+    var virtualBrightness: Double = 0.5
+    var hardwareBrightness: Double = 0.5
+    var linearGain: Double = 1.0
+    var isSoftwareDimmingActive: Bool = false
+    var isKeyTapActive: Bool = false
+    var needsAccessibilityPermission: Bool = false
+
+    var isOnAC: Bool { powerSource == .ac }
+}
+
+struct AntiPWMHUDPayload: Equatable {
+    var virtualBrightness: Double
+    var hardwareBrightness: Double
+    var hardwareFloor: Double
+    var isSoftwareDimmingActive: Bool
 }
 
 // MARK: - Display Backend Protocol
 
-struct RawDisplayPresetInfo: Equatable {
-    var index: UInt32
-    var name: String
-    var isValid: Bool
-    var isWritable: Bool
-}
-
 protocol EyeCareDisplayBackend: AnyObject {
     func builtInDisplayID() -> CGDirectDisplayID?
-    func listPresets(displayID: CGDirectDisplayID) -> [RawDisplayPresetInfo]
-    func activePresetIndex(displayID: CGDirectDisplayID) -> Int32
-    func activatePreset(displayID: CGDirectDisplayID, index: UInt32) -> Bool
-    func invalidatePreset(displayID: CGDirectDisplayID, index: UInt32) -> Bool
+    func readHardwareBrightness(displayID: CGDirectDisplayID) -> Double?
+    func setHardwareBrightness(displayID: CGDirectDisplayID, value: Double) -> Bool
     func gammaTableCapacity(displayID: CGDirectDisplayID) -> Int
     func applyGammaTable(displayID: CGDirectDisplayID, table: [CGGammaValue]) -> Bool
-    func readGammaSample(displayID: CGDirectDisplayID, fraction: Double) -> Float?
+    func readGammaWhiteEndpoint(displayID: CGDirectDisplayID) -> Float?
+    func isMouseOnDisplay(_ displayID: CGDirectDisplayID) -> Bool
+    func isAccessibilityTrusted(prompt: Bool) -> Bool
+    func startBrightnessKeyTap(handler: @escaping (BrightnessKeyEvent) -> Bool) -> Bool
+    func stopBrightnessKeyTap()
     func startObservingDisplayReconfiguration(_ handler: @escaping () -> Void)
     func stopObservingDisplayReconfiguration()
 }
 
-// MARK: - Live CoreGraphics / CoreDisplay / MonitorPanel Backend
+// MARK: - Live DisplayServices / CoreGraphics Backend
 
 final class LiveEyeCareDisplayBackend: EyeCareDisplayBackend {
-    private typealias GetPresetCountFn = @convention(c) (CGDirectDisplayID) -> UInt32
-    private typealias GetActivePresetFn = @convention(c) (CGDirectDisplayID) -> Int32
-    private typealias SetActivePresetFn = @convention(c) (CGDirectDisplayID, UInt32) -> Int32
-    private typealias IsPresetValidFn = @convention(c) (CGDirectDisplayID, UInt32) -> Bool
-    private typealias IsPresetWritableFn = @convention(c) (CGDirectDisplayID, UInt32) -> Bool
-    private typealias CopyPresetDataFn = @convention(c) (CGDirectDisplayID, UInt32) -> Unmanaged<CFDictionary>?
-    private typealias MakeInvalidIMP = @convention(c) (AnyObject, Selector) -> Void
+    private typealias GetBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+    private typealias SetBrightnessFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
 
-    private let cdHandle: UnsafeMutableRawPointer?
-    private let mpHandle: UnsafeMutableRawPointer?
-    private let getPresetCountFn: GetPresetCountFn?
-    private let getActivePresetFn: GetActivePresetFn?
-    private let setActivePresetFn: SetActivePresetFn?
-    private let isPresetValidFn: IsPresetValidFn?
-    private let isPresetWritableFn: IsPresetWritableFn?
-    private let copyPresetDataFn: CopyPresetDataFn?
+    private let dsHandle: UnsafeMutableRawPointer?
+    private let getBrightnessFn: GetBrightnessFn?
+    private let setBrightnessFn: SetBrightnessFn?
+
+    private let tapLock = NSLock()
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var keyHandler: ((BrightnessKeyEvent) -> Bool)?
 
     private let observerLock = NSLock()
     private var reconfigHandler: (() -> Void)?
     private var isReconfigRegistered = false
 
     private static let reconfigCallback: CGDisplayReconfigurationCallBack = { _, flags, userInfo in
-        // Trigger only after reconfiguration completes (not on beginConfigurationFlag)
         guard !flags.contains(.beginConfigurationFlag), let userInfo else { return }
         let backend = Unmanaged<LiveEyeCareDisplayBackend>.fromOpaque(userInfo).takeUnretainedValue()
         backend.observerLock.lock()
@@ -214,22 +219,17 @@ final class LiveEyeCareDisplayBackend: EyeCareDisplayBackend {
     }
 
     init() {
-        cdHandle = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_NOW)
-        mpHandle = dlopen("/System/Library/PrivateFrameworks/MonitorPanel.framework/MonitorPanel", RTLD_NOW)
-
+        dsHandle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_NOW)
         func sym<T>(_ handle: UnsafeMutableRawPointer?, _ name: String) -> T? {
             guard let h = handle, let p = dlsym(h, name) else { return nil }
             return unsafeBitCast(p, to: T.self)
         }
-        getPresetCountFn = sym(cdHandle, "CoreDisplay_Display_GetPresetCount")
-        getActivePresetFn = sym(cdHandle, "CoreDisplay_Display_GetActivePresetIndex")
-        setActivePresetFn = sym(cdHandle, "CoreDisplay_Display_SetActivePresetIndex")
-        isPresetValidFn = sym(cdHandle, "CoreDisplay_Display_IsPresetValid")
-        isPresetWritableFn = sym(cdHandle, "CoreDisplay_Display_IsPresetWritable")
-        copyPresetDataFn = sym(cdHandle, "CoreDisplay_Display_CopyPresetData")
+        getBrightnessFn = sym(dsHandle, "DisplayServicesGetBrightness")
+        setBrightnessFn = sym(dsHandle, "DisplayServicesSetBrightness")
     }
 
     deinit {
+        stopBrightnessKeyTap()
         stopObservingDisplayReconfiguration()
     }
 
@@ -238,77 +238,24 @@ final class LiveEyeCareDisplayBackend: EyeCareDisplayBackend {
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(16, &displayIDs, &count) == .success else { return nil }
         for i in 0..<Int(count) {
-            let did = displayIDs[i]
-            if CGDisplayIsBuiltin(did) != 0 {
-                return did
+            if CGDisplayIsBuiltin(displayIDs[i]) != 0 {
+                return displayIDs[i]
             }
         }
         return nil
     }
 
-    func listPresets(displayID: CGDirectDisplayID) -> [RawDisplayPresetInfo] {
-        guard let getCount = getPresetCountFn,
-              let isValid = isPresetValidFn,
-              let isWritable = isPresetWritableFn else {
-            return []
-        }
-        let total = getCount(displayID)
-        var result: [RawDisplayPresetInfo] = []
-        result.reserveCapacity(Int(total))
-        for idx in 0..<total {
-            let valid = isValid(displayID, idx)
-            let writable = isWritable(displayID, idx)
-            var name = "Preset #\(idx)"
-            if valid, let dict = copyPresetDataFn?(displayID, idx)?.takeRetainedValue() as? [String: Any],
-               let n = dict["PresetName"] as? String, !n.isEmpty {
-                name = n
-            }
-            result.append(RawDisplayPresetInfo(index: idx, name: name, isValid: valid, isWritable: writable))
-        }
-        return result
+    func readHardwareBrightness(displayID: CGDirectDisplayID) -> Double? {
+        guard let fn = getBrightnessFn else { return nil }
+        var val: Float = 0
+        guard fn(displayID, &val) == 0 else { return nil }
+        return max(0.0, min(1.0, Double(val)))
     }
 
-    func activePresetIndex(displayID: CGDirectDisplayID) -> Int32 {
-        getActivePresetFn?(displayID) ?? -1
-    }
-
-    func activatePreset(displayID: CGDirectDisplayID, index: UInt32) -> Bool {
-        guard let setActive = setActivePresetFn else { return false }
-        let ret = setActive(displayID, index)
-        if ret != 0 {
-            DistributedNotificationCenter.default().postNotificationName(
-                NSNotification.Name("com.apple.ControlCenter.DisplayChanged"),
-                object: nil,
-                userInfo: nil,
-                deliverImmediately: true
-            )
-            return true
-        }
-        return false
-    }
-
-    private func mpPresetObject(displayID: CGDirectDisplayID, index: UInt32) -> AnyObject? {
-        guard let mgrCls = NSClassFromString("MPDisplayMgr") as? NSObject.Type else { return nil }
-        let mgr = mgrCls.init()
-        guard let displays = mgr.value(forKey: "displays") as? [NSObject] else { return nil }
-        for d in displays {
-            guard let didNum = d.value(forKey: "displayID") as? NSNumber,
-                  didNum.uint32Value == displayID else { continue }
-            if let presets = d.value(forKey: "presets") as? [AnyObject],
-               Int(index) < presets.count {
-                return presets[Int(index)]
-            }
-        }
-        return nil
-    }
-
-    func invalidatePreset(displayID: CGDirectDisplayID, index: UInt32) -> Bool {
-        guard let slotObj = mpPresetObject(displayID: displayID, index: index) else { return false }
-        let sel = NSSelectorFromString("makeInvalid")
-        guard let method = class_getInstanceMethod(object_getClass(slotObj), sel) else { return false }
-        let imp = unsafeBitCast(method_getImplementation(method), to: MakeInvalidIMP.self)
-        imp(slotObj, sel)
-        return !(isPresetValidFn?(displayID, index) ?? true)
+    func setHardwareBrightness(displayID: CGDirectDisplayID, value: Double) -> Bool {
+        guard let fn = setBrightnessFn else { return false }
+        let clamped = Float(max(0.0, min(1.0, value)))
+        return fn(displayID, clamped) == 0
     }
 
     func gammaTableCapacity(displayID: CGDirectDisplayID) -> Int {
@@ -318,11 +265,10 @@ final class LiveEyeCareDisplayBackend: EyeCareDisplayBackend {
 
     func applyGammaTable(displayID: CGDirectDisplayID, table: [CGGammaValue]) -> Bool {
         guard table.count >= 2 else { return false }
-        let err = CGSetDisplayTransferByTable(displayID, UInt32(table.count), table, table, table)
-        return err == .success
+        return CGSetDisplayTransferByTable(displayID, UInt32(table.count), table, table, table) == .success
     }
 
-    func readGammaSample(displayID: CGDirectDisplayID, fraction: Double) -> Float? {
+    func readGammaWhiteEndpoint(displayID: CGDirectDisplayID) -> Float? {
         let cap = gammaTableCapacity(displayID: displayID)
         var r = [CGGammaValue](repeating: 0, count: cap)
         var g = [CGGammaValue](repeating: 0, count: cap)
@@ -332,9 +278,99 @@ final class LiveEyeCareDisplayBackend: EyeCareDisplayBackend {
               count >= 2 else {
             return nil
         }
-        let clamped = max(0.0, min(1.0, fraction))
-        let idx = min(Int(count) - 1, Int(round(clamped * Double(count - 1))))
-        return r[idx]
+        return r[Int(count) - 1]
+    }
+
+    func isMouseOnDisplay(_ displayID: CGDirectDisplayID) -> Bool {
+        guard let event = CGEvent(source: nil) else { return true }
+        return CGDisplayBounds(displayID).contains(event.location)
+    }
+
+    func isAccessibilityTrusted(prompt: Bool) -> Bool {
+        if prompt {
+            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            return AXIsProcessTrustedWithOptions(opts)
+        }
+        return AXIsProcessTrusted()
+    }
+
+    func startBrightnessKeyTap(handler: @escaping (BrightnessKeyEvent) -> Bool) -> Bool {
+        stopBrightnessKeyTap()
+        guard isAccessibilityTrusted(prompt: false) else { return false }
+
+        let mask: CGEventMask = (1 << 14) // NX_SYSDEFINED
+        let userInfo = Unmanaged.passUnretained(self).toOpaque()
+
+        let callback: CGEventTapCallBack = { _, type, event, refcon in
+            guard let refcon else { return Unmanaged.passUnretained(event) }
+            let instance = Unmanaged<LiveEyeCareDisplayBackend>.fromOpaque(refcon).takeUnretainedValue()
+
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                instance.tapLock.lock()
+                let tap = instance.eventTap
+                instance.tapLock.unlock()
+                if let tap {
+                    CGEvent.tapEnable(tap: tap, enable: true)
+                }
+                return Unmanaged.passUnretained(event)
+            }
+
+            if type.rawValue == 14, let nsEvent = NSEvent(cgEvent: event) {
+                if let parsed = BrightnessMediaKeyParser.parse(
+                    subtype: nsEvent.subtype.rawValue,
+                    data1: nsEvent.data1,
+                    modifierFlags: nsEvent.modifierFlags
+                ) {
+                    instance.tapLock.lock()
+                    let cb = instance.keyHandler
+                    instance.tapLock.unlock()
+                    if cb?(parsed) == true {
+                        return nil
+                    }
+                }
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: userInfo
+        ) else {
+            return false
+        }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        tapLock.lock()
+        keyHandler = handler
+        eventTap = tap
+        runLoopSource = source
+        tapLock.unlock()
+
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        return true
+    }
+
+    func stopBrightnessKeyTap() {
+        tapLock.lock()
+        let source = runLoopSource
+        let tap = eventTap
+        runLoopSource = nil
+        eventTap = nil
+        keyHandler = nil
+        tapLock.unlock()
+
+        if let source {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+        }
     }
 
     func startObservingDisplayReconfiguration(_ handler: @escaping () -> Void) {
@@ -377,7 +413,7 @@ protocol EyeCarePreferencesStore {
 
 final class UserDefaultsEyeCareStore: EyeCarePreferencesStore {
     private let defaults: UserDefaults
-    private let key = "lidawake.eyeCareGamma.preferences.v2"
+    private let key = "lidawake.antiPWMFloor.preferences.v1"
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -395,46 +431,52 @@ final class UserDefaultsEyeCareStore: EyeCarePreferencesStore {
     }
 }
 
-// MARK: - Zero-Flicker Eye-Care Controller
+// MARK: - AC 65% Anti-PWM Floor Controller
 
 final class EyeCareBrightnessController {
-    private let queue = DispatchQueue(label: "com.local.lidawake.eyecare", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.local.lidawake.antipwm", qos: .userInitiated)
     private let backend: EyeCareDisplayBackend
     private let store: EyeCarePreferencesStore
-    private let settleDelays: [TimeInterval]
     private let deliverOnMainQueue: Bool
 
     // Protected by `queue`:
     private var preferences: EyeCareBrightnessPreferences
-    private var activePresetIndex: Int32 = -1
-    private var activePresetName: String?
-    private var isOnAppleDisplay600 = false
-    private var isGammaLUTApplied = false
-    private var legacyPresetCount = 0
-    private var lastStatusMessage: String?
-    private var settleWorkItems: [DispatchWorkItem] = []
+    private var powerSource: PowerSourceKind = .unknown
+    private var virtualBrightness: Double = 0.5
+    private var hardwareBrightness: Double = 0.5
+    private var linearGain: Double = 1.0
+    private var isSoftwareDimmingActive = false
+    private var isKeyTapActive = false
+    private var needsAccessibility = false
     private var isStopped = false
+
+    // Fast lock-protected snapshot for synchronous Main-RunLoop CGEventTap callback
+    private let tapLock = NSLock()
+    private var tapActiveForAC = false
+    private var tapDisplayID: CGDirectDisplayID?
+    private var tapFloor: Double = AntiPWMBrightnessConfig.defaultHardwareFloor
+    private var tapVirtualBrightness: Double = 0.5
+    private var tapWasSoftwareDimming = false
+    private var tapInFlightCount = 0
 
     private let stateLock = NSLock()
     private var cachedState = EyeCareBrightnessUIState()
 
     var onStateChanged: ((EyeCareBrightnessUIState) -> Void)?
+    var onHUDFeedback: ((AntiPWMHUDPayload) -> Void)?
 
     init(
         backend: EyeCareDisplayBackend = LiveEyeCareDisplayBackend(),
         store: EyeCarePreferencesStore = UserDefaultsEyeCareStore(),
-        settleDelays: [TimeInterval] = [0.85, 1.8],
+        initialPowerSource: PowerSourceKind = HardwarePowerReader.readPowerSourceInfo().source,
         deliverOnMainQueue: Bool = true
     ) {
         self.backend = backend
         self.store = store
-        self.settleDelays = settleDelays
+        self.powerSource = initialPowerSource
         self.deliverOnMainQueue = deliverOnMainQueue
         var loaded = store.load() ?? EyeCareBrightnessPreferences()
-        if loaded.gammaPreset != .purePower22 {
-            loaded.gammaPreset = .purePower22
-            store.save(loaded)
-        }
+        loaded.hardwareFloor = max(0.30, min(0.90, loaded.hardwareFloor))
         self.preferences = loaded
     }
 
@@ -454,7 +496,12 @@ final class EyeCareBrightnessController {
             self.backend.startObservingDisplayReconfiguration { [weak self] in
                 self?.handleDisplayReconfigured()
             }
-            self.reconcileOnQueue(allowPresetSwitch: false)
+            if let did = self.backend.builtInDisplayID(),
+               let hw = self.backend.readHardwareBrightness(displayID: did) {
+                self.virtualBrightness = hw
+                self.hardwareBrightness = hw
+            }
+            self.reconcileModeOnQueue(triggerTapCheck: true)
         }
     }
 
@@ -462,29 +509,29 @@ final class EyeCareBrightnessController {
         queue.sync {
             guard !isStopped else { return }
             isStopped = true
-            cancelSettleWorkOnQueue()
             backend.stopObservingDisplayReconfiguration()
-            if isGammaLUTApplied, let did = backend.builtInDisplayID() {
-                let identity = EyeCareGammaMath.buildIdentityTable(capacity: backend.gammaTableCapacity(displayID: did))
-                _ = backend.applyGammaTable(displayID: did, table: identity)
-                isGammaLUTApplied = false
-            }
+            stopKeyTapOnQueue()
+            restorePureHardwareOnQueue()
         }
     }
 
     func refresh() {
         queue.async { [weak self] in
-            self?.reconcileOnQueue(allowPresetSwitch: false)
+            self?.reconcileModeOnQueue(triggerTapCheck: true)
         }
     }
 
     func handleSystemOrScreenWake() {
         queue.async { [weak self] in
             guard let self, !self.isStopped else { return }
-            self.reconcileOnQueue(allowPresetSwitch: false)
-            if self.preferences.isEnabled {
-                self.scheduleSettleReapplyOnQueue()
-            }
+            self.reconcileModeOnQueue(triggerTapCheck: true)
+        }
+    }
+
+    func handlePowerSourceChanged(_ newSource: PowerSourceKind) {
+        queue.async { [weak self] in
+            guard let self, !self.isStopped else { return }
+            self.applyPowerSourceChangeOnQueue(newSource)
         }
     }
 
@@ -503,54 +550,6 @@ final class EyeCareBrightnessController {
         }
     }
 
-    func setGammaPreset(_ preset: EyeCareGammaPreset, completion: ((Result<Void, EyeCareBrightnessError>) -> Void)? = nil) {
-        queue.async { [weak self] in
-            guard let self, !self.isStopped else { return }
-            self.preferences.gammaPreset = preset
-            self.store.save(self.preferences)
-            let result: Result<Void, EyeCareBrightnessError>
-            if self.preferences.isEnabled {
-                result = self.applyCurrentGammaOnQueue()
-            } else {
-                // Selecting a Gamma preset while OFF turns Eye-Care mode ON directly
-                result = self.setEnabledOnQueue(true)
-            }
-            self.emitStateOnQueue()
-            if let completion {
-                if self.deliverOnMainQueue {
-                    DispatchQueue.main.async { completion(result) }
-                } else {
-                    completion(result)
-                }
-            }
-        }
-    }
-
-    func setAutoSwitchToAppleDisplay600(_ enabled: Bool) {
-        queue.async { [weak self] in
-            guard let self, !self.isStopped else { return }
-            self.preferences.autoSwitchToAppleDisplay600 = enabled
-            self.store.save(self.preferences)
-            self.emitStateOnQueue()
-        }
-    }
-
-    /// Cleanly removes all legacy 36-step `LidAwake 护眼 (P3-D65) · ...` preset slots without touching user's manual presets.
-    func cleanLegacyPresets(completion: ((Int) -> Void)? = nil) {
-        queue.async { [weak self] in
-            guard let self, !self.isStopped else { return }
-            let removed = self.cleanLegacyPresetsOnQueue()
-            self.emitStateOnQueue()
-            if let completion {
-                if self.deliverOnMainQueue {
-                    DispatchQueue.main.async { completion(removed) }
-                } else {
-                    completion(removed)
-                }
-            }
-        }
-    }
-
     // MARK: - Synchronous Testing Helpers
 
     func performSyncForTesting(_ block: (EyeCareBrightnessController) -> Void) {
@@ -558,56 +557,29 @@ final class EyeCareBrightnessController {
     }
 
     func setEnabledSyncForTesting(_ enabled: Bool) -> Result<Void, EyeCareBrightnessError> {
-        let r = setEnabledOnQueue(enabled)
+        let res = setEnabledOnQueue(enabled)
         emitStateOnQueue()
-        return r
+        return res
     }
 
-    func setGammaPresetSyncForTesting(_ preset: EyeCareGammaPreset) -> Result<Void, EyeCareBrightnessError> {
-        preferences.gammaPreset = preset
-        store.save(preferences)
-        let r = preferences.isEnabled ? applyCurrentGammaOnQueue() : setEnabledOnQueue(true)
-        emitStateOnQueue()
-        return r
+    func handlePowerSourceChangedSyncForTesting(_ newSource: PowerSourceKind) {
+        applyPowerSourceChangeOnQueue(newSource)
     }
 
-    func cleanLegacyPresetsSyncForTesting() -> Int {
-        let r = cleanLegacyPresetsOnQueue()
-        emitStateOnQueue()
-        return r
+    func handleKeyEventSyncForTesting(_ event: BrightnessKeyEvent) -> Bool {
+        handleBrightnessKeyFromTap(event)
     }
 
     func refreshSyncForTesting() {
-        reconcileOnQueue(allowPresetSwitch: false)
+        reconcileModeOnQueue(triggerTapCheck: true)
     }
 
-    // MARK: - Queue Implementation
+    // MARK: - Internal Queue Logic
 
     private func handleDisplayReconfigured() {
         queue.async { [weak self] in
-            guard let self, !self.isStopped else { return }
-            self.reconcileOnQueue(allowPresetSwitch: false)
-            if self.preferences.isEnabled {
-                self.scheduleSettleReapplyOnQueue()
-            }
+            self?.reconcileModeOnQueue(triggerTapCheck: true)
         }
-    }
-
-    private func inspectPresetsOnQueue(displayID: CGDirectDisplayID) -> (apple600Idx: UInt32?, legacySlots: [RawDisplayPresetInfo], activeName: String?) {
-        let all = backend.listPresets(displayID: displayID)
-        let activeIdx = backend.activePresetIndex(displayID: displayID)
-        activePresetIndex = activeIdx
-
-        let apple600 = all.first(where: { $0.isValid && !$0.isWritable && $0.name == EyeCareLegacyConfig.appleDisplay600Name })
-            ?? all.first(where: { $0.isValid && !$0.isWritable && $0.index == EyeCareLegacyConfig.appleDisplay600FallbackIndex })
-
-        let legacy = all.filter { $0.isValid && $0.isWritable && EyeCareLegacyConfig.isLegacyLidAwakePresetName($0.name) }
-        legacyPresetCount = legacy.count
-
-        let activeInfo = all.first(where: { Int32($0.index) == activeIdx && $0.isValid })
-        activePresetName = activeInfo?.name
-        isOnAppleDisplay600 = (apple600 != nil && Int32(apple600!.index) == activeIdx)
-        return (apple600?.index, legacy, activeInfo?.name)
     }
 
     private func setEnabledOnQueue(_ enabled: Bool) -> Result<Void, EyeCareBrightnessError> {
@@ -616,148 +588,279 @@ final class EyeCareBrightnessController {
         }
 
         if !enabled {
-            cancelSettleWorkOnQueue()
             preferences.isEnabled = false
             store.save(preferences)
-            let identity = EyeCareGammaMath.buildIdentityTable(capacity: backend.gammaTableCapacity(displayID: did))
-            _ = backend.applyGammaTable(displayID: did, table: identity)
-            isGammaLUTApplied = false
-            _ = inspectPresetsOnQueue(displayID: did)
-            lastStatusMessage = "已关闭护眼 Gamma 补偿，恢复原生 2.2 曲线"
+            stopKeyTapOnQueue()
+            restorePureHardwareOnQueue()
             return .success(())
         }
 
-        let info = inspectPresetsOnQueue(displayID: did)
-        var switchedPreset = false
-        if preferences.autoSwitchToAppleDisplay600,
-           let targetIdx = info.apple600Idx,
-           Int32(targetIdx) != activePresetIndex {
-            guard backend.activatePreset(displayID: did, index: targetIdx) else {
-                return .failure(.presetSwitchFailed("无法切至 Apple Display (P3-600 nits)"))
-            }
-            switchedPreset = true
-            _ = inspectPresetsOnQueue(displayID: did)
+        // Sync starting brightness from live hardware before engaging floor
+        if let hw = backend.readHardwareBrightness(displayID: did) {
+            virtualBrightness = hw
+            hardwareBrightness = hw
         }
-
         preferences.isEnabled = true
         store.save(preferences)
 
-        let applyRes = applyCurrentGammaOnQueue()
-        if switchedPreset {
-            // CoreDisplay reloads ColorSync VCGT asynchronously ~0.5-1.2s after preset switch; re-apply once settled
-            scheduleSettleReapplyOnQueue()
-        }
-        return applyRes
-    }
+        reconcileModeOnQueue(triggerTapCheck: true)
 
-    private func applyCurrentGammaOnQueue() -> Result<Void, EyeCareBrightnessError> {
-        guard let did = backend.builtInDisplayID() else {
-            return .failure(.builtInDisplayUnavailable)
+        if powerSource == .ac && needsAccessibility {
+            return .failure(.accessibilityPermissionDenied)
         }
-        let cap = backend.gammaTableCapacity(displayID: did)
-        let table = EyeCareGammaMath.buildTable(capacity: cap, preset: preferences.gammaPreset)
-        guard backend.applyGammaTable(displayID: did, table: table) else {
-            isGammaLUTApplied = false
-            return .failure(.gammaTableApplyFailed)
-        }
-        isGammaLUTApplied = true
-        lastStatusMessage = "已启用零闪屏护眼（\(preferences.gammaPreset.shortLabel) · 原生 F1/F2 硬件调光）"
         return .success(())
     }
 
-    private func reconcileOnQueue(allowPresetSwitch: Bool) {
+    private func applyPowerSourceChangeOnQueue(_ newSource: PowerSourceKind) {
+        let previous = powerSource
+        powerSource = newSource
+        guard previous != newSource else { return }
+
+        if newSource == .ac {
+            // Battery -> AC: read current pure-hardware brightness as starting virtual target before raising to floor
+            if preferences.isEnabled,
+               !isSoftwareDimmingActive,
+               let did = backend.builtInDisplayID(),
+               let hw = backend.readHardwareBrightness(displayID: did) {
+                virtualBrightness = hw
+                hardwareBrightness = hw
+            }
+            reconcileModeOnQueue(triggerTapCheck: true)
+        } else {
+            // AC -> Battery (or non-AC): seamlessly drop back to pure hardware at `virtualBrightness` and stop tap
+            stopKeyTapOnQueue()
+            restorePureHardwareOnQueue()
+            emitStateOnQueue()
+        }
+    }
+
+    private func reconcileModeOnQueue(triggerTapCheck: Bool) {
         guard !isStopped else { return }
         guard let did = backend.builtInDisplayID() else {
-            activePresetIndex = -1
-            activePresetName = nil
-            isOnAppleDisplay600 = false
-            isGammaLUTApplied = false
-            legacyPresetCount = 0
+            stopKeyTapOnQueue()
+            isSoftwareDimmingActive = false
+            linearGain = 1.0
             emitStateOnQueue()
             return
         }
 
-        let info = inspectPresetsOnQueue(displayID: did)
-        if preferences.isEnabled {
-            if allowPresetSwitch && preferences.autoSwitchToAppleDisplay600,
-               let targetIdx = info.apple600Idx,
-               Int32(targetIdx) != activePresetIndex {
-                _ = backend.activatePreset(displayID: did, index: targetIdx)
-                _ = inspectPresetsOnQueue(displayID: did)
+        guard preferences.isEnabled && powerSource == .ac else {
+            stopKeyTapOnQueue()
+            if isSoftwareDimmingActive {
+                restorePureHardwareOnQueue()
+            } else if let hw = backend.readHardwareBrightness(displayID: did) {
+                virtualBrightness = hw
+                hardwareBrightness = hw
             }
-            // Check 10% shadow sample (distinguishes purePower22 ~0.073 from identity ~0.100 without touching 50% mid-grey)
-            let expectedSample = EyeCareGammaMath.expectedCheckValue(preset: preferences.gammaPreset)
-            let currentSample = backend.readGammaSample(displayID: did, fraction: EyeCareGammaMath.driftCheckFraction)
-            if currentSample == nil || abs(currentSample! - expectedSample) > 0.008 {
-                _ = applyCurrentGammaOnQueue()
-            } else {
-                isGammaLUTApplied = true
-            }
-        } else {
-            isGammaLUTApplied = false
+            syncTapSnapshotOnQueue(displayID: did)
+            emitStateOnQueue()
+            return
         }
+
+        // Active on AC: reconcile any manual slider drag in Control Center / System Settings
+        if let liveHW = backend.readHardwareBrightness(displayID: did) {
+            if !isSoftwareDimmingActive {
+                virtualBrightness = liveHW
+            } else if abs(liveHW - preferences.hardwareFloor) > 0.02 {
+                // User manually dragged brightness slider in Control Center while pinned -> adopt their new target
+                virtualBrightness = liveHW
+            }
+        }
+
+        applyVirtualBrightnessOnQueue(displayID: did, target: virtualBrightness)
+
+        if triggerTapCheck {
+            reconcileKeyTapOnQueue(displayID: did)
+        }
+        syncTapSnapshotOnQueue(displayID: did)
         emitStateOnQueue()
     }
 
-    private func cleanLegacyPresetsOnQueue() -> Int {
-        guard let did = backend.builtInDisplayID() else { return 0 }
-        let info = inspectPresetsOnQueue(displayID: did)
-        guard !info.legacySlots.isEmpty else { return 0 }
+    private func applyVirtualBrightnessOnQueue(displayID: CGDirectDisplayID, target: Double) {
+        let clamped = max(AntiPWMBrightnessConfig.minVirtualBrightness, min(AntiPWMBrightnessConfig.maxVirtualBrightness, target))
+        virtualBrightness = clamped
+        let floor = preferences.hardwareFloor
+        let cap = backend.gammaTableCapacity(displayID: displayID)
 
-        var switchedAway = false
-        if info.legacySlots.contains(where: { Int32($0.index) == activePresetIndex }) {
-            let restoreIdx = info.apple600Idx ?? EyeCareLegacyConfig.appleDisplay600FallbackIndex
-            if backend.activatePreset(displayID: did, index: restoreIdx) {
-                switchedAway = true
+        if clamped >= floor - 0.0005 {
+            // Pure hardware zone (>= 65%): zero software dimming, 100% full bit depth & contrast
+            _ = backend.setHardwareBrightness(displayID: displayID, value: clamped)
+            let needIdentityReset = isSoftwareDimmingActive || (backend.readGammaWhiteEndpoint(displayID: displayID).map { abs($0 - 1.0) > 0.008 } ?? false)
+            if needIdentityReset {
+                let identity = AntiPWMLUTMath.buildIdentityTable(capacity: cap)
+                _ = backend.applyGammaTable(displayID: displayID, table: identity)
             }
-        }
+            hardwareBrightness = clamped
+            linearGain = 1.0
+            isSoftwareDimmingActive = false
+        } else {
+            // Anti-PWM floor zone (< 65%): hold hardware at 65%, scale linear light smoothly via 1D LUT
+            let gain = AntiPWMLUTMath.linearGain(virtualBrightness: clamped, floor: floor)
+            let table = AntiPWMLUTMath.buildDimmingTable(capacity: cap, linearGain: gain)
+            let expectedWhite = AntiPWMLUTMath.expectedWhiteOutput(linearGain: gain)
 
-        var removed = 0
-        for slot in info.legacySlots {
-            if backend.invalidatePreset(displayID: did, index: slot.index) {
-                removed += 1
+            if !isSoftwareDimmingActive {
+                // Entering software-dimming zone: apply LUT and raise hardware floor back-to-back to minimize visual step
+                _ = backend.applyGammaTable(displayID: displayID, table: table)
+                _ = backend.setHardwareBrightness(displayID: displayID, value: floor)
+            } else {
+                // Already pinned at floor: ensure hardware stayed at floor and update LUT cleanly
+                if let liveHW = backend.readHardwareBrightness(displayID: displayID), abs(liveHW - floor) > 0.01 {
+                    _ = backend.setHardwareBrightness(displayID: displayID, value: floor)
+                }
+                let liveWhite = backend.readGammaWhiteEndpoint(displayID: displayID)
+                if liveWhite == nil || abs(liveWhite! - expectedWhite) > 0.004 || abs(gain - linearGain) > 0.001 {
+                    _ = backend.applyGammaTable(displayID: displayID, table: table)
+                }
             }
+            hardwareBrightness = floor
+            linearGain = gain
+            isSoftwareDimmingActive = true
         }
-
-        _ = inspectPresetsOnQueue(displayID: did)
-        if switchedAway && preferences.isEnabled {
-            _ = applyCurrentGammaOnQueue()
-            scheduleSettleReapplyOnQueue()
-        }
-        lastStatusMessage = removed > 0 ? "已清理 \(removed) 个旧版阶梯预置槽位" : "无旧版阶梯预置需要清理"
-        return removed
     }
 
-    private func scheduleSettleReapplyOnQueue() {
-        cancelSettleWorkOnQueue()
-        for delay in settleDelays where delay > 0 {
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, !self.isStopped, self.preferences.isEnabled else { return }
-                self.reconcileOnQueue(allowPresetSwitch: false)
+    /// Smoothly hands back control to pure hardware at `virtualBrightness` and resets GPU LUT to identity.
+    private func restorePureHardwareOnQueue() {
+        guard let did = backend.builtInDisplayID() else {
+            isSoftwareDimmingActive = false
+            linearGain = 1.0
+            return
+        }
+        let wasDimming = isSoftwareDimmingActive
+        let targetHW = virtualBrightness
+        let cap = backend.gammaTableCapacity(displayID: did)
+
+        if wasDimming {
+            // Drop hardware backlight to `targetHW` and clear LUT back-to-back so screen doesn't flash bright
+            _ = backend.setHardwareBrightness(displayID: did, value: targetHW)
+            _ = backend.applyGammaTable(displayID: did, table: AntiPWMLUTMath.buildIdentityTable(capacity: cap))
+            hardwareBrightness = targetHW
+        } else if let white = backend.readGammaWhiteEndpoint(displayID: did), abs(white - 1.0) > 0.008 {
+            _ = backend.applyGammaTable(displayID: did, table: AntiPWMLUTMath.buildIdentityTable(capacity: cap))
+        }
+        isSoftwareDimmingActive = false
+        linearGain = 1.0
+        syncTapSnapshotOnQueue(displayID: did)
+    }
+
+    /// Runs synchronously on Main RunLoop inside CGEventTap callback; O(1), non-blocking!
+    private func handleBrightnessKeyFromTap(_ event: BrightnessKeyEvent) -> Bool {
+        tapLock.lock()
+        let active = tapActiveForAC
+        let did = tapDisplayID
+        let floor = tapFloor
+        var curVirtual = tapVirtualBrightness
+        let wasSoftware = tapWasSoftwareDimming
+        let hasInFlight = tapInFlightCount > 0
+        tapLock.unlock()
+
+        guard active, let did else { return false }
+        // Multi-display courtesy: if mouse is on an external monitor (e.g. Q27P10), let BetterDisplay handle DDC!
+        guard backend.isMouseOnDisplay(did) else { return false }
+
+        // Only detect external Control Center slider drags when no rapid keypresses are in flight
+        if !hasInFlight, let liveHW = backend.readHardwareBrightness(displayID: did) {
+            if !wasSoftware && abs(liveHW - curVirtual) > 0.02 {
+                curVirtual = liveHW
+            } else if wasSoftware && abs(liveHW - floor) > 0.02 {
+                curVirtual = liveHW
             }
-            settleWorkItems.append(work)
-            queue.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+
+        let nextVirtual = max(
+            AntiPWMBrightnessConfig.minVirtualBrightness,
+            min(AntiPWMBrightnessConfig.maxVirtualBrightness, curVirtual + event.delta)
+        )
+        let nextIsSoftware = nextVirtual < floor - 0.0005
+
+        tapLock.lock()
+        tapVirtualBrightness = nextVirtual
+        tapWasSoftwareDimming = nextIsSoftware
+        tapInFlightCount += 1
+        tapLock.unlock()
+
+        let hudPayload = AntiPWMHUDPayload(
+            virtualBrightness: nextVirtual,
+            hardwareBrightness: nextIsSoftware ? floor : nextVirtual,
+            hardwareFloor: floor,
+            isSoftwareDimmingActive: nextIsSoftware
+        )
+        notifyHUD(hudPayload)
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.tapLock.lock()
+                self.tapInFlightCount = max(0, self.tapInFlightCount - 1)
+                self.tapLock.unlock()
+            }
+            guard !self.isStopped, self.preferences.isEnabled, self.powerSource == .ac else { return }
+            self.applyVirtualBrightnessOnQueue(displayID: did, target: nextVirtual)
+            self.syncTapSnapshotOnQueue(displayID: did)
+            self.emitStateOnQueue()
+        }
+        return true
+    }
+
+    private func reconcileKeyTapOnQueue(displayID: CGDirectDisplayID) {
+        guard preferences.isEnabled && powerSource == .ac else {
+            stopKeyTapOnQueue()
+            return
+        }
+        if isKeyTapActive {
+            needsAccessibility = false
+            return
+        }
+        guard backend.isAccessibilityTrusted(prompt: false) else {
+            needsAccessibility = true
+            isKeyTapActive = false
+            return
+        }
+        needsAccessibility = false
+        isKeyTapActive = backend.startBrightnessKeyTap { [weak self] event in
+            self?.handleBrightnessKeyFromTap(event) ?? false
         }
     }
 
-    private func cancelSettleWorkOnQueue() {
-        for item in settleWorkItems {
-            item.cancel()
+    private func stopKeyTapOnQueue() {
+        backend.stopBrightnessKeyTap()
+        isKeyTapActive = false
+        needsAccessibility = false
+        tapLock.lock()
+        tapActiveForAC = false
+        tapLock.unlock()
+    }
+
+    private func syncTapSnapshotOnQueue(displayID: CGDirectDisplayID) {
+        tapLock.lock()
+        tapActiveForAC = preferences.isEnabled && powerSource == .ac
+        tapDisplayID = displayID
+        tapFloor = preferences.hardwareFloor
+        tapVirtualBrightness = virtualBrightness
+        tapWasSoftwareDimming = isSoftwareDimmingActive
+        tapLock.unlock()
+    }
+
+    private func notifyHUD(_ payload: AntiPWMHUDPayload) {
+        guard let cb = onHUDFeedback else { return }
+        if deliverOnMainQueue {
+            DispatchQueue.main.async { cb(payload) }
+        } else {
+            cb(payload)
         }
-        settleWorkItems.removeAll()
     }
 
     private func emitStateOnQueue() {
         let next = EyeCareBrightnessUIState(
             isEnabled: preferences.isEnabled,
-            gammaPreset: preferences.gammaPreset,
-            autoSwitchToAppleDisplay600: preferences.autoSwitchToAppleDisplay600,
-            activePresetIndex: activePresetIndex,
-            activePresetName: activePresetName,
-            isOnAppleDisplay600: isOnAppleDisplay600,
-            isGammaLUTApplied: isGammaLUTApplied,
-            legacyPresetCount: legacyPresetCount,
-            lastStatusMessage: lastStatusMessage
+            hardwareFloor: preferences.hardwareFloor,
+            powerSource: powerSource,
+            virtualBrightness: virtualBrightness,
+            hardwareBrightness: hardwareBrightness,
+            linearGain: linearGain,
+            isSoftwareDimmingActive: isSoftwareDimmingActive,
+            isKeyTapActive: isKeyTapActive,
+            needsAccessibilityPermission: needsAccessibility
         )
         stateLock.lock()
         cachedState = next
@@ -769,5 +872,133 @@ final class EyeCareBrightnessController {
         } else {
             cb(next)
         }
+    }
+}
+
+// MARK: - Minimal Translucent OSD HUD (Zero Idle Overhead)
+
+final class EyeCareBrightnessHUDController {
+    private var panel: NSPanel?
+    private var titleLabel: NSTextField?
+    private var barView: NSView?
+    private var floorTickView: NSView?
+    private var fillView: NSView?
+    private var hideWorkItem: DispatchWorkItem?
+
+    func show(_ payload: AntiPWMHUDPayload, displayWatts: Double?) {
+        hideWorkItem?.cancel()
+        let p = ensurePanel()
+
+        let pct = Int(round(payload.virtualBrightness * 100.0))
+        let floorPct = Int(round(payload.hardwareFloor * 100.0))
+        let modeText = payload.isSoftwareDimmingActive ? "硬件 \(floorPct)% 托底" : "纯硬件"
+        let wattsSuffix = displayWatts.map { " · 屏 \(PowerFormatters.watts($0))" } ?? ""
+        titleLabel?.stringValue = "防频闪 \(pct)%（\(modeText)）\(wattsSuffix)"
+
+        if let barView, let fillView, let floorTickView {
+            let barW = barView.bounds.width
+            let ratio = CGFloat(max(0.0, min(1.0, payload.virtualBrightness)))
+            fillView.frame = NSRect(x: 0, y: 0, width: max(4.0, barW * ratio), height: barView.bounds.height)
+            fillView.layer?.backgroundColor = (payload.isSoftwareDimmingActive
+                ? NSColor.systemTeal.withAlphaComponent(0.92)
+                : NSColor.systemOrange.withAlphaComponent(0.92)).cgColor
+
+            let tickX = floor(barW * CGFloat(payload.hardwareFloor))
+            floorTickView.frame = NSRect(x: tickX, y: 0, width: 1.5, height: barView.bounds.height)
+        }
+
+        positionOnBuiltInScreen(p)
+        p.alphaValue = 1.0
+        p.orderFrontRegardless()
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.dismiss()
+        }
+        hideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.15, execute: work)
+    }
+
+    func dismiss() {
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
+        panel?.orderOut(nil)
+        panel = nil
+        titleLabel = nil
+        barView = nil
+        floorTickView = nil
+        fillView = nil
+    }
+
+    private func ensurePanel() -> NSPanel {
+        if let existing = panel { return existing }
+        let width: CGFloat = 264
+        let height: CGFloat = 58
+        let p = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isFloatingPanel = true
+        p.level = .statusBar
+        p.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle, .stationary]
+        p.backgroundColor = .clear
+        p.isOpaque = false
+        p.hasShadow = true
+        p.ignoresMouseEvents = true
+
+        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        effect.material = .hudWindow
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 12
+        effect.layer?.masksToBounds = true
+
+        let label = NSTextField(labelWithString: "")
+        label.frame = NSRect(x: 12, y: 31, width: width - 24, height: 18)
+        label.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        label.textColor = .labelColor
+        label.alignment = .center
+        effect.addSubview(label)
+
+        let bar = NSView(frame: NSRect(x: 16, y: 15, width: width - 32, height: 6))
+        bar.wantsLayer = true
+        bar.layer?.cornerRadius = 3
+        bar.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.35).cgColor
+        bar.layer?.masksToBounds = true
+
+        let fill = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 6))
+        fill.wantsLayer = true
+        fill.layer?.cornerRadius = 3
+        bar.addSubview(fill)
+
+        let tick = NSView(frame: NSRect(x: 0, y: 0, width: 1.5, height: 6))
+        tick.wantsLayer = true
+        tick.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.45).cgColor
+        bar.addSubview(tick)
+
+        effect.addSubview(bar)
+        p.contentView = effect
+
+        panel = p
+        titleLabel = label
+        barView = bar
+        floorTickView = tick
+        fillView = fill
+        return p
+    }
+
+    private func positionOnBuiltInScreen(_ panel: NSPanel) {
+        let targetScreen = NSScreen.screens.first { screen in
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                return CGDisplayIsBuiltin(num.uint32Value) != 0
+            }
+            return false
+        } ?? NSScreen.main ?? NSScreen.screens.first
+        guard let screen = targetScreen else { return }
+        let vf = screen.visibleFrame
+        let x = vf.midX - panel.frame.width / 2.0
+        let y = vf.minY + 96.0
+        panel.setFrameOrigin(NSPoint(x: floor(x), y: floor(y)))
     }
 }
