@@ -102,6 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Accessed strictly on engineQueue:
     private var controller: SessionController?
     private var eventMonitor: SystemEventMonitor?
+    private var displayReconfigObserver: DisplayReconfigurationObserver?
     private var backgroundTimer: DispatchSourceTimer?
     private var caffeineGuardTimer: DispatchSourceTimer?
     private var lastEmittedEngineState: SessionUIState?
@@ -148,6 +149,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lowPowerModeItem: NSMenuItem!
     private var cleanKeyboardItem: NSMenuItem!
     private var eyeCareToggleItem: NSMenuItem!
+
+    // Clamshell Virtual Display Submenu
+    private var virtualDisplayMenuItem: NSMenuItem!
+    private var virtualDisplayToggleItem: NSMenuItem!
+    private var virtualDisplayResolutionItems: [VirtualDisplayResolutionPreset: NSMenuItem] = [:]
+    private var virtualDisplayRefreshRateItems: [VirtualDisplayRefreshRate: NSMenuItem] = [:]
+    private var virtualDisplayStatusItem: NSMenuItem!
 
     // Grouped Settings Submenu
     private var settingsMenuItem: NSMenuItem!
@@ -231,10 +239,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         engineQueue.async { [weak self] in
             guard let self else { return }
-            let ctrl = SessionController(backend: self.backend, storage: self.storage)
+            let ctrl = SessionController(
+                backend: self.backend,
+                storage: self.storage,
+                onVirtualDisplayUnexpectedlyTerminated: { [weak self] in
+                    self?.engineQueue.async {
+                        self?.controller?.handleVirtualDisplayUnexpectedTermination()
+                    }
+                }
+            )
             ctrl.onStateChanged = { [weak self] state in
                 guard let self else { return }
                 self.updateCaffeineGuardTimerOnEngineQueue(active: state.mode == .caffeine && !state.protectionLocked)
+                self.updateDisplayReconfigObserverOnEngineQueue(
+                    active: state.mode == .caffeine && state.preferences.clamshellVirtualDisplayEnabled && !state.protectionLocked
+                )
                 if self.lastEmittedEngineState == state {
                     return
                 }
@@ -266,6 +285,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let initial = ctrl.currentUIState()
             self.lastEmittedEngineState = initial
             self.updateCaffeineGuardTimerOnEngineQueue(active: initial.mode == .caffeine && !initial.protectionLocked)
+            self.updateDisplayReconfigObserverOnEngineQueue(
+                active: initial.mode == .caffeine && initial.preferences.clamshellVirtualDisplayEnabled && !initial.protectionLocked
+            )
 
             DispatchQueue.main.async {
                 self.applyUIState(initial)
@@ -300,8 +322,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.backgroundTimer = nil
             self.caffeineGuardTimer?.cancel()
             self.caffeineGuardTimer = nil
+            self.displayReconfigObserver?.stop()
+            self.displayReconfigObserver = nil
             self.eventMonitor?.stop()
             self.eventMonitor = nil
+            self.controller?.shutdownForTermination()
         }
     }
 
@@ -327,6 +352,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             caffeineGuardTimer?.cancel()
             caffeineGuardTimer = nil
+        }
+    }
+
+    /// Runs strictly on engineQueue. Registers CGDisplayReconfigurationCallback only while
+    /// clamshell virtual display is enabled in active caffeine mode so idle overhead stays zero.
+    private func updateDisplayReconfigObserverOnEngineQueue(active: Bool) {
+        if active {
+            guard displayReconfigObserver == nil else { return }
+            let observer = DisplayReconfigurationObserver(targetQueue: engineQueue)
+            observer.start { [weak self] in
+                self?.controller?.handleDisplayReconfiguration()
+            }
+            displayReconfigObserver = observer
+        } else {
+            displayReconfigObserver?.stop()
+            displayReconfigObserver = nil
         }
     }
 
@@ -450,6 +491,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         eyeCareToggleItem.target = self
         eyeCareToggleItem.image = menuIcon("eye")
         menu.addItem(eyeCareToggleItem)
+
+        virtualDisplayMenuItem = NSMenuItem(title: "合盖远控虚拟屏", action: nil, keyEquivalent: "")
+        virtualDisplayMenuItem.image = menuIcon("display.2")
+        let virtualDisplaySubmenu = NSMenu()
+
+        virtualDisplayToggleItem = NSMenuItem(
+            title: "开启合盖虚拟屏（仅咖啡因模式生效）",
+            action: #selector(toggleClamshellVirtualDisplay),
+            keyEquivalent: ""
+        )
+        virtualDisplayToggleItem.target = self
+        virtualDisplaySubmenu.addItem(virtualDisplayToggleItem)
+
+        virtualDisplaySubmenu.addItem(.separator())
+
+        let vdResHeader = NSMenuItem(title: "分辨率（HiDPI）", action: nil, keyEquivalent: "")
+        vdResHeader.isEnabled = false
+        virtualDisplaySubmenu.addItem(vdResHeader)
+
+        for preset in VirtualDisplayResolutionPreset.allCases {
+            let item = NSMenuItem(
+                title: preset.menuTitle,
+                action: #selector(selectVirtualDisplayResolution(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = preset.rawValue
+            virtualDisplayResolutionItems[preset] = item
+            virtualDisplaySubmenu.addItem(item)
+        }
+
+        virtualDisplaySubmenu.addItem(.separator())
+
+        let vdHzHeader = NSMenuItem(title: "刷新率", action: nil, keyEquivalent: "")
+        vdHzHeader.isEnabled = false
+        virtualDisplaySubmenu.addItem(vdHzHeader)
+
+        for rate in VirtualDisplayRefreshRate.allCases {
+            let item = NSMenuItem(
+                title: rate.menuTitle,
+                action: #selector(selectVirtualDisplayRefreshRate(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.tag = rate.rawValue
+            virtualDisplayRefreshRateItems[rate] = item
+            virtualDisplaySubmenu.addItem(item)
+        }
+
+        virtualDisplaySubmenu.addItem(.separator())
+
+        virtualDisplayStatusItem = NSMenuItem(title: "当前状态：已关闭", action: nil, keyEquivalent: "")
+        virtualDisplayStatusItem.isEnabled = false
+        virtualDisplaySubmenu.addItem(virtualDisplayStatusItem)
+
+        virtualDisplayMenuItem.submenu = virtualDisplaySubmenu
+        menu.addItem(virtualDisplayMenuItem)
 
         menu.addItem(.separator())
 
@@ -951,7 +1049,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             powerLabel = "电源未知"
         }
         let lpmText = state.snapshot.activeLowPowerMode ? "低功耗已开" : "低功耗关闭"
-        detailStatusItem.title = "\(powerLabel) · 热压力\(state.snapshot.thermalPressure.displayText) · \(lpmText)"
+        if let vdSpec = state.virtualDisplayStatus.activeSpec {
+            detailStatusItem.title = "\(powerLabel) · 热压力\(state.snapshot.thermalPressure.displayText) · \(lpmText) · 虚拟屏 \(vdSpec.resolution.shortLabel)"
+        } else {
+            detailStatusItem.title = "\(powerLabel) · 热压力\(state.snapshot.thermalPressure.displayText) · \(lpmText)"
+        }
+
+        let vdEnabled = state.preferences.clamshellVirtualDisplayEnabled
+        virtualDisplayToggleItem.state = vdEnabled ? .on : .off
+        if case .active = state.virtualDisplayStatus {
+            virtualDisplayMenuItem.title = "合盖远控虚拟屏（已挂载）"
+        } else if case .failed = state.virtualDisplayStatus {
+            virtualDisplayMenuItem.title = "合盖远控虚拟屏（异常）"
+        } else if vdEnabled {
+            virtualDisplayMenuItem.title = "合盖远控虚拟屏（已开）"
+        } else {
+            virtualDisplayMenuItem.title = "合盖远控虚拟屏"
+        }
+        for (preset, item) in virtualDisplayResolutionItems {
+            item.state = (preset == state.preferences.virtualDisplayResolution) ? .on : .off
+        }
+        for (rate, item) in virtualDisplayRefreshRateItems {
+            item.state = (rate == state.preferences.virtualDisplayRefreshRate) ? .on : .off
+        }
+        virtualDisplayStatusItem.title = state.virtualDisplayStatus.menuStatusText
 
         lowPowerModeItem.state = state.snapshot.activeLowPowerMode ? .on : .off
         if state.snapshot.activeLowPowerMode {
@@ -1584,6 +1705,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func toggleClamshellVirtualDisplay() {
+        engineQueue.async { [weak self] in
+            self?.controller?.updatePreferences { $0.clamshellVirtualDisplayEnabled.toggle() }
+        }
+    }
+
+    @objc private func selectVirtualDisplayResolution(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let preset = VirtualDisplayResolutionPreset(rawValue: raw) else { return }
+        engineQueue.async { [weak self] in
+            self?.controller?.updatePreferences { $0.virtualDisplayResolution = preset }
+        }
+    }
+
+    @objc private func selectVirtualDisplayRefreshRate(_ sender: NSMenuItem) {
+        guard let rate = VirtualDisplayRefreshRate(rawValue: sender.tag) else { return }
+        engineQueue.async { [weak self] in
+            self?.controller?.updatePreferences { $0.virtualDisplayRefreshRate = rate }
+        }
+    }
+
     @objc private func toggleLaunchAtLogin() {
         let target = !LaunchAgentManager.isEnabled()
         do {
@@ -1745,6 +1887,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             • 功耗监测：显式开启后在菜单栏以双行小字实时拆解「屏幕 + 屏幕外」功耗（或切为「剩余续航 + 整机功耗」），展开菜单展示实时 / 近 1 分钟 / 近 5 分钟均耗、电池剩余能量与续航/充电时长估算、双色 5 分钟折线图、多子轨硬件占比与 Top 3 活跃应用；关闭后零后台采样。
             • WPS 后台清理：离开前台满 15 分钟自动优雅退出 WPS 并清光 wpscloudsvr / wpsbackend 等后台云进程（默认保护未保存文档不丢稿）；手动 ⌘Q 退出 WPS 时也会自动一并清光残留后台。
             • 插电防频闪调光：插电时内置屏低于 65% 自动将硬件背光托底在 65% 避开低占空比强 PWM，并用线性光 1D LUT 平滑降亮（≥65% 纯原厂硬件调光，鼠标移至外接屏放行 BetterDisplay）；拔电切电池瞬间无缝还原纯硬件调光保续航。
+            • 合盖远控虚拟屏：开启后仅在咖啡因模式合盖且无其他外接屏时自动挂载 HiDPI 虚拟屏（默认 1440×900 @ 60Hz，可随时切换分辨率与 30/60Hz）并跳过合盖强制熄屏，方便手机/平板通过 UU 远程免费版直接查看并操作桌面窗口；开盖、切回正常模式或保护休眠时自动销毁。
 
             【安全底线】
             拔电不会中断咖啡因模式；仅在危急过热或电池 ≤ 20% 时才会自动保护休眠。

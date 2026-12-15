@@ -42,7 +42,71 @@ final class InMemoryLedgerStorage: LedgerStorage {
     func savePreferences(_ prefs: LidAwakePreferences) { self.prefs = prefs }
 }
 
+final class MockVirtualDisplayDriver: VirtualDisplayDriver {
+    var isAvailable: Bool = true
+    var activeDisplayID: CGDirectDisplayID? = nil
+    var activeSpec: VirtualDisplaySpec? = nil
+    var otherNonBuiltInOnline: Bool = false
+    var nextDisplayID: CGDirectDisplayID = 9001
+    var forcedError: VirtualDisplayError? = nil
+    var createOrUpdateCalls: [VirtualDisplaySpec] = []
+    var destroyCount: Int = 0
+    var lastTerminationHandler: (() -> Void)? = nil
+
+    @discardableResult
+    func createOrUpdate(
+        spec: VirtualDisplaySpec,
+        onUnexpectedTermination: @escaping () -> Void
+    ) -> Result<CGDirectDisplayID, VirtualDisplayError> {
+        createOrUpdateCalls.append(spec)
+        lastTerminationHandler = onUnexpectedTermination
+        if !isAvailable {
+            return .failure(.apiUnavailable)
+        }
+        if let err = forcedError {
+            return .failure(err)
+        }
+        if let existing = activeDisplayID {
+            activeSpec = spec
+            return .success(existing)
+        }
+        let id = nextDisplayID
+        nextDisplayID += 1
+        activeDisplayID = id
+        activeSpec = spec
+        return .success(id)
+    }
+
+    func destroy() {
+        if activeDisplayID != nil {
+            destroyCount += 1
+        }
+        activeDisplayID = nil
+        activeSpec = nil
+        lastTerminationHandler = nil
+    }
+
+    func hasOtherNonBuiltInOnlineDisplay(excluding ownDisplayID: CGDirectDisplayID?) -> Bool {
+        otherNonBuiltInOnline
+    }
+
+    func hasAnyNonBuiltInOnlineDisplay() -> Bool {
+        otherNonBuiltInOnline || activeDisplayID != nil
+    }
+
+    func simulateUnexpectedTermination() {
+        let handler = lastTerminationHandler
+        activeDisplayID = nil
+        activeSpec = nil
+        lastTerminationHandler = nil
+        handler?()
+    }
+}
+
 final class MockPowerBackend: SessionBackend {
+    var mockVirtualDisplayDriver = MockVirtualDisplayDriver()
+    var virtualDisplayDriver: VirtualDisplayDriver { mockVirtualDisplayDriver }
+
     var snapshot = SystemPowerSnapshot(
         sleepDisabled: .no,
         clamshellClosed: .no,
@@ -3831,6 +3895,311 @@ runTest("AppUninstaller: end-to-end sandbox scan, vendor subdir, LaunchAgent pli
         blockedSelf = true
     } catch {}
     check(blockedSelf, "Forbids uninstalling LidAwake itself")
+}
+
+// MARK: - Clamshell Virtual Display & Display-Sleep Guard Tests
+
+runTest("LidAwakePreferences legacy JSON decodes virtual display defaults safely") {
+    let legacyJSON = """
+    {"autoLowPower":true,"protectOnCriticalThermal":true,"protectOnLowBattery":false,"lowBatteryThreshold":15,"lowBatteryWarningThreshold":22}
+    """.data(using: .utf8)!
+    let decoded = try! JSONDecoder().decode(LidAwakePreferences.self, from: legacyJSON)
+    check(decoded.autoLowPower == true, "Preserves autoLowPower")
+    check(decoded.protectOnLowBattery == false, "Preserves protectOnLowBattery")
+    check(decoded.lowBatteryThreshold == 15, "Preserves lowBatteryThreshold")
+    check(decoded.clamshellVirtualDisplayEnabled == false, "Defaults clamshellVirtualDisplayEnabled to false")
+    check(decoded.virtualDisplayResolution == .balanced1440x900, "Defaults resolution to 1440x900 HiDPI")
+    check(decoded.virtualDisplayRefreshRate == .hz60, "Defaults refresh rate to 60Hz")
+}
+
+runTest("Clamshell virtual display mounts on lid close, skips display sleep, and destroys on lid open") {
+    let backend = MockPowerBackend()
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+
+    ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Never mounts while in Normal mode")
+    check(ctrl.currentUIState().virtualDisplayStatus == .standbyNormalMode, "Reports standbyNormalMode")
+
+    _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Never mounts while lid is open")
+    check(ctrl.currentUIState().virtualDisplayStatus == .standbyOpenLid, "Reports standbyOpenLid")
+
+    // Close lid -> mounts 1440x900 @ 60Hz and skips pmset displaysleepnow
+    backend.snapshot.clamshellClosed = .yes
+    ctrl.handleRootDomainChanged()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Mounts virtual display on lid close")
+    check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .balanced1440x900, refreshRate: .hz60), "Uses default 1440x900@60Hz spec")
+    check(backend.displaySleepCount == 0, "Skips pmset displaysleepnow when virtual display is active")
+    check(ctrl.currentUIState().virtualDisplayStatus.isActive, "UI state reports active virtual display")
+
+    // Hot-switch resolution & refresh rate while lid remains closed
+    ctrl.updatePreferences {
+        $0.virtualDisplayResolution = .compact1280x800
+        $0.virtualDisplayRefreshRate = .hz30
+    }
+    check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .compact1280x800, refreshRate: .hz30), "Updates spec in place while active")
+    check(backend.mockVirtualDisplayDriver.destroyCount == 0, "Hot switch does not unnecessarily destroy")
+
+    // Open lid -> immediately destroys virtual display
+    backend.snapshot.clamshellClosed = .no
+    ctrl.handleRootDomainChanged()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Destroys virtual display on lid open")
+    check(backend.mockVirtualDisplayDriver.destroyCount == 1, "Destroy called exactly once")
+    check(ctrl.currentUIState().virtualDisplayStatus == .standbyOpenLid, "Returns to standbyOpenLid")
+}
+
+runTest("Lid close skips display sleep when physical external monitor is present, and falls back to virtual display on unplug") {
+    let backend = MockPowerBackend()
+    let storage = InMemoryLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+
+    _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+
+    // With virtual display disabled + physical external monitor connected -> skip display sleep
+    backend.mockVirtualDisplayDriver.otherNonBuiltInOnline = true
+    backend.snapshot.clamshellClosed = .yes
+    ctrl.handleRootDomainChanged()
+    check(backend.displaySleepCount == 0, "Skips display sleep when physical external display is online")
+    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Does not create virtual display when disabled")
+
+    // Enable virtual display while physical monitor still connected -> skipped, no duplicate screen
+    ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Does not stack virtual display on top of external monitor")
+    check(ctrl.currentUIState().virtualDisplayStatus == .skippedExternalDisplayPresent, "Reports skippedExternalDisplayPresent")
+
+    // Physical monitor unplugged while still closed -> reconfiguration event auto-mounts fallback virtual display
+    backend.mockVirtualDisplayDriver.otherNonBuiltInOnline = false
+    ctrl.handleDisplayReconfiguration()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Auto-mounts fallback virtual display when external monitor disconnects")
+    check(ctrl.currentUIState().virtualDisplayStatus.isActive, "UI state switches to active")
+
+    // Physical monitor plugged back in -> tears down LidAwake virtual display cleanly
+    backend.mockVirtualDisplayDriver.otherNonBuiltInOnline = true
+    ctrl.handleDisplayReconfiguration()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Tears down virtual display when external monitor reconnects")
+    check(ctrl.currentUIState().virtualDisplayStatus == .skippedExternalDisplayPresent, "Reports skippedExternalDisplayPresent again")
+}
+
+runTest("Virtual display destroys on stopToNormal, deadline expiry, emergency thermal/battery protection, sleepNow, and app termination") {
+    // 1. stopToNormal
+    do {
+        let backend = MockPowerBackend()
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+        backend.snapshot.clamshellClosed = .yes
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Mounts when starting caffeine while already closed")
+        check(backend.displaySleepCount == 0, "Skips display sleep when starting caffeine closed with virtual display")
+
+        _ = ctrl.stopToNormal(allowInteractivePrompt: false)
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Destroys on stopToNormal")
+    }
+
+    // 2. Timed deadline expiration
+    do {
+        let backend = MockPowerBackend()
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+        backend.snapshot.clamshellClosed = .yes
+        _ = ctrl.startCaffeine(durationSeconds: 60, allowInteractivePrompt: false)
+        check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Active during timed caffeine")
+
+        backend.currentUptime += 65
+        backend.currentDate = backend.currentDate.addingTimeInterval(65)
+        ctrl.tick()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Destroys on timed caffeine expiration")
+    }
+
+    // 3. Emergency thermal protection
+    do {
+        let backend = MockPowerBackend()
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+        backend.snapshot.clamshellClosed = .yes
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Active before critical thermal")
+
+        backend.snapshot.thermalPressure = .critical
+        ctrl.handleThermalChanged(.critical)
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Destroys before emergency thermal sleep")
+        check(backend.systemSleepCount == 1, "Still triggers emergency system sleep")
+    }
+
+    // 4. Emergency low battery protection
+    do {
+        let backend = MockPowerBackend()
+        backend.snapshot.powerSource = .battery
+        backend.snapshot.batteryPercent = 40
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+        backend.snapshot.clamshellClosed = .yes
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Active before low battery")
+
+        backend.snapshot.batteryPercent = 18
+        ctrl.handlePowerSourceChanged()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Destroys before low battery sleep")
+        check(backend.systemSleepCount == 1, "Triggers low battery system sleep")
+    }
+
+    // 5. sleepNow & app termination
+    do {
+        let backend = MockPowerBackend()
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+        backend.snapshot.clamshellClosed = .yes
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        _ = ctrl.sleepNow(allowInteractivePrompt: false)
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Destroys on sleepNow")
+    }
+
+    do {
+        let backend = MockPowerBackend()
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+        backend.snapshot.clamshellClosed = .yes
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        ctrl.shutdownForTermination()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Destroys on application termination")
+    }
+}
+
+runTest("Virtual display failure and unexpected termination do not cause retry storm on tick") {
+    let backend = MockPowerBackend()
+    backend.mockVirtualDisplayDriver.forcedError = .creationFailed
+    let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+    ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+    backend.snapshot.clamshellClosed = .yes
+    _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+
+    let callsAfterStart = backend.mockVirtualDisplayDriver.createOrUpdateCalls.count
+    check(callsAfterStart == 1, "Attempts creation once when failing")
+    if case .failed = ctrl.currentUIState().virtualDisplayStatus {
+        check(true, "Records failed status")
+    } else {
+        check(false, "Expected failed status")
+    }
+
+    // Subsequent 10s ticks must NOT storm createOrUpdate
+    ctrl.tick()
+    ctrl.tick()
+    check(backend.mockVirtualDisplayDriver.createOrUpdateCalls.count == callsAfterStart, "No retry storm on tick while failed")
+
+    // Re-enabling / changing spec clears failure latch and succeeds once error resolves
+    backend.mockVirtualDisplayDriver.forcedError = nil
+    ctrl.updatePreferences { $0.virtualDisplayRefreshRate = .hz30 }
+    check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Retries and succeeds after user changes spec")
+
+    // Unexpected system termination sets failed status without immediate retry loop
+    backend.mockVirtualDisplayDriver.simulateUnexpectedTermination()
+    ctrl.handleVirtualDisplayUnexpectedTermination()
+    let callsBeforeTick = backend.mockVirtualDisplayDriver.createOrUpdateCalls.count
+    ctrl.tick()
+    check(backend.mockVirtualDisplayDriver.createOrUpdateCalls.count == callsBeforeTick, "No retry storm after unexpected termination")
+}
+
+runTest("Review Fix: stale unexpected termination does not clobber open-lid, disabled, or normal-mode status") {
+    let backend = MockPowerBackend()
+    let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+    ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+    backend.snapshot.clamshellClosed = .yes
+    _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+    check(ctrl.currentUIState().virtualDisplayStatus.isActive, "Initially active")
+
+    // Lid opens BEFORE stale async unexpected-termination callback arrives on engineQueue
+    backend.snapshot.clamshellClosed = .no
+    ctrl.handleRootDomainChanged()
+    check(ctrl.currentUIState().virtualDisplayStatus == .standbyOpenLid, "Open lid clears virtual display")
+
+    ctrl.handleVirtualDisplayUnexpectedTermination()
+    check(ctrl.currentUIState().virtualDisplayStatus == .standbyOpenLid, "Stale callback must not overwrite standbyOpenLid with .failed")
+
+    // Re-close -> must mount cleanly without requiring manual reset
+    backend.snapshot.clamshellClosed = .yes
+    ctrl.handleRootDomainChanged()
+    check(ctrl.currentUIState().virtualDisplayStatus.isActive, "Re-closing lid still mounts cleanly")
+
+    // Disable toggle BEFORE stale async callback arrives
+    ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = false }
+    ctrl.handleVirtualDisplayUnexpectedTermination()
+    check(ctrl.currentUIState().virtualDisplayStatus == .disabled, "Stale callback must not overwrite .disabled")
+}
+
+runTest("Review Fix: refresh() external-reset circuit breaker destroys virtual display immediately") {
+    let backend = MockPowerBackend()
+    let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+    ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+    backend.snapshot.clamshellClosed = .yes
+    _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+    check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Virtual display mounted")
+
+    // Trigger 3 heals within 60s, then 4th external reset hits circuit breaker during refresh()
+    for _ in 0..<SessionController.maxHealsPerMinute {
+        backend.snapshot.sleepDisabled = .no
+        ctrl.refresh(includeCustomPmset: false)
+    }
+    check(ctrl.currentUIState().mode == .caffeine, "Still caffeine during first maxHealsPerMinute heals")
+
+    backend.snapshot.sleepDisabled = .no
+    ctrl.refresh(includeCustomPmset: false)
+    check(ctrl.currentUIState().mode == .normal, "Circuit breaker transitions to normal on refresh()")
+    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Virtual display destroyed immediately on refresh() circuit breaker")
+    check(ctrl.currentUIState().virtualDisplayStatus == .standbyNormalMode, "UI status synced to standbyNormalMode")
+}
+
+runTest("Review Fix: reconcileOnLaunch mounts closed-lid caffeine virtual display and wires termination callback before reconcile") {
+    let storage = InMemoryLedgerStorage()
+    storage.prefs = LidAwakePreferences(clamshellVirtualDisplayEnabled: true)
+    var ledger = SessionLedger()
+    ledger.mode = .caffeine
+    ledger.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: false)
+    storage.ledger = ledger
+
+    let backend = MockPowerBackend()
+    backend.snapshot.sleepDisabled = .yes
+    backend.snapshot.clamshellClosed = .yes
+
+    var terminationCallbackFired = false
+    let ctrl = SessionController(
+        backend: backend,
+        storage: storage,
+        onVirtualDisplayUnexpectedlyTerminated: {
+            terminationCallbackFired = true
+        }
+    )
+    check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Mounts virtual display on crash-recovery cold start")
+    check(ctrl.currentUIState().virtualDisplayStatus.isActive, "UI status active after reconcileOnLaunch")
+
+    backend.mockVirtualDisplayDriver.simulateUnexpectedTermination()
+    check(terminationCallbackFired, "Termination callback was wired prior to reconcileOnLaunch()")
+}
+
+runTest("Review Fix: VirtualDisplayResolutionPreset geometry and DisplayReconfigurationObserver concurrent lifecycle (TSan)") {
+    check(VirtualDisplayResolutionPreset.compact1280x800.physicalWidth == 2560, "1280x800 HiDPI width = 2560")
+    check(VirtualDisplayResolutionPreset.balanced1440x900.physicalHeight == 1800, "1440x900 HiDPI height = 1800")
+    check(VirtualDisplayResolutionPreset.hd1920x1080.physicalWidth == 3840, "1920x1080 HiDPI width = 3840")
+    check(VirtualDisplayResolutionPreset.maxPhysicalWidth == 3840 && VirtualDisplayResolutionPreset.maxPhysicalHeight == 2160, "Max physical envelope covers 1920x1080 HiDPI")
+    check(LiveCGVirtualDisplayDriver().isAvailable, "LiveCGVirtualDisplayDriver reports API available on macOS")
+
+    let queue = DispatchQueue(label: "test.display.reconfig", qos: .userInitiated)
+    let observer = DisplayReconfigurationObserver(targetQueue: queue)
+    let group = DispatchGroup()
+    for i in 0..<24 {
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            if i % 2 == 0 {
+                observer.start {}
+            } else {
+                observer.stop()
+            }
+            group.leave()
+        }
+    }
+    group.wait()
+    observer.stop()
+    observer.stop() // idempotent double-stop
+    check(true, "DisplayReconfigurationObserver survived concurrent start/stop stress")
 }
 
 // MARK: - Summary

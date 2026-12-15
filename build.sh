@@ -41,6 +41,7 @@ if [[ "$MODE" == "test" ]]; then
     -framework Carbon \
     -framework IOKit \
     "$SCRIPT_DIR/PowerEngine.swift" \
+    "$SCRIPT_DIR/VirtualDisplayManager.swift" \
     "$SCRIPT_DIR/SessionController.swift" \
     "$SCRIPT_DIR/MenuBarSpacing.swift" \
     "$SCRIPT_DIR/KeyboardCleaner.swift" \
@@ -69,6 +70,7 @@ if [[ "$MODE" == "test-tsan" ]]; then
     -framework Carbon \
     -framework IOKit \
     "$SCRIPT_DIR/PowerEngine.swift" \
+    "$SCRIPT_DIR/VirtualDisplayManager.swift" \
     "$SCRIPT_DIR/SessionController.swift" \
     "$SCRIPT_DIR/MenuBarSpacing.swift" \
     "$SCRIPT_DIR/KeyboardCleaner.swift" \
@@ -98,6 +100,7 @@ swiftc \
   -framework Carbon \
   -framework IOKit \
   "$SCRIPT_DIR/PowerEngine.swift" \
+  "$SCRIPT_DIR/VirtualDisplayManager.swift" \
   "$SCRIPT_DIR/SessionController.swift" \
   "$SCRIPT_DIR/MenuBarSpacing.swift" \
   "$SCRIPT_DIR/KeyboardCleaner.swift" \

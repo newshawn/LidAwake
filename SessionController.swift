@@ -79,6 +79,45 @@ struct LidAwakePreferences: Codable, Equatable {
     var protectOnLowBattery: Bool = true
     var lowBatteryThreshold: Int = 20
     var lowBatteryWarningThreshold: Int = 25
+    var clamshellVirtualDisplayEnabled: Bool = false
+    var virtualDisplayResolution: VirtualDisplayResolutionPreset = .balanced1440x900
+    var virtualDisplayRefreshRate: VirtualDisplayRefreshRate = .hz60
+
+    var virtualDisplaySpec: VirtualDisplaySpec {
+        VirtualDisplaySpec(resolution: virtualDisplayResolution, refreshRate: virtualDisplayRefreshRate)
+    }
+
+    init(
+        autoLowPower: Bool = true,
+        protectOnCriticalThermal: Bool = true,
+        protectOnLowBattery: Bool = true,
+        lowBatteryThreshold: Int = 20,
+        lowBatteryWarningThreshold: Int = 25,
+        clamshellVirtualDisplayEnabled: Bool = false,
+        virtualDisplayResolution: VirtualDisplayResolutionPreset = .balanced1440x900,
+        virtualDisplayRefreshRate: VirtualDisplayRefreshRate = .hz60
+    ) {
+        self.autoLowPower = autoLowPower
+        self.protectOnCriticalThermal = protectOnCriticalThermal
+        self.protectOnLowBattery = protectOnLowBattery
+        self.lowBatteryThreshold = lowBatteryThreshold
+        self.lowBatteryWarningThreshold = lowBatteryWarningThreshold
+        self.clamshellVirtualDisplayEnabled = clamshellVirtualDisplayEnabled
+        self.virtualDisplayResolution = virtualDisplayResolution
+        self.virtualDisplayRefreshRate = virtualDisplayRefreshRate
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        autoLowPower = (try? c.decodeIfPresent(Bool.self, forKey: .autoLowPower)) ?? true
+        protectOnCriticalThermal = (try? c.decodeIfPresent(Bool.self, forKey: .protectOnCriticalThermal)) ?? true
+        protectOnLowBattery = (try? c.decodeIfPresent(Bool.self, forKey: .protectOnLowBattery)) ?? true
+        lowBatteryThreshold = (try? c.decodeIfPresent(Int.self, forKey: .lowBatteryThreshold)) ?? 20
+        lowBatteryWarningThreshold = (try? c.decodeIfPresent(Int.self, forKey: .lowBatteryWarningThreshold)) ?? 25
+        clamshellVirtualDisplayEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .clamshellVirtualDisplayEnabled)) ?? false
+        virtualDisplayResolution = (try? c.decodeIfPresent(VirtualDisplayResolutionPreset.self, forKey: .virtualDisplayResolution)) ?? .balanced1440x900
+        virtualDisplayRefreshRate = (try? c.decodeIfPresent(VirtualDisplayRefreshRate.self, forKey: .virtualDisplayRefreshRate)) ?? .hz60
+    }
 }
 
 // MARK: - Persistence & Backend Protocols (Testable)
@@ -125,6 +164,7 @@ final class UserDefaultsLedgerStorage: LedgerStorage {
 }
 
 protocol SessionBackend: AnyObject {
+    var virtualDisplayDriver: VirtualDisplayDriver { get }
     func readSnapshot(includeCustomPmset: Bool) -> SystemPowerSnapshot
     func inspectSudoers() -> SudoersInspection
     func executePowerCommand(_ command: PowerCommand, allowInteractivePrompt: Bool) -> Result<Void, PowerEngineError>
@@ -136,6 +176,8 @@ protocol SessionBackend: AnyObject {
 }
 
 final class LivePowerBackend: SessionBackend {
+    let virtualDisplayDriver: VirtualDisplayDriver = LiveCGVirtualDisplayDriver()
+
     func readSnapshot(includeCustomPmset: Bool) -> SystemPowerSnapshot {
         HardwarePowerReader.readSnapshot(includeCustomPmset: includeCustomPmset)
     }
@@ -184,6 +226,7 @@ struct SessionUIState: Equatable {
     var isAlertVisual: Bool
     var canRemoveSudoers: Bool
     var lastDisplayWakeHint: String?
+    var virtualDisplayStatus: VirtualDisplayRuntimeStatus
 }
 
 // MARK: - Session Controller (2-Mode State Machine)
@@ -206,15 +249,23 @@ final class SessionController {
     private var lowBatteryWarningBanner: String?
     private var externalResetHealUptimes: [TimeInterval] = []
     private var isRemovingSudoers = false
+    private var virtualDisplayStatus: VirtualDisplayRuntimeStatus = .disabled
+    private var suppressVirtualDisplayRetryUntilReset = false
 
     var onStateChanged: ((SessionUIState) -> Void)?
+    var onVirtualDisplayUnexpectedlyTerminated: (() -> Void)?
 
     static let cooldownRestoreDelay: TimeInterval = 5 * 60
     static let maxHealsPerMinute = 3
 
-    init(backend: SessionBackend, storage: LedgerStorage) {
+    init(
+        backend: SessionBackend,
+        storage: LedgerStorage,
+        onVirtualDisplayUnexpectedlyTerminated: (() -> Void)? = nil
+    ) {
         self.backend = backend
         self.storage = storage
+        self.onVirtualDisplayUnexpectedlyTerminated = onVirtualDisplayUnexpectedlyTerminated
         self.preferences = storage.loadPreferences() ?? LidAwakePreferences()
         self.ledger = storage.loadLedger() ?? SessionLedger()
         self.snapshot = backend.readSnapshot(includeCustomPmset: true)
@@ -272,6 +323,7 @@ final class SessionController {
         }
 
         evaluateThermalAndBatteryHazards()
+        syncVirtualDisplayIfNeeded()
         emitState()
     }
 
@@ -348,6 +400,8 @@ final class SessionController {
             if snapshot.clamshellClosed == .yes && preferences.autoLowPower {
                 _ = ensureLowPowerForCurrentSource(allowInteractivePrompt: allowInteractivePrompt)
             }
+            suppressVirtualDisplayRetryUntilReset = false
+            syncVirtualDisplayIfNeeded()
             lastClamshellClosed = snapshot.clamshellClosed
             storage.saveLedger(ledger)
             emitState()
@@ -414,19 +468,24 @@ final class SessionController {
         }
 
         externalResetHealUptimes.removeAll()
+        suppressVirtualDisplayRetryUntilReset = false
 
         // Key design: while lid is OPEN, keep full speed (do NOT enable low power).
-        // Only if lid is ALREADY closed when enabled, engage low power + display sleep immediately.
+        // Only if lid is ALREADY closed when enabled, engage low power + virtual display (or display sleep if no external/virtual screen).
+        syncVirtualDisplayIfNeeded()
         if snapshot.clamshellClosed == .yes {
             if preferences.autoLowPower {
                 _ = ensureLowPowerForCurrentSource(allowInteractivePrompt: allowInteractivePrompt)
             }
-            _ = backend.requestDisplaySleep()
+            if !backend.virtualDisplayDriver.hasAnyNonBuiltInOnlineDisplay() {
+                _ = backend.requestDisplaySleep()
+            }
         }
 
         refreshSnapshot(includeCustomPmset: true)
         lastClamshellClosed = snapshot.clamshellClosed
         evaluateThermalAndBatteryHazards()
+        syncVirtualDisplayIfNeeded()
         storage.saveLedger(ledger)
         emitState()
         return .success(())
@@ -467,6 +526,8 @@ final class SessionController {
         lowBatteryWarningBanner = nil
         lastDisplayWakeHint = nil
         externalResetHealUptimes.removeAll()
+        suppressVirtualDisplayRetryUntilReset = false
+        syncVirtualDisplayIfNeeded()
 
         refreshSnapshot(includeCustomPmset: true)
         lastClamshellClosed = snapshot.clamshellClosed
@@ -792,8 +853,13 @@ final class SessionController {
     }
 
     func updatePreferences(_ mutate: (inout LidAwakePreferences) -> Void) {
+        let oldEnabled = preferences.clamshellVirtualDisplayEnabled
+        let oldSpec = preferences.virtualDisplaySpec
         mutate(&preferences)
         storage.savePreferences(preferences)
+        if oldEnabled != preferences.clamshellVirtualDisplayEnabled || oldSpec != preferences.virtualDisplaySpec {
+            suppressVirtualDisplayRetryUntilReset = false
+        }
         if ledger.mode == .caffeine && snapshot.clamshellClosed == .yes {
             if preferences.autoLowPower {
                 refreshSnapshot(includeCustomPmset: true)
@@ -803,6 +869,34 @@ final class SessionController {
             }
         }
         evaluateThermalAndBatteryHazards()
+        syncVirtualDisplayIfNeeded()
+        emitState()
+    }
+
+    func shutdownForTermination() {
+        backend.virtualDisplayDriver.destroy()
+        virtualDisplayStatus = preferences.clamshellVirtualDisplayEnabled ? .standbyOpenLid : .disabled
+    }
+
+    func handleDisplayReconfiguration() {
+        refreshSnapshot(includeCustomPmset: false)
+        syncVirtualDisplayIfNeeded()
+        emitState()
+    }
+
+    func handleVirtualDisplayUnexpectedTermination() {
+        refreshSnapshot(includeCustomPmset: false)
+        // Guard against stale async callbacks arriving after lid open, mode switch, disable, protection lock, external screen attach, or fresh remount.
+        guard preferences.clamshellVirtualDisplayEnabled,
+              ledger.mode == .caffeine,
+              !ledger.protectionLocked,
+              snapshot.clamshellClosed == .yes,
+              backend.virtualDisplayDriver.activeDisplayID == nil,
+              !backend.virtualDisplayDriver.hasOtherNonBuiltInOnlineDisplay(excluding: nil) else {
+            return
+        }
+        suppressVirtualDisplayRetryUntilReset = true
+        virtualDisplayStatus = .failed("虚拟屏已被系统断开，请重新开合盖或重开开关")
         emitState()
     }
 
@@ -821,6 +915,7 @@ final class SessionController {
         refreshSnapshot(includeCustomPmset: includeCustomPmset)
         lastClamshellClosed = snapshot.clamshellClosed
         guardCaffeineAgainstExternalReset()
+        syncVirtualDisplayIfNeeded()
         emitState()
     }
 
@@ -835,25 +930,35 @@ final class SessionController {
         guardCaffeineAgainstExternalReset()
 
         if ledger.mode == .caffeine {
-            // Lid CLOSED transition: display off + auto low power
+            // Lid CLOSED transition: virtual display (if enabled) + display sleep (only when no external/virtual screen) + auto low power
             if prevClosed != .yes && snapshot.clamshellClosed == .yes {
-                let nowUptime = backend.monotonicUptime()
-                if nowUptime - lastLidCloseDisplaySleepUptime > 3.0 {
-                    lastLidCloseDisplaySleepUptime = nowUptime
-                    _ = backend.requestDisplaySleep()
+                suppressVirtualDisplayRetryUntilReset = false
+                syncVirtualDisplayIfNeeded()
+                if !backend.virtualDisplayDriver.hasAnyNonBuiltInOnlineDisplay() {
+                    let nowUptime = backend.monotonicUptime()
+                    if nowUptime - lastLidCloseDisplaySleepUptime > 3.0 {
+                        lastLidCloseDisplaySleepUptime = nowUptime
+                        _ = backend.requestDisplaySleep()
+                    }
                 }
                 if preferences.autoLowPower {
                     refreshSnapshot(includeCustomPmset: true)
                     _ = ensureLowPowerForCurrentSource(allowInteractivePrompt: false)
                 }
             }
-            // Lid OPENED transition: immediately restore full speed (unless waiting for thermal cooldown)
+            // Lid OPENED transition: immediately destroy virtual display & restore full speed (unless waiting for thermal cooldown)
             else if prevClosed == .yes && snapshot.clamshellClosed == .no {
+                suppressVirtualDisplayRetryUntilReset = false
+                syncVirtualDisplayIfNeeded()
                 if !ledger.pendingCooldownLowPowerRestore {
                     _ = restoreManagedLowPowerModes(allowInteractivePrompt: false)
                     refreshSnapshot(includeCustomPmset: true)
                 }
+            } else {
+                syncVirtualDisplayIfNeeded()
             }
+        } else {
+            syncVirtualDisplayIfNeeded()
         }
 
         emitState()
@@ -959,6 +1064,7 @@ final class SessionController {
         }
 
         evaluateThermalAndBatteryHazards()
+        syncVirtualDisplayIfNeeded()
         emitState()
     }
 
@@ -987,6 +1093,7 @@ final class SessionController {
             monotonicDeadline = nil
             ledger.sleepDisabled = ManagedResourceRecord()
             ledger.conflictNotice = "检测到外部程序（如 UU 远程）持续重置休眠，已暂停咖啡因模式以防冲突。"
+            syncVirtualDisplayIfNeeded()
             _ = restoreManagedLowPowerModes(allowInteractivePrompt: false)
             storage.saveLedger(ledger)
             return
@@ -1022,6 +1129,7 @@ final class SessionController {
                 ledger.sleepDisabled = ManagedResourceRecord()
             }
             ledger.conflictNotice = "外部程序重置了休眠且自动恢复失败：\(err.localizedDescription)"
+            syncVirtualDisplayIfNeeded()
             _ = restoreManagedLowPowerModes(allowInteractivePrompt: false)
             storage.saveLedger(ledger)
         }
@@ -1034,6 +1142,7 @@ final class SessionController {
             ledger.mode = .normal
             ledger.deadlineEpoch = nil
             monotonicDeadline = nil
+            syncVirtualDisplayIfNeeded()
             _ = restoreManagedLowPowerModes(allowInteractivePrompt: false)
             storage.saveLedger(ledger)
         case .failure(let err):
@@ -1122,6 +1231,7 @@ final class SessionController {
         ledger.mode = .normal
         ledger.deadlineEpoch = nil
         monotonicDeadline = nil
+        syncVirtualDisplayIfNeeded()
         let hasManagedLowPower = ledger.batteryLowPower.ownedByApp || ledger.batteryLowPower.pendingRestore
             || ledger.acLowPower.ownedByApp || ledger.acLowPower.pendingRestore
         if preserveLowPowerForCooldown && hasManagedLowPower {
@@ -1456,8 +1566,65 @@ final class SessionController {
             bannerText: banner,
             isAlertVisual: isAlert,
             canRemoveSudoers: !ledger.hasAnyPendingRestore && ledger.mode == .normal && !isRemovingSudoers,
-            lastDisplayWakeHint: lastDisplayWakeHint
+            lastDisplayWakeHint: lastDisplayWakeHint,
+            virtualDisplayStatus: virtualDisplayStatus
         )
+    }
+
+    private func syncVirtualDisplayIfNeeded() {
+        let driver = backend.virtualDisplayDriver
+
+        guard preferences.clamshellVirtualDisplayEnabled else {
+            driver.destroy()
+            suppressVirtualDisplayRetryUntilReset = false
+            virtualDisplayStatus = .disabled
+            return
+        }
+
+        if ledger.protectionLocked {
+            driver.destroy()
+            virtualDisplayStatus = .standbyProtectionLocked
+            return
+        }
+
+        guard ledger.mode == .caffeine else {
+            driver.destroy()
+            virtualDisplayStatus = .standbyNormalMode
+            return
+        }
+
+        guard snapshot.clamshellClosed == .yes else {
+            driver.destroy()
+            suppressVirtualDisplayRetryUntilReset = false
+            virtualDisplayStatus = .standbyOpenLid
+            return
+        }
+
+        // If another non-built-in display (e.g. physical monitor or third-party virtual screen) is already online,
+        // do not stack a duplicate virtual screen on top of it.
+        if driver.hasOtherNonBuiltInOnlineDisplay(excluding: driver.activeDisplayID) {
+            driver.destroy()
+            virtualDisplayStatus = .skippedExternalDisplayPresent
+            return
+        }
+
+        if suppressVirtualDisplayRetryUntilReset {
+            if case .failed = virtualDisplayStatus {
+                return
+            }
+        }
+
+        let spec = preferences.virtualDisplaySpec
+        let res = driver.createOrUpdate(spec: spec) { [weak self] in
+            self?.onVirtualDisplayUnexpectedlyTerminated?()
+        }
+        switch res {
+        case .success(let displayID):
+            virtualDisplayStatus = .active(displayID: displayID, spec: spec)
+        case .failure(let err):
+            suppressVirtualDisplayRetryUntilReset = true
+            virtualDisplayStatus = .failed(err.localizedDescription)
+        }
     }
 
     private func emitState() {
