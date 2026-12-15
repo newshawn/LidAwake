@@ -268,6 +268,7 @@ protocol SessionBackend: AnyObject {
     func requestSystemSleep() -> Result<Void, PowerEngineError>
     func readDisplaySleepPreventers() -> [String]
     func readActiveRemoteControlClient() -> String?
+    func isScreenLocked() -> Bool
     func nowDate() -> Date
     func monotonicUptime() -> TimeInterval
 }
@@ -303,6 +304,10 @@ final class LivePowerBackend: SessionBackend {
         HardwarePowerReader.readActiveRemoteControlClient()
     }
 
+    func isScreenLocked() -> Bool {
+        HardwarePowerReader.isSessionScreenLocked()
+    }
+
     func nowDate() -> Date {
         Date()
     }
@@ -328,6 +333,9 @@ struct SessionUIState: Equatable {
     var canRemoveSudoers: Bool
     var lastDisplayWakeHint: String?
     var virtualDisplayStatus: VirtualDisplayRuntimeStatus
+    var shouldMonitorLocalInputForRemoteTakeover: Bool = false
+    var shouldPollRemoteControlFast: Bool = false
+    var shouldObserveDisplayReconfiguration: Bool = false
 }
 
 // MARK: - Session Controller (2-Mode State Machine)
@@ -354,6 +362,8 @@ final class SessionController {
     private var suppressVirtualDisplayRetryUntilReset = false
     private var activeRemoteControlClient: String? = nil
     private var lastRemoteControlSeenUptime: TimeInterval? = nil
+    private var localInputOverrideActive = false
+    private var isSystemSleeping = false
 
     var onStateChanged: ((SessionUIState) -> Void)?
     var onVirtualDisplayUnexpectedlyTerminated: (() -> Void)?
@@ -453,7 +463,10 @@ final class SessionController {
             return .failure(.permissionMissing("正在移除免密规则，请稍后再开启咖啡因模式。"))
         }
 
+        let prevClosed = lastClamshellClosed
         refreshSnapshot(includeCustomPmset: true)
+        isSystemSleeping = false
+        applyClamshellEdgeIfChanged(prevClosed: prevClosed, triggerClosedLidActions: false)
 
         if preferences.protectOnCriticalThermal && snapshot.thermalPressure == .critical {
             if preauthorizedSleepDisabledOn && snapshot.sleepDisabled == .yes {
@@ -612,7 +625,10 @@ final class SessionController {
 
     @discardableResult
     func stopToNormal(allowInteractivePrompt: Bool = true) -> Result<Void, PowerEngineError> {
+        let prevClosed = lastClamshellClosed
         refreshSnapshot(includeCustomPmset: true)
+        isSystemSleeping = false
+        applyClamshellEdgeIfChanged(prevClosed: prevClosed, triggerClosedLidActions: false)
 
         if ledger.sleepDisabled.ownedByApp || ledger.sleepDisabled.pendingRestore || snapshot.sleepDisabled == .yes {
             let wasPendingRestore = ledger.sleepDisabled.pendingRestore
@@ -648,8 +664,9 @@ final class SessionController {
         suppressVirtualDisplayRetryUntilReset = false
         syncVirtualDisplayIfNeeded()
 
+        let postStopPrevClosed = lastClamshellClosed
         refreshSnapshot(includeCustomPmset: true)
-        lastClamshellClosed = snapshot.clamshellClosed
+        applyClamshellEdgeIfChanged(prevClosed: postStopPrevClosed, triggerClosedLidActions: false)
         storage.saveLedger(ledger)
         emitState()
         return .success(())
@@ -961,22 +978,81 @@ final class SessionController {
         emitState()
     }
 
-    /// Switch back to Normal mode (restore LPM & clear SleepDisabled) and sleep immediately.
+    /// Switch back to Normal mode (restore LPM & clear SleepDisabled), restore physical display, and sleep immediately.
     @discardableResult
     func sleepNow(allowInteractivePrompt: Bool = true) -> Result<Void, PowerEngineError> {
         let stopRes = stopToNormal(allowInteractivePrompt: allowInteractivePrompt)
         if case .failure(let err) = stopRes {
             return .failure(err)
         }
-        return backend.requestSystemSleep()
+        isSystemSleeping = true
+        teardownVirtualDisplay(requestSleepAfterDisconnect: false)
+        activeRemoteControlClient = nil
+        lastRemoteControlSeenUptime = nil
+        localInputOverrideActive = false
+        virtualDisplayStatus = standbyStatusForCurrentMode()
+        emitState()
+        let sleepRes = backend.requestSystemSleep()
+        if case .failure = sleepRes {
+            isSystemSleeping = false
+            syncVirtualDisplayIfNeeded()
+            emitState()
+        }
+        return sleepRes
+    }
+
+    func handleSystemWillSleep() {
+        isSystemSleeping = true
+        teardownVirtualDisplay(requestSleepAfterDisconnect: false)
+        activeRemoteControlClient = nil
+        lastRemoteControlSeenUptime = nil
+        localInputOverrideActive = false
+        virtualDisplayStatus = standbyStatusForCurrentMode()
+        emitState()
+    }
+
+    func handleScreenLockStateChanged() {
+        guard !isSystemSleeping,
+              !ledger.protectionLocked,
+              preferences.clamshellVirtualDisplayMode == .autoOnRemote else {
+            return
+        }
+        let prevStatus = virtualDisplayStatus
+        syncVirtualDisplayIfNeeded()
+        if virtualDisplayStatus != prevStatus {
+            emitState()
+        }
+    }
+
+    /// Invoked when genuine local physical keyboard/trackpad/mouse input is detected while open-lid remote virtual display is active.
+    func handleLocalHardwareInputDetected() {
+        let prevClosed = lastClamshellClosed
+        refreshSnapshot(includeCustomPmset: false)
+        applyClamshellEdgeIfChanged(prevClosed: prevClosed, triggerClosedLidActions: false)
+        guard preferences.clamshellVirtualDisplayMode == .autoOnRemote,
+              !ledger.protectionLocked,
+              !isSystemSleeping,
+              snapshot.clamshellClosed != .yes,
+              virtualDisplayStatus.isActive else {
+            return
+        }
+        localInputOverrideActive = true
+        let client = activeRemoteControlClient
+        teardownVirtualDisplay(requestSleepAfterDisconnect: false)
+        virtualDisplayStatus = .standbyLocalInputOverride(remoteClient: client)
+        emitState()
     }
 
     func updatePreferences(_ mutate: (inout LidAwakePreferences) -> Void) {
+        isSystemSleeping = false
         let oldMode = preferences.clamshellVirtualDisplayMode
         let oldSpec = preferences.virtualDisplaySpec
         let oldAutoLowPower = preferences.autoLowPower
         mutate(&preferences)
         storage.savePreferences(preferences)
+        if oldMode != preferences.clamshellVirtualDisplayMode {
+            localInputOverrideActive = false
+        }
         if oldMode != preferences.clamshellVirtualDisplayMode || oldSpec != preferences.virtualDisplaySpec {
             suppressVirtualDisplayRetryUntilReset = false
         }
@@ -994,10 +1070,12 @@ final class SessionController {
     }
 
     func shutdownForTermination() {
-        teardownVirtualDisplay(requestSleepAfterIfClosed: false)
+        isSystemSleeping = false
+        teardownVirtualDisplay(requestSleepAfterDisconnect: false)
         activeRemoteControlClient = nil
         lastRemoteControlSeenUptime = nil
-        virtualDisplayStatus = preferences.clamshellVirtualDisplayMode.isEnabled ? .standbyOpenLid : .disabled
+        localInputOverrideActive = false
+        virtualDisplayStatus = standbyStatusForCurrentMode()
     }
 
     func handleDisplayReconfiguration() {
@@ -1015,10 +1093,17 @@ final class SessionController {
             }
         }
         // Guard against stale async callbacks arriving after lid open, mode switch, disable, protection lock, external screen attach, or fresh remount.
-        guard preferences.clamshellVirtualDisplayMode.isEnabled,
-              ledger.mode == .caffeine,
+        let modeAllowsCurrentState: Bool
+        switch preferences.clamshellVirtualDisplayMode {
+        case .off:
+            modeAllowsCurrentState = false
+        case .autoOnRemote:
+            modeAllowsCurrentState = !localInputOverrideActive
+        case .alwaysOnClosed:
+            modeAllowsCurrentState = (ledger.mode == .caffeine && snapshot.clamshellClosed == .yes)
+        }
+        guard modeAllowsCurrentState,
               !ledger.protectionLocked,
-              snapshot.clamshellClosed == .yes,
               backend.virtualDisplayDriver.activeDisplayID == nil,
               !backend.virtualDisplayDriver.hasOtherNonBuiltInOnlineDisplay(excluding: nil) else {
             return
@@ -1040,27 +1125,36 @@ final class SessionController {
 
     func refresh(includeCustomPmset: Bool = false) {
         sudoers = backend.inspectSudoers()
+        let prevClosed = lastClamshellClosed
         refreshSnapshot(includeCustomPmset: includeCustomPmset)
-        lastClamshellClosed = snapshot.clamshellClosed
         guardCaffeineAgainstExternalReset()
+        applyClamshellEdgeIfChanged(prevClosed: prevClosed, triggerClosedLidActions: true)
         syncVirtualDisplayIfNeeded()
         emitState()
     }
 
     // MARK: - System Event Handlers
 
-    func handleRootDomainChanged() {
-        let prevClosed = lastClamshellClosed
-        refreshSnapshot(includeCustomPmset: false)
+    private func standbyStatusForCurrentMode() -> VirtualDisplayRuntimeStatus {
+        switch preferences.clamshellVirtualDisplayMode {
+        case .off:
+            return .disabled
+        case .autoOnRemote:
+            return .standbyWaitingForRemote
+        case .alwaysOnClosed:
+            return (ledger.mode == .caffeine) ? .standbyOpenLid : .standbyNormalMode
+        }
+    }
+
+    /// Single source of truth for lid open/close edges so `refresh()`, `pollRemoteControlSession()`,
+    /// `handleScreensDidWake()`, and `handleRootDomainChanged()` never swallow lid-open takeover or closed-lid LPM/sleep.
+    private func applyClamshellEdgeIfChanged(prevClosed: TriStateBool, triggerClosedLidActions: Bool) {
         lastClamshellClosed = snapshot.clamshellClosed
 
-        // Immediately defend active caffeine mode if an external daemon (e.g., UURemote) resets SleepDisabled to 0
-        guardCaffeineAgainstExternalReset()
-
-        if ledger.mode == .caffeine {
-            // Lid CLOSED transition: virtual display (if enabled) + display sleep (only when no external/virtual screen) + auto low power
-            if prevClosed != .yes && snapshot.clamshellClosed == .yes {
-                suppressVirtualDisplayRetryUntilReset = false
+        if prevClosed != .yes && snapshot.clamshellClosed == .yes {
+            localInputOverrideActive = false
+            suppressVirtualDisplayRetryUntilReset = false
+            if triggerClosedLidActions && ledger.mode == .caffeine && !isSystemSleeping {
                 syncVirtualDisplayIfNeeded()
                 if !backend.virtualDisplayDriver.hasAnyNonBuiltInOnlineDisplay() {
                     let nowUptime = backend.monotonicUptime()
@@ -1074,21 +1168,41 @@ final class SessionController {
                     _ = ensureLowPowerForCurrentSource(allowInteractivePrompt: false)
                 }
             }
-            // Lid OPEN state: destroy virtual display & restore full speed even if refresh() or transient .unknown updated lastClamshellClosed first
-            else if snapshot.clamshellClosed == .no {
-                suppressVirtualDisplayRetryUntilReset = false
-                syncVirtualDisplayIfNeeded()
-                if !ledger.pendingCooldownLowPowerRestore && hasManagedOrPendingLowPower {
-                    _ = restoreManagedLowPowerModes(allowInteractivePrompt: false)
-                    refreshSnapshot(includeCustomPmset: true)
-                }
-            } else {
-                syncVirtualDisplayIfNeeded()
+        } else if prevClosed == .yes && snapshot.clamshellClosed == .no {
+            isSystemSleeping = false
+            suppressVirtualDisplayRetryUntilReset = false
+            if preferences.clamshellVirtualDisplayMode == .autoOnRemote,
+               (virtualDisplayStatus.isActive || activeRemoteControlClient != nil) {
+                localInputOverrideActive = true
             }
-        } else {
-            syncVirtualDisplayIfNeeded()
+            if ledger.mode == .caffeine,
+               !ledger.pendingCooldownLowPowerRestore,
+               hasManagedOrPendingLowPower {
+                _ = restoreManagedLowPowerModes(allowInteractivePrompt: false)
+                refreshSnapshot(includeCustomPmset: true)
+            }
+        }
+    }
+
+    func handleRootDomainChanged() {
+        let prevClosed = lastClamshellClosed
+        refreshSnapshot(includeCustomPmset: false)
+
+        // Immediately defend active caffeine mode if an external daemon (e.g., UURemote) resets SleepDisabled to 0
+        guardCaffeineAgainstExternalReset()
+
+        applyClamshellEdgeIfChanged(prevClosed: prevClosed, triggerClosedLidActions: true)
+
+        // Ensure open-lid LPM restore even if prevClosed was already .no/.unknown due to a prior race.
+        if ledger.mode == .caffeine,
+           snapshot.clamshellClosed == .no,
+           !ledger.pendingCooldownLowPowerRestore,
+           hasManagedOrPendingLowPower {
+            _ = restoreManagedLowPowerModes(allowInteractivePrompt: false)
+            refreshSnapshot(includeCustomPmset: true)
         }
 
+        syncVirtualDisplayIfNeeded()
         emitState()
     }
 
@@ -1120,16 +1234,16 @@ final class SessionController {
     }
 
     func handleScreensDidWake() {
-        // Refresh clamshell state first so a lid-open wake racing ahead of IOPMrootDomain never mounts on stale .yes.
+        // Screen woke -> system is no longer sleeping; refresh clamshell state via unified edge handler.
+        isSystemSleeping = false
+        let prevClosed = lastClamshellClosed
         refreshSnapshot(includeCustomPmset: false)
-        lastClamshellClosed = snapshot.clamshellClosed
+        applyClamshellEdgeIfChanged(prevClosed: prevClosed, triggerClosedLidActions: false)
 
-        // Immediate auto-mount hook: if closed-lid caffeine screen was woken by an incoming remote session (e.g., UU Remote),
-        // mount the 30Hz virtual display and shut off the physical built-in panel right away.
-        if ledger.mode == .caffeine,
-           !ledger.protectionLocked,
-           preferences.clamshellVirtualDisplayMode == .autoOnRemote,
-           (snapshot.clamshellClosed == .yes || virtualDisplayStatus.isActive) {
+        // Immediate auto-mount hook in BOTH Normal and Caffeine modes: if a sleeping screen was woken by an incoming
+        // remote session (e.g., UU Remote), mount the 30Hz virtual display and shut off the physical built-in panel right away.
+        if !ledger.protectionLocked,
+           preferences.clamshellVirtualDisplayMode == .autoOnRemote {
             syncVirtualDisplayIfNeeded()
         }
 
@@ -1143,18 +1257,18 @@ final class SessionController {
         emitState()
     }
 
-    /// Lightweight periodic poll invoked only while closed-lid caffeine (or an active virtual display) is in `.autoOnRemote` mode.
+    /// Lightweight periodic poll invoked in `.autoOnRemote` while remote virtual display / local override is active,
+    /// or while closed-lid caffeine is waiting for a remote session.
     func pollRemoteControlSession() {
-        guard ledger.mode == .caffeine,
+        guard !isSystemSleeping,
               !ledger.protectionLocked,
               preferences.clamshellVirtualDisplayMode == .autoOnRemote else {
             return
         }
+        let prevClosed = lastClamshellClosed
         refreshSnapshot(includeCustomPmset: false)
-        lastClamshellClosed = snapshot.clamshellClosed
-        guard snapshot.clamshellClosed == .yes || virtualDisplayStatus.isActive else {
-            return
-        }
+        applyClamshellEdgeIfChanged(prevClosed: prevClosed, triggerClosedLidActions: true)
+
         let prevStatus = virtualDisplayStatus
         syncVirtualDisplayIfNeeded()
         if virtualDisplayStatus != prevStatus {
@@ -1163,13 +1277,17 @@ final class SessionController {
     }
 
     func handleSystemDidWake() {
+        isSystemSleeping = false
+        let prevClosed = lastClamshellClosed
         refreshSnapshot(includeCustomPmset: true)
+        applyClamshellEdgeIfChanged(prevClosed: prevClosed, triggerClosedLidActions: false)
         if ledger.pendingCooldownLowPowerRestore && snapshot.thermalPressure <= .fair {
             if ledger.cooldownStartedEpoch == nil {
                 ledger.cooldownStartedEpoch = backend.nowDate().timeIntervalSince1970
                 storage.saveLedger(ledger)
             }
         }
+        syncVirtualDisplayIfNeeded()
         emitState()
     }
 
@@ -1719,6 +1837,22 @@ final class SessionController {
             || snapshot.thermalPressure >= .serious
             || (lowBatteryWarningBanner != nil)
 
+        let monitorLocalInput = !isSystemSleeping
+            && virtualDisplayStatus.isActive
+            && preferences.clamshellVirtualDisplayMode == .autoOnRemote
+            && snapshot.clamshellClosed != .yes
+        let pollRemoteFast = !isSystemSleeping
+            && !ledger.protectionLocked
+            && preferences.clamshellVirtualDisplayMode == .autoOnRemote
+            && (virtualDisplayStatus.isActive
+                || localInputOverrideActive
+                || (ledger.mode == .caffeine && snapshot.clamshellClosed == .yes))
+        let observeReconfig = !isSystemSleeping
+            && !ledger.protectionLocked
+            && (virtualDisplayStatus.isActive
+                || preferences.clamshellVirtualDisplayMode == .autoOnRemote
+                || (ledger.mode == .caffeine && preferences.clamshellVirtualDisplayMode == .alwaysOnClosed))
+
         return SessionUIState(
             mode: ledger.mode,
             snapshot: snapshot,
@@ -1732,11 +1866,14 @@ final class SessionController {
             isAlertVisual: isAlert,
             canRemoveSudoers: !ledger.hasAnyPendingRestore && ledger.mode == .normal && !isRemovingSudoers,
             lastDisplayWakeHint: lastDisplayWakeHint,
-            virtualDisplayStatus: virtualDisplayStatus
+            virtualDisplayStatus: virtualDisplayStatus,
+            shouldMonitorLocalInputForRemoteTakeover: monitorLocalInput,
+            shouldPollRemoteControlFast: pollRemoteFast,
+            shouldObserveDisplayReconfiguration: observeReconfig
         )
     }
 
-    private func teardownVirtualDisplay(requestSleepAfterIfClosed: Bool) {
+    private func teardownVirtualDisplay(requestSleepAfterDisconnect: Bool) {
         let driver = backend.virtualDisplayDriver
         let previousVirtualID = driver.activeDisplayID
         let wasActive = (previousVirtualID != nil || driver.isBuiltInDisplaySuppressed)
@@ -1755,11 +1892,10 @@ final class SessionController {
             }
         }
 
-        if requestSleepAfterIfClosed,
-           (wasActive || wasFailed),
-           ledger.mode == .caffeine,
+        if requestSleepAfterDisconnect,
+           (wasActive || (wasFailed && snapshot.clamshellClosed == .yes)),
+           !isSystemSleeping,
            !ledger.protectionLocked,
-           snapshot.clamshellClosed == .yes,
            !driver.hasOtherNonBuiltInOnlineDisplay(excluding: previousVirtualID) {
             _ = backend.requestDisplaySleep()
         }
@@ -1769,11 +1905,21 @@ final class SessionController {
         let driver = backend.virtualDisplayDriver
         let mode = preferences.clamshellVirtualDisplayMode
 
+        if isSystemSleeping {
+            activeRemoteControlClient = nil
+            lastRemoteControlSeenUptime = nil
+            localInputOverrideActive = false
+            teardownVirtualDisplay(requestSleepAfterDisconnect: false)
+            virtualDisplayStatus = standbyStatusForCurrentMode()
+            return
+        }
+
         guard mode != .off else {
             activeRemoteControlClient = nil
             lastRemoteControlSeenUptime = nil
+            localInputOverrideActive = false
             suppressVirtualDisplayRetryUntilReset = false
-            teardownVirtualDisplay(requestSleepAfterIfClosed: true)
+            teardownVirtualDisplay(requestSleepAfterDisconnect: ledger.mode == .caffeine && snapshot.clamshellClosed == .yes)
             virtualDisplayStatus = .disabled
             return
         }
@@ -1781,44 +1927,78 @@ final class SessionController {
         if ledger.protectionLocked {
             activeRemoteControlClient = nil
             lastRemoteControlSeenUptime = nil
-            teardownVirtualDisplay(requestSleepAfterIfClosed: false)
+            localInputOverrideActive = false
+            teardownVirtualDisplay(requestSleepAfterDisconnect: false)
             virtualDisplayStatus = .standbyProtectionLocked
             return
         }
 
-        guard ledger.mode == .caffeine else {
+        if mode == .alwaysOnClosed {
             activeRemoteControlClient = nil
             lastRemoteControlSeenUptime = nil
-            teardownVirtualDisplay(requestSleepAfterIfClosed: false)
-            virtualDisplayStatus = .standbyNormalMode
-            return
-        }
+            localInputOverrideActive = false
 
-        guard snapshot.clamshellClosed == .yes else {
-            activeRemoteControlClient = nil
-            lastRemoteControlSeenUptime = nil
-            suppressVirtualDisplayRetryUntilReset = false
-            teardownVirtualDisplay(requestSleepAfterIfClosed: false)
-            virtualDisplayStatus = .standbyOpenLid
-            return
-        }
+            guard ledger.mode == .caffeine else {
+                teardownVirtualDisplay(requestSleepAfterDisconnect: false)
+                virtualDisplayStatus = .standbyNormalMode
+                return
+            }
 
-        // If another non-built-in display (e.g. physical monitor or third-party virtual screen) is already online,
-        // do not stack a duplicate virtual screen on top of it or touch the built-in display.
-        if driver.hasOtherNonBuiltInOnlineDisplay(excluding: driver.activeDisplayID) {
-            activeRemoteControlClient = nil
-            lastRemoteControlSeenUptime = nil
-            teardownVirtualDisplay(requestSleepAfterIfClosed: false)
-            virtualDisplayStatus = .skippedExternalDisplayPresent
-            return
-        }
+            guard snapshot.clamshellClosed == .yes else {
+                suppressVirtualDisplayRetryUntilReset = false
+                teardownVirtualDisplay(requestSleepAfterDisconnect: false)
+                virtualDisplayStatus = .standbyOpenLid
+                return
+            }
 
-        if mode == .autoOnRemote {
+            if driver.hasOtherNonBuiltInOnlineDisplay(excluding: driver.activeDisplayID) {
+                teardownVirtualDisplay(requestSleepAfterDisconnect: false)
+                virtualDisplayStatus = .skippedExternalDisplayPresent
+                return
+            }
+        } else {
+            // `.autoOnRemote`: active across BOTH Normal and Caffeine modes, open OR closed lid.
+            // If another physical/external monitor is online, stay completely out of the way.
+            if driver.hasOtherNonBuiltInOnlineDisplay(excluding: driver.activeDisplayID) {
+                activeRemoteControlClient = nil
+                lastRemoteControlSeenUptime = nil
+                localInputOverrideActive = false
+                teardownVirtualDisplay(requestSleepAfterDisconnect: false)
+                virtualDisplayStatus = .skippedExternalDisplayPresent
+                return
+            }
+
             let now = backend.monotonicUptime()
             if let remoteClient = backend.readActiveRemoteControlClient() {
                 activeRemoteControlClient = remoteClient
                 lastRemoteControlSeenUptime = now
+
+                if localInputOverrideActive && snapshot.clamshellClosed != .yes {
+                    teardownVirtualDisplay(requestSleepAfterDisconnect: false)
+                    virtualDisplayStatus = .standbyLocalInputOverride(remoteClient: remoteClient)
+                    return
+                }
+                if snapshot.clamshellClosed == .yes {
+                    localInputOverrideActive = false
+                }
+                // On an open-lid Lock Screen, macOS blocks user-space global input monitoring, so do NOT suppress
+                // the built-in display while open & locked (otherwise a user walking up cannot take over locally).
+                if snapshot.clamshellClosed != .yes && backend.isScreenLocked() {
+                    teardownVirtualDisplay(requestSleepAfterDisconnect: false)
+                    virtualDisplayStatus = .standbyScreenLocked
+                    return
+                }
             } else {
+                if localInputOverrideActive {
+                    // Remote session ended after local takeover: reset override without sleeping the user's active screen.
+                    localInputOverrideActive = false
+                    activeRemoteControlClient = nil
+                    lastRemoteControlSeenUptime = nil
+                    suppressVirtualDisplayRetryUntilReset = false
+                    teardownVirtualDisplay(requestSleepAfterDisconnect: false)
+                    virtualDisplayStatus = .standbyWaitingForRemote
+                    return
+                }
                 if driver.activeDisplayID != nil,
                    let lastSeen = lastRemoteControlSeenUptime,
                    now - lastSeen < Self.remoteDisconnectGraceSeconds {
@@ -1828,13 +2008,11 @@ final class SessionController {
                 activeRemoteControlClient = nil
                 lastRemoteControlSeenUptime = nil
                 suppressVirtualDisplayRetryUntilReset = false
-                teardownVirtualDisplay(requestSleepAfterIfClosed: true)
+                // Remote ended on its own (open or closed lid): restore physical panel, destroy virtual display, and re-sleep screen.
+                teardownVirtualDisplay(requestSleepAfterDisconnect: true)
                 virtualDisplayStatus = .standbyWaitingForRemote
                 return
             }
-        } else {
-            activeRemoteControlClient = nil
-            lastRemoteControlSeenUptime = nil
         }
 
         if suppressVirtualDisplayRetryUntilReset {

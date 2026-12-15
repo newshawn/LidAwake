@@ -103,10 +103,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var controller: SessionController?
     private var eventMonitor: SystemEventMonitor?
     private var displayReconfigObserver: DisplayReconfigurationObserver?
+    private let localInputMonitor = LiveLocalHardwareInputMonitor()
+    private var localInputMonitorActive = false
+    private var lastMonitoredVirtualSpec: VirtualDisplaySpec?
     private var backgroundTimer: DispatchSourceTimer?
     private var caffeineGuardTimer: DispatchSourceTimer?
-    private var caffeineGuardTickCount: UInt64 = 0
+    private var remotePollTimer: DispatchSourceTimer?
     private var signalSources: [DispatchSourceSignal] = []
+    private var distributedObservers: [NSObjectProtocol] = []
     private var lastEmittedEngineState: SessionUIState?
 
     private let spacingService = MenuBarSpacingService()
@@ -242,8 +246,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ctrl.onStateChanged = { [weak self] state in
                 guard let self else { return }
                 self.updateCaffeineGuardTimerOnEngineQueue(active: state.mode == .caffeine && !state.protectionLocked)
-                self.updateDisplayReconfigObserverOnEngineQueue(
-                    active: state.mode == .caffeine && state.preferences.clamshellVirtualDisplayMode.isEnabled && !state.protectionLocked
+                self.updateRemotePollTimerOnEngineQueue(active: state.shouldPollRemoteControlFast)
+                self.updateDisplayReconfigObserverOnEngineQueue(active: state.shouldObserveDisplayReconfiguration)
+                self.updateLocalInputMonitorOnEngineQueue(
+                    active: state.shouldMonitorLocalInputForRemoteTakeover,
+                    spec: state.virtualDisplayStatus.activeSpec
                 )
                 if self.lastEmittedEngineState == state {
                     return
@@ -276,8 +283,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let initial = ctrl.currentUIState()
             self.lastEmittedEngineState = initial
             self.updateCaffeineGuardTimerOnEngineQueue(active: initial.mode == .caffeine && !initial.protectionLocked)
-            self.updateDisplayReconfigObserverOnEngineQueue(
-                active: initial.mode == .caffeine && initial.preferences.clamshellVirtualDisplayMode.isEnabled && !initial.protectionLocked
+            self.updateRemotePollTimerOnEngineQueue(active: initial.shouldPollRemoteControlFast)
+            self.updateDisplayReconfigObserverOnEngineQueue(active: initial.shouldObserveDisplayReconfiguration)
+            self.updateLocalInputMonitorOnEngineQueue(
+                active: initial.shouldMonitorLocalInputForRemoteTakeover,
+                spec: initial.virtualDisplayStatus.activeSpec
             )
 
             DispatchQueue.main.async {
@@ -305,18 +315,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
         workspaceObservers.removeAll()
+        for observer in distributedObservers {
+            DistributedNotificationCenter.default().removeObserver(observer)
+        }
+        distributedObservers.removeAll()
         // Restore any suppressed built-in display and tear down virtual display before exiting.
+        localInputMonitor.stop()
         engineQueue.sync {
             self.backgroundTimer?.cancel()
             self.backgroundTimer = nil
             self.caffeineGuardTimer?.cancel()
             self.caffeineGuardTimer = nil
+            self.remotePollTimer?.cancel()
+            self.remotePollTimer = nil
             self.displayReconfigObserver?.stop()
             self.displayReconfigObserver = nil
+            self.localInputMonitorActive = false
+            self.lastMonitoredVirtualSpec = nil
             self.eventMonitor?.stop()
             self.eventMonitor = nil
             self.controller?.shutdownForTermination()
         }
+        // Final stop after engineQueue drains to cancel any queued async start.
+        localInputMonitor.stop()
         wpsCleanerController.stop()
         powerMonitorController.stop()
         inputSourceGuardController.stop()
@@ -352,24 +373,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if HardwarePowerReader.readRootDomainBoolProperty("SleepDisabled") == .no {
                     ctrl.handleRootDomainChanged()
                 }
-                self.caffeineGuardTickCount &+= 1
-                if self.caffeineGuardTickCount % 2 == 0,
-                   ctrl.preferences.clamshellVirtualDisplayMode == .autoOnRemote,
-                   (ctrl.snapshot.clamshellClosed == .yes || ctrl.currentUIState().virtualDisplayStatus.isActive) {
-                    ctrl.pollRemoteControlSession()
-                }
             }
             guardTimer.resume()
             caffeineGuardTimer = guardTimer
         } else {
             caffeineGuardTimer?.cancel()
             caffeineGuardTimer = nil
-            caffeineGuardTickCount = 0
+        }
+    }
+
+    /// Runs strictly on engineQueue. Schedules 2s remote-session polling ONLY while actively remote-controlled,
+    /// locally overridden during an active remote session, or waiting in closed-lid caffeine mode.
+    private func updateRemotePollTimerOnEngineQueue(active: Bool) {
+        if active {
+            guard remotePollTimer == nil else { return }
+            let timer = DispatchSource.makeTimerSource(queue: engineQueue)
+            timer.schedule(deadline: .now() + 2.0, repeating: 2.0, leeway: .milliseconds(200))
+            timer.setEventHandler { [weak self] in
+                self?.controller?.pollRemoteControlSession()
+            }
+            timer.resume()
+            remotePollTimer = timer
+        } else {
+            remotePollTimer?.cancel()
+            remotePollTimer = nil
+        }
+    }
+
+    /// Runs strictly on engineQueue. Activates local hardware input takeover monitoring ONLY while
+    /// an open-lid remote session has suppressed the physical built-in screen (zero main-thread wakeups when idle).
+    private func updateLocalInputMonitorOnEngineQueue(active: Bool, spec: VirtualDisplaySpec?) {
+        if active {
+            if !localInputMonitorActive {
+                localInputMonitorActive = true
+                lastMonitoredVirtualSpec = spec
+                localInputMonitor.start { [weak self] in
+                    self?.engineQueue.async {
+                        self?.controller?.handleLocalHardwareInputDetected()
+                    }
+                }
+            } else if spec != lastMonitoredVirtualSpec {
+                // Rearm 0.8s cursor-warp guard after hot-switching virtual display resolution/refresh rate.
+                lastMonitoredVirtualSpec = spec
+                localInputMonitor.rearmArmingWindow()
+            }
+        } else if localInputMonitorActive {
+            localInputMonitorActive = false
+            lastMonitoredVirtualSpec = nil
+            localInputMonitor.stop()
         }
     }
 
     /// Runs strictly on engineQueue. Registers CGDisplayReconfigurationCallback only while
-    /// clamshell virtual display is enabled in active caffeine mode so idle overhead stays zero.
+    /// virtual display auto/always management is active and not sleeping/locked.
     private func updateDisplayReconfigObserverOnEngineQueue(active: Bool) {
         if active {
             guard displayReconfigObserver == nil else { return }
@@ -496,11 +552,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cleanKeyboardItem.image = menuIcon("keyboard")
         menu.addItem(cleanKeyboardItem)
 
-        virtualDisplayMenuItem = NSMenuItem(title: "合盖远控虚拟屏", action: nil, keyEquivalent: "")
+        virtualDisplayMenuItem = NSMenuItem(title: "远控虚拟屏", action: nil, keyEquivalent: "")
         virtualDisplayMenuItem.image = menuIcon("display.2")
         let virtualDisplaySubmenu = NSMenu()
 
-        let vdModeHeader = NSMenuItem(title: "触发模式（仅咖啡因模式合盖生效）", action: nil, keyEquivalent: "")
+        let vdModeHeader = NSMenuItem(title: "触发模式", action: nil, keyEquivalent: "")
         vdModeHeader.isEnabled = false
         virtualDisplaySubmenu.addItem(vdModeHeader)
 
@@ -1070,15 +1126,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.state = (mode == vdMode) ? .on : .off
         }
         if case .active = state.virtualDisplayStatus {
-            virtualDisplayMenuItem.title = "合盖远控虚拟屏（已挂载）"
+            virtualDisplayMenuItem.title = "远控虚拟屏（已挂载）"
+        } else if case .standbyLocalInputOverride = state.virtualDisplayStatus {
+            virtualDisplayMenuItem.title = "远控虚拟屏（本地接管）"
         } else if case .failed = state.virtualDisplayStatus {
-            virtualDisplayMenuItem.title = "合盖远控虚拟屏（异常）"
+            virtualDisplayMenuItem.title = "远控虚拟屏（异常）"
         } else if vdMode == .autoOnRemote {
-            virtualDisplayMenuItem.title = "合盖远控虚拟屏（远控自动）"
+            virtualDisplayMenuItem.title = "远控虚拟屏（远控自动）"
         } else if vdMode == .alwaysOnClosed {
-            virtualDisplayMenuItem.title = "合盖远控虚拟屏（合盖常开）"
+            virtualDisplayMenuItem.title = "远控虚拟屏（合盖常开）"
         } else {
-            virtualDisplayMenuItem.title = "合盖远控虚拟屏"
+            virtualDisplayMenuItem.title = "远控虚拟屏"
         }
         for (preset, item) in virtualDisplayResolutionItems {
             item.state = (preset == state.preferences.virtualDisplayResolution) ? .on : .off
@@ -1458,6 +1516,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         workspaceObservers.append(
             nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.powerMonitorController.setSystemAsleep(true)
+                self?.localInputMonitor.stop()
+                self?.engineQueue.sync {
+                    self?.controller?.handleSystemWillSleep()
+                }
             }
         )
         workspaceObservers.append(
@@ -1484,6 +1546,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.wpsCleanerController.handleApplicationTerminated(bundleIdentifier: app?.bundleIdentifier)
             }
         )
+        let dnc = DistributedNotificationCenter.default()
+        for name in [Notification.Name("com.apple.screenIsLocked"), Notification.Name("com.apple.screenIsUnlocked")] {
+            distributedObservers.append(
+                dnc.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                    self?.engineQueue.async {
+                        self?.controller?.handleScreenLockStateChanged()
+                    }
+                }
+            )
+        }
     }
 
     @objc private func toggleWPSCleaner() {
@@ -1847,7 +1919,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             • 输入法保护：在密码框或锁屏触发系统强制切到 ABC 且未自动切回时，离开后立即自动恢复原输入法；平时手动切 ABC 绝不干预。
             • 功耗监测：显式开启后在菜单栏以双行小字实时拆解「屏幕 + 屏幕外」功耗（或切为「剩余续航 + 整机功耗」），展开菜单展示实时 / 近 1 分钟 / 近 5 分钟均耗、电池剩余能量与续航/充电时长估算、双色 5 分钟折线图、多子轨硬件占比与 Top 3 活跃应用；关闭后零后台采样。
             • WPS 后台清理：离开前台满 15 分钟自动优雅退出 WPS 并清光 wpscloudsvr / wpsbackend 等后台云进程（默认保护未保存文档不丢稿）；手动 ⌘Q 退出 WPS 时也会自动一并清光残留后台。
-            • 合盖远控虚拟屏：默认「远控时自动开启」——平时合盖纯熄屏零开销，当检测到 UU 远程等远控连入时自动挂载 HiDPI 虚拟屏（默认 1440×900 @ 30Hz，可随时切换分辨率与 30/60Hz）并临时下线物理内置屏使背光归零；远控断开（缓冲 20 秒）后自动恢复并重新熄屏，开盖、切回正常模式或保护休眠时立即恢复物理屏并销毁虚拟屏。也可切换为「合盖始终开启」或「关闭」。
+            • 远控虚拟屏：默认「远控时自动开启」——在正常模式和咖啡因模式下、无论开盖还是合盖，只要检测到 UU 远程等远控连入，自动挂载 HiDPI 虚拟屏（默认 1440×900 @ 30Hz，可切分辨率与 30/60Hz）并临时下线物理内置屏（省电且防窥）；开盖时一旦动了本地物理键鼠或触控板（自动过滤远控注入事件）或掀开盖子，立刻恢复物理屏且本轮远控不再切黑；远控自动断开（缓冲 20 秒）后恢复并熄屏。也可切换为「合盖始终开启」或「关闭」。
 
             【安全底线】
             拔电不会中断咖啡因模式；仅在危急过热或电池 ≤ 20% 时才会自动保护休眠。

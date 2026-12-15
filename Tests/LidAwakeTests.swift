@@ -200,6 +200,7 @@ final class MockPowerBackend: SessionBackend {
     var systemSleepCount = 0
     var displayPreventers: [String] = []
     var activeRemoteControlClient: String? = nil
+    var screenLocked: Bool = false
     var currentDate = Date(timeIntervalSince1970: 1_700_000_000)
     var currentUptime: TimeInterval = 1000.0
 
@@ -267,6 +268,7 @@ final class MockPowerBackend: SessionBackend {
 
     func readDisplaySleepPreventers() -> [String] { displayPreventers }
     func readActiveRemoteControlClient() -> String? { activeRemoteControlClient }
+    func isScreenLocked() -> Bool { screenLocked }
     func nowDate() -> Date { currentDate }
     func monotonicUptime() -> TimeInterval { currentUptime }
 }
@@ -4279,65 +4281,112 @@ runTest("RemoteControlSessionDetector: identifies active UURemoteServer display 
     check(HardwarePowerReader.detectActiveRemoteControlClient(assertionsByProcess: screenSharing) == "屏幕共享", "Detects macOS Screen Sharing")
 }
 
-runTest("Auto-on-remote virtual display: mounts & suppresses built-in on connect, debounces 20s on disconnect, restores before destroy, and crash-recovers") {
+runTest("LocalHardwareInputFilter: filters synthetic/remote PIDs, arming-window cursor warps, and micro-jitter while firing on genuine local input") {
+    var filter = LocalHardwareInputFilter(armingDelay: 0.8, moveDistanceThreshold: 12.0, moveWindowSeconds: 1.5)
+    filter.reset(startTimestamp: 100.0)
+
+    // 1. Remote/synthetic events (sourcePID != 0) MUST NEVER trigger takeover
+    check(!filter.evaluate(LocalInputEventSample(kind: .pointerButton, sourceUnixProcessID: 74939, timestamp: 102.0)), "Ignores UURemoteServer click")
+    check(!filter.evaluate(LocalInputEventSample(kind: .keyPress, sourceUnixProcessID: 74939, timestamp: 102.1)), "Ignores UURemoteServer key press")
+    check(!filter.evaluate(LocalInputEventSample(kind: .pointerMove(deltaX: 200, deltaY: 200), sourceUnixProcessID: 74939, timestamp: 102.2)), "Ignores UURemoteServer pointer move")
+
+    // 2. Post-mount arming window (< 0.8s) ignores WindowServer cursor-warp events even if sourcePID == 0
+    check(!filter.evaluate(LocalInputEventSample(kind: .pointerMove(deltaX: 50, deltaY: 50), sourceUnixProcessID: 0, timestamp: 100.4)), "Ignores cursor warp inside 0.8s arming window")
+    check(!filter.evaluate(LocalInputEventSample(kind: .pointerButton, sourceUnixProcessID: 0, timestamp: 100.7)), "Ignores events before arming completes")
+
+    // 3. Micro-jitter below 12pt does not trigger; cumulative >= 12pt within 1.5s DOES trigger
+    check(!filter.evaluate(LocalInputEventSample(kind: .pointerMove(deltaX: 3, deltaY: 4), sourceUnixProcessID: 0, timestamp: 101.0)), "5pt micro-jitter does not trigger")
+    check(!filter.evaluate(LocalInputEventSample(kind: .pointerMove(deltaX: 3, deltaY: 4), sourceUnixProcessID: 0, timestamp: 103.0)), "Window reset after >1.5s keeps single 5pt below threshold")
+    check(filter.evaluate(LocalInputEventSample(kind: .pointerMove(deltaX: 6, deltaY: 8), sourceUnixProcessID: 0, timestamp: 103.2)), "Cumulative >= 12pt local trackpad move triggers takeover")
+
+    // 4. Direct physical button, scroll, or keyPress triggers immediately after arming
+    check(filter.evaluate(LocalInputEventSample(kind: .pointerButton, sourceUnixProcessID: 0, timestamp: 104.0)), "Local click triggers immediately")
+    check(filter.evaluate(LocalInputEventSample(kind: .scroll, sourceUnixProcessID: 0, timestamp: 104.1)), "Local scroll triggers immediately")
+    check(filter.evaluate(LocalInputEventSample(kind: .keyPress, sourceUnixProcessID: 0, timestamp: 104.2)), "Local key press triggers immediately")
+}
+
+runTest("Auto-on-remote virtual display: works in Normal & Caffeine (open & closed), local input takeover, 20s disconnect sleep, and crash recovery") {
     let backend = MockPowerBackend()
     let storage = JSONRoundTripLedgerStorage()
     let ctrl = SessionController(backend: backend, storage: storage)
 
     check(ctrl.preferences.clamshellVirtualDisplayMode == .autoOnRemote, "Defaults to .autoOnRemote")
-    _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+    check(ctrl.ledger.mode == .normal, "Starts in Normal mode")
+    check(!ctrl.currentUIState().shouldPollRemoteControlFast, "Zero fast polling in idle Normal mode")
+    check(!ctrl.currentUIState().shouldMonitorLocalInputForRemoteTakeover, "Zero local input monitor when idle")
 
-    // 1. Open lid with remote connected -> never mounts virtual display, never touches built-in
+    // 1. Open lid in NORMAL mode + remote connects -> mounts 30Hz virtual display, suppresses built-in, enables local input monitor
     backend.activeRemoteControlClient = "UU 远程"
-    ctrl.pollRemoteControlSession()
-    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Open lid never mounts virtual display even if remote is connected")
-    check(backend.mockVirtualDisplayDriver.suppressedBuiltInDisplayID == nil, "Open lid never suppresses built-in display")
+    ctrl.handleScreensDidWake()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Open-lid Normal mode mounts virtual display on remote connect")
+    check(backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Open-lid Normal mode suppresses physical screen for power & privacy")
+    check(ctrl.currentUIState().shouldMonitorLocalInputForRemoteTakeover, "Arms local input takeover monitor while open-lid remote is active")
+    check(ctrl.currentUIState().shouldPollRemoteControlFast, "Arms 2s fast poll while remote virtual display is active")
 
-    // 2. Close lid with NO remote -> no virtual display, triggers displaysleepnow, status = standbyWaitingForRemote
+    // 2. Local physical keyboard/trackpad touched -> IMMEDIATELY restores physical screen & holds override until remote disconnects
+    let sleepsBeforeTakeover = backend.displaySleepCount
+    ctrl.handleLocalHardwareInputDetected()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Local input immediately tears down virtual display")
+    check(!backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Local input immediately restores physical display")
+    check(backend.displaySleepCount == sleepsBeforeTakeover, "Local input takeover MUST NOT sleep physical screen")
+    check(!ctrl.currentUIState().shouldMonitorLocalInputForRemoteTakeover, "Stops local input monitor after takeover")
+    if case .standbyLocalInputOverride(let client) = ctrl.currentUIState().virtualDisplayStatus {
+        check(client == "UU 远程", "Status reports local input override for UU 远程")
+    } else {
+        check(false, "Expected standbyLocalInputOverride status")
+    }
+    // Subsequent poll while remote is STILL connected must NOT re-black the user's physical screen!
+    backend.currentUptime += 5.0
+    ctrl.pollRemoteControlSession()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Local override prevents re-mounting while same remote session stays connected")
+
+    // 3. Remote disconnects after local takeover -> clears override WITHOUT sleeping user's screen
     backend.activeRemoteControlClient = nil
+    backend.currentUptime += 2.0
+    ctrl.pollRemoteControlSession()
+    check(ctrl.currentUIState().virtualDisplayStatus == .standbyWaitingForRemote, "Override resets once remote disconnects")
+    check(backend.displaySleepCount == sleepsBeforeTakeover, "Disconnect after local takeover does NOT sleep user's active screen")
+    check(!ctrl.currentUIState().shouldPollRemoteControlFast, "Returns to zero fast polling in idle Normal mode")
+
+    // 4. Switch to Caffeine mode, close lid with NO remote -> stays off, triggers displaysleepnow
+    _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
     backend.snapshot.clamshellClosed = .yes
     ctrl.handleRootDomainChanged()
     check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Closed lid without remote keeps virtual display off")
-    check(backend.displaySleepCount == 1, "Closed lid without remote sends displaysleepnow")
+    check(backend.displaySleepCount == sleepsBeforeTakeover + 1, "Closed lid without remote sends displaysleepnow")
     check(ctrl.currentUIState().virtualDisplayStatus == .standbyWaitingForRemote, "Status reports waiting for remote")
 
-    // 3. Phone connects via UU Remote -> screensDidWake immediately mounts 30Hz virtual display & suppresses built-in display
+    // 5. Phone connects while closed -> mounts 30Hz virtual display & suppresses built-in (no local input monitor needed while closed)
     backend.activeRemoteControlClient = "UU 远程"
     ctrl.handleScreensDidWake()
-    check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Mounts virtual display immediately on remote connect")
+    check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Mounts virtual display immediately on closed-lid remote connect")
     check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .balanced1440x900, refreshRate: .hz30), "Uses 30Hz default")
-    check(backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Suppresses physical built-in display while virtual display is active")
+    check(backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Suppresses physical built-in display while closed-lid virtual display is active")
+    check(!ctrl.currentUIState().shouldMonitorLocalInputForRemoteTakeover, "Does not arm local input monitor while lid is closed")
     check(ctrl.ledger.disabledBuiltInDisplayID == 1, "Persists disabledBuiltInDisplayID in ledger for crash safety")
-    if case .active(_, _, let builtInOff, let client) = ctrl.currentUIState().virtualDisplayStatus {
-        check(builtInOff && client == "UU 远程", "Status reflects builtInOff=true and client=UU 远程")
-    } else {
-        check(false, "Expected active virtual display status")
-    }
 
-    // 4. Remote drops briefly (10s < 20s grace) -> stays mounted without flicker
+    // 6. Remote drops briefly (10s < 20s grace) -> stays mounted without flicker; reconnect at 15s resets grace
+    let destroysBeforeGrace = backend.mockVirtualDisplayDriver.destroyCount
     backend.activeRemoteControlClient = nil
     backend.currentUptime += 10.0
     ctrl.pollRemoteControlSession()
     check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Stays mounted inside 20s disconnect grace window")
-    check(backend.displaySleepCount == 1, "Does not sleep display during grace window")
-
-    // 5. Remote reconnects at 15s -> grace resets cleanly
     backend.activeRemoteControlClient = "UU 远程"
     backend.currentUptime += 5.0
     ctrl.pollRemoteControlSession()
-    check(backend.mockVirtualDisplayDriver.destroyCount == 0, "Reconnect inside grace avoids destroy/recreate flicker")
+    check(backend.mockVirtualDisplayDriver.destroyCount == destroysBeforeGrace, "Reconnect inside grace avoids destroy/recreate flicker")
 
-    // 6. Remote disconnects for >= 20s -> restores built-in BEFORE destroy, clears ledger, and re-sleeps display
+    // 7. Remote disconnects for >= 20s -> restores built-in BEFORE destroy, clears ledger, and re-sleeps display
+    let sleepsBeforeDisconnect = backend.displaySleepCount
     backend.activeRemoteControlClient = nil
     backend.currentUptime += 21.0
     ctrl.pollRemoteControlSession()
     check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Unmounts virtual display after disconnect grace")
     check(!backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Restores built-in display on disconnect")
     check(ctrl.ledger.disabledBuiltInDisplayID == nil, "Clears disabledBuiltInDisplayID ledger after restore")
-    check(backend.displaySleepCount == 2, "Re-issues displaysleepnow after remote teardown while still closed")
+    check(backend.displaySleepCount == sleepsBeforeDisconnect + 1, "Re-issues displaysleepnow after unattended remote teardown")
     check(ctrl.currentUIState().virtualDisplayStatus == .standbyWaitingForRemote, "Returns to standbyWaitingForRemote")
 
-    // Verify restoreBuiltIn happened strictly BEFORE destroy in driver lifecycle events
     let events = backend.mockVirtualDisplayDriver.lifecycleEvents
     if let restoreIdx = events.firstIndex(where: { $0.hasPrefix("restoreBuiltIn:") }),
        let destroyIdx = events.firstIndex(where: { $0.hasPrefix("destroy:") }) {
@@ -4346,19 +4395,39 @@ runTest("Auto-on-remote virtual display: mounts & suppresses built-in on connect
         check(false, "Expected restoreBuiltIn and destroy events (got \(events))")
     }
 
-    // 7. Reconnect while closed, then OPEN LID -> immediately restores built-in & destroys virtual display WITHOUT sending displaysleepnow
+    // 8. Reconnect while closed, then OPEN LID -> treats lid-open as local takeover, restores physical screen, does NOT re-black while remote remains active
     backend.activeRemoteControlClient = "UU 远程"
     ctrl.pollRemoteControlSession()
-    check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Remounts on second remote session")
+    check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Remounts on closed-lid remote session")
     let sleepsBeforeOpen = backend.displaySleepCount
     backend.snapshot.clamshellClosed = .no
     ctrl.handleRootDomainChanged()
     check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Destroys virtual display on lid open")
     check(!backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Restores built-in display on lid open")
-    check(ctrl.ledger.disabledBuiltInDisplayID == nil, "Clears disabledBuiltInDisplayID on lid open")
     check(backend.displaySleepCount == sleepsBeforeOpen, "Opening lid MUST NOT send displaysleepnow")
+    if case .standbyLocalInputOverride = ctrl.currentUIState().virtualDisplayStatus {
+        check(true, "Lid open enters local override so still-connected remote doesn't immediately re-black screen")
+    } else {
+        check(false, "Expected standbyLocalInputOverride after lid open during active remote (got \(ctrl.currentUIState().virtualDisplayStatus))")
+    }
 
-    // 8. Crash recovery: stale disabledBuiltInDisplayID & dimmedToZero records in persisted ledger are restored on cold launch
+    // Closing the lid again clears local override and re-mounts virtual display immediately
+    backend.snapshot.clamshellClosed = .yes
+    ctrl.handleRootDomainChanged()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Re-closing lid clears local override and remounts virtual display")
+
+    // 9. handleSystemWillSleep() and sleepNow() always restore physical display before sleeping
+    ctrl.handleSystemWillSleep()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil && !backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "handleSystemWillSleep restores physical display before sleep")
+
+    backend.snapshot.clamshellClosed = .no
+    ctrl.handleRootDomainChanged()
+    ctrl.pollRemoteControlSession()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Active before sleepNow")
+    _ = ctrl.sleepNow(allowInteractivePrompt: false)
+    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil && !backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "sleepNow restores physical display before calling IOPMSleepSystem")
+
+    // 10. Crash recovery: stale dimmedToZero record in persisted ledger is restored on cold launch (with tick retry)
     var crashLedger = SessionLedger()
     crashLedger.mode = .normal
     crashLedger.builtInSuppression = BuiltInDisplaySuppressionRecord(displayID: 1, kind: .dimmedToZero, previousBrightness: 0.42)
@@ -4394,18 +4463,20 @@ runTest("Review Fix: async teardown sleep, lid-open wake race, and post-failed d
         check(backend.displaySleepCount == 1, "Must still send displaysleepnow even if destroyed virtual display lingers in online list")
     }
 
-    // 2. P1-5: handleScreensDidWake() refreshes clamshellClosed so lid-open wake never mounts on stale .yes
+    // 2. P1-5: handleScreensDidWake() refreshes clamshellClosed and treats lid-open while remote virtual display was active as immediate local takeover
     do {
         let backend = MockPowerBackend()
         let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
         _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
         backend.snapshot.clamshellClosed = .yes
-        ctrl.handleRootDomainChanged()
-        // Lid physically opens before IOPMrootDomain callback arrives, while stale remote assertion exists
-        backend.snapshot.clamshellClosed = .no
         backend.activeRemoteControlClient = "UU 远程"
+        ctrl.handleRootDomainChanged()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Mounted while closed on remote")
+        // Lid physically opens before IOPMrootDomain callback arrives while remote assertion is still active
+        backend.snapshot.clamshellClosed = .no
         ctrl.handleScreensDidWake()
-        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Lid-open screensDidWake must refresh clamshell state and NOT mount virtual display")
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Lid-open screensDidWake immediately tears down virtual display and restores physical screen")
+        check(!backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Built-in display restored immediately on lid-open wake")
     }
 
     // 3. P1-7: Remote disconnect after unexpected virtual display termination (.failed) still sleeps physical display
@@ -4427,6 +4498,113 @@ runTest("Review Fix: async teardown sleep, lid-open wake race, and post-failed d
         ctrl.pollRemoteControlSession()
         check(backend.displaySleepCount == 1, "Post-failed remote disconnect must re-sleep physical display")
         check(ctrl.currentUIState().virtualDisplayStatus == .standbyWaitingForRemote, "Returns to standbyWaitingForRemote")
+    }
+}
+
+runTest("Review Fix: sleep reconfig bounce guard (P0-1), open-lid lock-screen guard (P0-2), refresh/poll clamshell races (P1-1), and failed lid-open override (P1-2)") {
+    // 1. P0-1: willSleep must block 0.35s DisplayReconfiguration bounce, poll, and tick while sleeping
+    do {
+        let backend = MockPowerBackend()
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        backend.activeRemoteControlClient = "UU 远程"
+        ctrl.handleScreensDidWake()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Mounted before sleep")
+
+        ctrl.handleSystemWillSleep()
+        let sleepingUI = ctrl.currentUIState()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil && !backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Restored built-in on willSleep")
+        check(!sleepingUI.shouldObserveDisplayReconfiguration && !sleepingUI.shouldPollRemoteControlFast && !sleepingUI.shouldMonitorLocalInputForRemoteTakeover, "Disables reconfig observer, fast poll, and input monitor during sleep")
+
+        // Simulate 0.35s post-teardown CGDisplayReconfiguration callback + tick + poll arriving BEFORE kernel suspends
+        ctrl.handleDisplayReconfiguration()
+        ctrl.pollRemoteControlSession()
+        ctrl.tick()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil && !backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Must NEVER remount virtual display or re-disable built-in while sleeping")
+
+        // Wake after remote disconnected during sleep (uptime unchanged!) -> stays cleanly restored with no 20s stale grace
+        backend.activeRemoteControlClient = nil
+        ctrl.handleSystemDidWake()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil && !backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Wake with remote gone stays restored without stale grace")
+    }
+
+    // 2. P0-2: Open-lid Lock Screen must NOT suppress built-in display; unlock immediately engages; closed-lid Lock Screen still mounts safely
+    do {
+        let backend = MockPowerBackend()
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        backend.screenLocked = true
+        backend.activeRemoteControlClient = "UU 远程"
+        ctrl.handleScreensDidWake()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil && !backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Open-lid Lock Screen must NOT suppress built-in display")
+        check(ctrl.currentUIState().virtualDisplayStatus == .standbyScreenLocked, "Reports standbyScreenLocked when open & locked")
+
+        // Unlock -> immediately mounts 30Hz virtual display & suppresses built-in
+        backend.screenLocked = false
+        ctrl.handleScreenLockStateChanged()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID != nil && backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Mounts immediately once open-lid screen unlocks")
+
+        // Closed-lid Lock Screen -> safe to mount because physical lid-open always restores via IOKit
+        backend.screenLocked = true
+        backend.snapshot.clamshellClosed = .yes
+        ctrl.handleRootDomainChanged()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID != nil && backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Closed-lid Lock Screen mounts & suppresses built-in safely")
+    }
+
+    // 3. P1-1: refresh() racing ahead of handleRootDomainChanged() on lid open still triggers local takeover;
+    //          pollRemoteControlSession() racing ahead of handleRootDomainChanged() on lid close still enables battery LPM
+    do {
+        let backend = MockPowerBackend()
+        backend.snapshot.powerSource = .battery
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        backend.snapshot.clamshellClosed = .yes
+        backend.activeRemoteControlClient = "UU 远程"
+        ctrl.handleRootDomainChanged()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Active while closed")
+
+        // Lid opens and refresh() runs BEFORE handleRootDomainChanged()
+        backend.snapshot.clamshellClosed = .no
+        ctrl.refresh(includeCustomPmset: false)
+        ctrl.handleRootDomainChanged()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil && !backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "refresh() race on lid open preserves local takeover")
+        if case .standbyLocalInputOverride = ctrl.currentUIState().virtualDisplayStatus {
+            check(true, "Entered standbyLocalInputOverride even when refresh() raced first")
+        } else {
+            check(false, "Expected standbyLocalInputOverride after refresh() lid-open race")
+        }
+
+        // Now close lid on battery and let pollRemoteControlSession() run BEFORE handleRootDomainChanged()
+        backend.snapshot.clamshellClosed = .yes
+        ctrl.pollRemoteControlSession()
+        ctrl.handleRootDomainChanged()
+        check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "pollRemoteControlSession() lid-close race MUST still enable battery LPM")
+        check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "pollRemoteControlSession() lid-close clears override and remounts")
+    }
+
+    // 4. P1-2 & P2-2: .failed lid-open enters local override instead of re-blacking; open-lid .failed disconnect doesn't sleep; alwaysOnClosed sleepNow sets standbyNormalMode
+    do {
+        let backend = MockPowerBackend()
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        backend.snapshot.clamshellClosed = .yes
+        backend.activeRemoteControlClient = "UU 远程"
+        ctrl.handleRootDomainChanged()
+        backend.mockVirtualDisplayDriver.simulateUnexpectedTermination()
+        ctrl.handleVirtualDisplayUnexpectedTermination()
+
+        // Open lid while remote is STILL connected after .failed -> must enter local override, NOT remount
+        backend.snapshot.clamshellClosed = .no
+        ctrl.handleRootDomainChanged()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Lid open after .failed with active remote must NOT remount and black screen")
+        if case .standbyLocalInputOverride = ctrl.currentUIState().virtualDisplayStatus {
+            check(true, "Lid open after .failed enters local override")
+        } else {
+            check(false, "Expected standbyLocalInputOverride after .failed lid open")
+        }
+
+        // Always-on-closed sleepNow reports standbyNormalMode
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .alwaysOnClosed }
+        _ = ctrl.sleepNow(allowInteractivePrompt: false)
+        check(ctrl.currentUIState().virtualDisplayStatus == .standbyNormalMode, "alwaysOnClosed sleepNow sets standbyNormalMode")
     }
 }
 

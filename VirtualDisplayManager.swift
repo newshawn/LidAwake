@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ObjectiveC.runtime
@@ -116,9 +117,9 @@ enum ClamshellVirtualDisplayMode: String, CaseIterable, Codable, Equatable {
         case .off:
             return "关闭"
         case .autoOnRemote:
-            return "远控时自动开启（推荐 · 自动关物理屏）"
+            return "远控时自动开启（推荐 · 全模式自动关物理屏）"
         case .alwaysOnClosed:
-            return "合盖始终开启（自动关物理屏）"
+            return "合盖始终开启（仅咖啡因模式合盖）"
         }
     }
 }
@@ -170,6 +171,8 @@ enum VirtualDisplayRuntimeStatus: Equatable {
     case standbyOpenLid
     case standbyNormalMode
     case standbyWaitingForRemote
+    case standbyScreenLocked
+    case standbyLocalInputOverride(remoteClient: String?)
     case standbyProtectionLocked
     case skippedExternalDisplayPresent
     case active(displayID: CGDirectDisplayID, spec: VirtualDisplaySpec, builtInOff: Bool, remoteClient: String?)
@@ -194,7 +197,14 @@ enum VirtualDisplayRuntimeStatus: Equatable {
         case .standbyNormalMode:
             return "当前状态：待机（仅咖啡因模式生效）"
         case .standbyWaitingForRemote:
-            return "当前状态：待机（合盖熄屏中 · 远控连入自动挂载）"
+            return "当前状态：待机（远控连入自动挂载并关物理屏）"
+        case .standbyScreenLocked:
+            return "当前状态：待机（开盖锁屏中，解锁后远控自动切换）"
+        case .standbyLocalInputOverride(let client):
+            if let client, !client.isEmpty {
+                return "当前状态：已恢复物理屏（本地接管中 · 远控：\(client)）"
+            }
+            return "当前状态：已恢复物理屏（本地接管中，远控断开后重置）"
         case .standbyProtectionLocked:
             return "当前状态：已暂停（保护休眠锁定中）"
         case .skippedExternalDisplayPresent:
@@ -916,5 +926,213 @@ final class DisplayReconfigurationObserver {
         debounceWorkItem = item
         debounceLock.unlock()
         targetQueue.asyncAfter(deadline: .now() + 0.35, execute: item)
+    }
+}
+
+// MARK: - On-Demand Local Hardware Input Detector (Open-Lid Remote Takeover)
+
+struct LocalInputEventSample: Equatable {
+    enum Kind: Equatable {
+        case pointerMove(deltaX: Double, deltaY: Double)
+        case pointerButton
+        case scroll
+        case keyPress
+    }
+
+    var kind: Kind
+    /// Value of `CGEventField.eventSourceUnixProcessID`. `0` = physical kernel HID hardware; `!= 0` = synthetic/remote event.
+    var sourceUnixProcessID: Int64
+    var timestamp: TimeInterval
+}
+
+struct LocalHardwareInputFilter {
+    static let defaultArmingDelay: TimeInterval = 0.8
+    static let defaultMoveDistanceThreshold: Double = 12.0
+    static let defaultMoveWindowSeconds: TimeInterval = 1.5
+
+    let armingDelay: TimeInterval
+    let moveDistanceThreshold: Double
+    let moveWindowSeconds: TimeInterval
+
+    private var armedAfterTimestamp: TimeInterval = 0
+    private var accumulatedMoveDistance: Double = 0
+    private var lastMoveTimestamp: TimeInterval = -100
+
+    init(
+        armingDelay: TimeInterval = defaultArmingDelay,
+        moveDistanceThreshold: Double = defaultMoveDistanceThreshold,
+        moveWindowSeconds: TimeInterval = defaultMoveWindowSeconds
+    ) {
+        self.armingDelay = armingDelay
+        self.moveDistanceThreshold = moveDistanceThreshold
+        self.moveWindowSeconds = moveWindowSeconds
+    }
+
+    mutating func reset(startTimestamp: TimeInterval) {
+        armedAfterTimestamp = startTimestamp + armingDelay
+        accumulatedMoveDistance = 0
+        lastMoveTimestamp = -100
+    }
+
+    /// Returns `true` when the sample represents deliberate local physical hardware input.
+    mutating func evaluate(_ sample: LocalInputEventSample) -> Bool {
+        // Ignore synthetic/remote events injected by userspace processes (e.g., UURemoteServer).
+        guard sample.sourceUnixProcessID == 0 else {
+            return false
+        }
+        // Ignore cursor-warp noise right after switching displays.
+        guard sample.timestamp >= armedAfterTimestamp else {
+            return false
+        }
+        switch sample.kind {
+        case .pointerButton, .scroll, .keyPress:
+            accumulatedMoveDistance = 0
+            return true
+        case .pointerMove(let dx, let dy):
+            if sample.timestamp - lastMoveTimestamp > moveWindowSeconds {
+                accumulatedMoveDistance = 0
+            }
+            lastMoveTimestamp = sample.timestamp
+            accumulatedMoveDistance += hypot(dx, dy)
+            if accumulatedMoveDistance >= moveDistanceThreshold {
+                accumulatedMoveDistance = 0
+                return true
+            }
+            return false
+        }
+    }
+}
+
+/// Event-driven monitor active ONLY while an open-lid remote session has suppressed the physical built-in screen.
+/// Zero overhead when stopped.
+final class LiveLocalHardwareInputMonitor {
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var filter = LocalHardwareInputFilter()
+    private var onLocalInput: (() -> Void)?
+    private var isRunning = false
+    private var didFireForCurrentSession = false
+
+    deinit {
+        let gm = globalMonitor
+        let lm = localMonitor
+        if gm != nil || lm != nil {
+            if Thread.isMainThread {
+                if let gm { NSEvent.removeMonitor(gm) }
+                if let lm { NSEvent.removeMonitor(lm) }
+            } else {
+                DispatchQueue.main.async {
+                    if let gm { NSEvent.removeMonitor(gm) }
+                    if let lm { NSEvent.removeMonitor(lm) }
+                }
+            }
+        }
+    }
+
+    func start(onLocalInput: @escaping () -> Void) {
+        let work = { [weak self] in
+            guard let self else { return }
+            self.onLocalInput = onLocalInput
+            if self.isRunning {
+                self.filter.reset(startTimestamp: ProcessInfo.processInfo.systemUptime)
+                return
+            }
+            self.isRunning = true
+            self.didFireForCurrentSession = false
+            self.filter.reset(startTimestamp: ProcessInfo.processInfo.systemUptime)
+
+            let mask: NSEvent.EventTypeMask = [
+                .mouseMoved,
+                .leftMouseDragged,
+                .rightMouseDragged,
+                .otherMouseDragged,
+                .leftMouseDown,
+                .rightMouseDown,
+                .otherMouseDown,
+                .scrollWheel,
+                .keyDown,
+                .flagsChanged
+            ]
+            self.globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+                self?.processEvent(event)
+            }
+            self.localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+                self?.processEvent(event)
+                return event
+            }
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    func rearmArmingWindow() {
+        let work = { [weak self] in
+            guard let self, self.isRunning else { return }
+            self.filter.reset(startTimestamp: ProcessInfo.processInfo.systemUptime)
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    func stop() {
+        let work = { [weak self] in
+            guard let self else { return }
+            if let gm = self.globalMonitor {
+                NSEvent.removeMonitor(gm)
+                self.globalMonitor = nil
+            }
+            if let lm = self.localMonitor {
+                NSEvent.removeMonitor(lm)
+                self.localMonitor = nil
+            }
+            self.onLocalInput = nil
+            self.isRunning = false
+            self.didFireForCurrentSession = false
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    private func processEvent(_ event: NSEvent) {
+        guard isRunning, !didFireForCurrentSession else { return }
+        guard let cgEvent = event.cgEvent else { return }
+        let sourcePID = cgEvent.getIntegerValueField(.eventSourceUnixProcessID)
+        let kind: LocalInputEventSample.Kind
+        switch event.type {
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            kind = .pointerMove(deltaX: Double(event.deltaX), deltaY: Double(event.deltaY))
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            kind = .pointerButton
+        case .scrollWheel:
+            kind = .scroll
+        case .keyDown:
+            kind = .keyPress
+        case .flagsChanged:
+            let relevant = event.modifierFlags.intersection([.shift, .control, .option, .command])
+            guard !relevant.isEmpty else { return }
+            kind = .keyPress
+        default:
+            return
+        }
+        let sample = LocalInputEventSample(
+            kind: kind,
+            sourceUnixProcessID: sourcePID,
+            timestamp: ProcessInfo.processInfo.systemUptime
+        )
+        if filter.evaluate(sample) {
+            didFireForCurrentSession = true
+            let callback = onLocalInput
+            stop()
+            callback?()
+        }
     }
 }

@@ -797,6 +797,20 @@ enum HardwarePowerReader {
         return parseDisplaySleepPreventers(res.stdout)
     }
 
+    /// Zero-subprocess in-process check for whether the macOS session is currently on the Lock Screen.
+    static func isSessionScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return false
+        }
+        if let locked = dict["CGSSessionScreenIsLocked"] as? Bool {
+            return locked
+        }
+        if let num = dict["CGSSessionScreenIsLocked"] as? NSNumber {
+            return num.boolValue
+        }
+        return false
+    }
+
     /// Zero-subprocess in-process IOKit inspection for active remote-control display sessions (e.g. UURemoteServer).
     static func readActiveRemoteControlClient() -> String? {
         var unmanaged: Unmanaged<CFDictionary>?
