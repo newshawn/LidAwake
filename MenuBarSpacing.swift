@@ -239,60 +239,85 @@ struct SystemTrayItemsService {
 
     private static let hiddenValue = 8
     private static let visibleFallbackValue = 2
-    private static let backupWifiDefaultsKey = "backupControlCenterWiFi"
-    private static let backupBatteryDefaultsKey = "backupControlCenterBattery"
+    static let backupWifiDefaultsKey = "backupControlCenterWiFi"
+    static let backupBatteryDefaultsKey = "backupControlCenterBattery"
     private static let unsetSentinel = -1
 
+    private let defaults: UserDefaults
+    private let readIntImpl: (CFString) -> Int?
+    private let setRawIntImpl: (Int?, CFString) -> Void
+    private let synchronizeImpl: () -> Bool
+    private let refreshMenuBarImpl: () throws -> Void
+
+    init(
+        defaults: UserDefaults = .standard,
+        readInt: ((CFString) -> Int?)? = nil,
+        setRawInt: ((Int?, CFString) -> Void)? = nil,
+        synchronize: (() -> Bool)? = nil,
+        refreshMenuBar: (() throws -> Void)? = nil
+    ) {
+        self.defaults = defaults
+        self.readIntImpl = readInt ?? Self.liveReadInt
+        self.setRawIntImpl = setRawInt ?? Self.liveSetRawInt
+        self.synchronizeImpl = synchronize ?? {
+            CFPreferencesSynchronize(Self.domain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
+        }
+        self.refreshMenuBarImpl = refreshMenuBar ?? {
+            try CFMenuBarSpacingStore.shared.refreshMenuBar()
+        }
+    }
+
     func isWifiAndBatteryHidden() -> Bool {
-        CFPreferencesSynchronize(Self.domain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
-        let wifi = readInt(forKey: Self.wifiKey)
-        let battery = readInt(forKey: Self.batteryKey)
+        _ = synchronizeImpl()
+        let wifi = readIntImpl(Self.wifiKey)
+        let battery = readIntImpl(Self.batteryKey)
         return wifi == Self.hiddenValue && battery == Self.hiddenValue
     }
 
     func setWifiAndBatteryHidden(_ hidden: Bool) throws {
-        CFPreferencesSynchronize(Self.domain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
-        let defaults = UserDefaults.standard
+        _ = synchronizeImpl()
 
         if hidden {
             if defaults.object(forKey: Self.backupWifiDefaultsKey) == nil {
-                defaults.set(readInt(forKey: Self.wifiKey) ?? Self.unsetSentinel, forKey: Self.backupWifiDefaultsKey)
+                defaults.set(readIntImpl(Self.wifiKey) ?? Self.unsetSentinel, forKey: Self.backupWifiDefaultsKey)
             }
             if defaults.object(forKey: Self.backupBatteryDefaultsKey) == nil {
-                defaults.set(readInt(forKey: Self.batteryKey) ?? Self.unsetSentinel, forKey: Self.backupBatteryDefaultsKey)
+                defaults.set(readIntImpl(Self.batteryKey) ?? Self.unsetSentinel, forKey: Self.backupBatteryDefaultsKey)
             }
-            setRawInt(Self.hiddenValue, forKey: Self.wifiKey)
-            setRawInt(Self.hiddenValue, forKey: Self.batteryKey)
+            setRawIntImpl(Self.hiddenValue, Self.wifiKey)
+            setRawIntImpl(Self.hiddenValue, Self.batteryKey)
         } else {
             restoreKey(Self.wifiKey, backupDefaultsKey: Self.backupWifiDefaultsKey)
             restoreKey(Self.batteryKey, backupDefaultsKey: Self.backupBatteryDefaultsKey)
+        }
+
+        guard synchronizeImpl() else {
+            throw MenuBarSpacingError.synchronizeFailed
+        }
+
+        if !hidden {
             defaults.removeObject(forKey: Self.backupWifiDefaultsKey)
             defaults.removeObject(forKey: Self.backupBatteryDefaultsKey)
         }
-
-        guard CFPreferencesSynchronize(Self.domain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost) else {
-            throw MenuBarSpacingError.synchronizeFailed
-        }
-        try CFMenuBarSpacingStore.shared.refreshMenuBar()
+        try refreshMenuBarImpl()
     }
 
     private func restoreKey(_ key: CFString, backupDefaultsKey: String) {
-        let defaults = UserDefaults.standard
         if defaults.object(forKey: backupDefaultsKey) != nil {
             let saved = defaults.integer(forKey: backupDefaultsKey)
             if saved == Self.unsetSentinel {
-                setRawInt(nil, forKey: key)
+                setRawIntImpl(nil, key)
             } else if saved != Self.hiddenValue {
-                setRawInt(saved, forKey: key)
+                setRawIntImpl(saved, key)
             } else {
-                setRawInt(Self.visibleFallbackValue, forKey: key)
+                setRawIntImpl(Self.visibleFallbackValue, key)
             }
         } else {
-            setRawInt(Self.visibleFallbackValue, forKey: key)
+            setRawIntImpl(Self.visibleFallbackValue, key)
         }
     }
 
-    private func readInt(forKey key: CFString) -> Int? {
+    private static func liveReadInt(forKey key: CFString) -> Int? {
         guard let raw = CFPreferencesCopyValue(
             key,
             Self.domain,
@@ -306,7 +331,7 @@ struct SystemTrayItemsService {
         return nil
     }
 
-    private func setRawInt(_ value: Int?, forKey key: CFString) {
+    private static func liveSetRawInt(_ value: Int?, forKey key: CFString) {
         let cfValue: CFPropertyList? = value.map { NSNumber(value: $0) }
         CFPreferencesSetValue(
             key,

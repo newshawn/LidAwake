@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import ObjectiveC.runtime
@@ -62,8 +63,8 @@ enum VirtualDisplayResolutionPreset: String, CaseIterable, Codable, Equatable {
 }
 
 enum VirtualDisplayRefreshRate: Int, CaseIterable, Codable, Equatable {
-    case hz30 = 30
     case hz60 = 60
+    case hz30 = 30
 
     var hertz: Double { Double(rawValue) }
 
@@ -71,15 +72,15 @@ enum VirtualDisplayRefreshRate: Int, CaseIterable, Codable, Equatable {
 
     var menuTitle: String {
         switch self {
-        case .hz30: return "30 Hz（推荐 · 省电 · 匹配免费版上限）"
-        case .hz60: return "60 Hz（流畅）"
+        case .hz60: return "60 Hz（推荐 · 流畅）"
+        case .hz30: return "30 Hz（省电 · 低帧率）"
         }
     }
 }
 
 struct VirtualDisplaySpec: Codable, Equatable {
     var resolution: VirtualDisplayResolutionPreset = .balanced1440x900
-    var refreshRate: VirtualDisplayRefreshRate = .hz30
+    var refreshRate: VirtualDisplayRefreshRate = .hz60
 
     var shortDescription: String {
         "\(resolution.shortLabel) HiDPI @ \(refreshRate.shortLabel)"
@@ -189,6 +190,13 @@ enum VirtualDisplayRuntimeStatus: Equatable {
     }
 
     var menuStatusText: String {
+        menuStatusText(openLidTakeoverActive: false, keyboardTakeoverRequiresAccessibility: false)
+    }
+
+    func menuStatusText(
+        openLidTakeoverActive: Bool,
+        keyboardTakeoverRequiresAccessibility: Bool
+    ) -> String {
         switch self {
         case .disabled:
             return "当前状态：已关闭"
@@ -216,6 +224,9 @@ enum VirtualDisplayRuntimeStatus: Equatable {
             }
             if let remoteClient, !remoteClient.isEmpty {
                 parts.append("远控：\(remoteClient)")
+            }
+            if openLidTakeoverActive && keyboardTakeoverRequiresAccessibility {
+                parts.append("点击/滚轮可本地接管，按键接管需辅助功能权限")
             }
             return "当前状态：已挂载（\(parts.joined(separator: " · "))）"
         case .failed(let message):
@@ -1006,6 +1017,10 @@ struct LocalHardwareInputFilter {
 /// Event-driven monitor active ONLY while an open-lid remote session has suppressed the physical built-in screen.
 /// Zero overhead when stopped.
 final class LiveLocalHardwareInputMonitor {
+    static var keyboardTakeoverRequiresAccessibility: Bool {
+        !AXIsProcessTrusted()
+    }
+
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var filter = LocalHardwareInputFilter()
@@ -1034,6 +1049,7 @@ final class LiveLocalHardwareInputMonitor {
             guard let self else { return }
             self.onLocalInput = onLocalInput
             if self.isRunning {
+                self.didFireForCurrentSession = false
                 self.filter.reset(startTimestamp: ProcessInfo.processInfo.systemUptime)
                 return
             }
@@ -1042,10 +1058,6 @@ final class LiveLocalHardwareInputMonitor {
             self.filter.reset(startTimestamp: ProcessInfo.processInfo.systemUptime)
 
             let mask: NSEvent.EventTypeMask = [
-                .mouseMoved,
-                .leftMouseDragged,
-                .rightMouseDragged,
-                .otherMouseDragged,
                 .leftMouseDown,
                 .rightMouseDown,
                 .otherMouseDown,
@@ -1071,6 +1083,7 @@ final class LiveLocalHardwareInputMonitor {
     func rearmArmingWindow() {
         let work = { [weak self] in
             guard let self, self.isRunning else { return }
+            self.didFireForCurrentSession = false
             self.filter.reset(startTimestamp: ProcessInfo.processInfo.systemUptime)
         }
         if Thread.isMainThread {
@@ -1108,8 +1121,6 @@ final class LiveLocalHardwareInputMonitor {
         let sourcePID = cgEvent.getIntegerValueField(.eventSourceUnixProcessID)
         let kind: LocalInputEventSample.Kind
         switch event.type {
-        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
-            kind = .pointerMove(deltaX: Double(event.deltaX), deltaY: Double(event.deltaY))
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             kind = .pointerButton
         case .scrollWheel:
@@ -1130,9 +1141,7 @@ final class LiveLocalHardwareInputMonitor {
         )
         if filter.evaluate(sample) {
             didFireForCurrentSession = true
-            let callback = onLocalInput
-            stop()
-            callback?()
+            onLocalInput?()
         }
     }
 }

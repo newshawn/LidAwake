@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Foundation
 import IOKit
 import IOKit.ps
@@ -811,33 +812,88 @@ enum HardwarePowerReader {
         return false
     }
 
-    /// Zero-subprocess in-process IOKit inspection for active remote-control display sessions (e.g. UURemoteServer).
+    /// Zero-subprocess time elapsed since the last physical/system HID input event.
+    static func secondsSinceLastHIDInput() -> TimeInterval {
+        // kCGAnyInputEventType is ((CGEventType)(~0)) in CGEventTypes.h
+        CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: CGEventType(rawValue: ~0)!)
+    }
+
+    private static let knownRemoteControlProcesses: [(needle: String, label: String)] = [
+        ("uuremoteserver", "UU 远程"),
+        ("screensharingd", "屏幕共享"),
+        ("ardagent", "Apple 远程桌面"),
+        ("todesk_session", "ToDesk"),
+        ("todesk_service", "ToDesk"),
+        ("sunloginclient", "向日葵"),
+        ("rustdesk", "RustDesk"),
+        ("anydesk", "AnyDesk"),
+        ("teamviewer_service", "TeamViewer"),
+        ("parsecd", "Parsec"),
+        ("sunshine", "Sunshine")
+    ]
+
+    private static func matchRemoteControlClient(procName: String, assertName: String) -> String? {
+        let lowerProc = procName.lowercased()
+        let lowerAssert = assertName.lowercased()
+        if lowerAssert.contains("uuremote disable display sleep") {
+            return "UU 远程"
+        }
+        for entry in knownRemoteControlProcesses {
+            if lowerProc == entry.needle || lowerProc.contains(entry.needle) {
+                return entry.label
+            }
+        }
+        return nil
+    }
+
+    /// Zero-subprocess, zero-full-bridge in-process IOKit inspection for active remote-control display sessions (e.g. UURemoteServer).
     static func readActiveRemoteControlClient() -> String? {
         var unmanaged: Unmanaged<CFDictionary>?
         guard IOPMCopyAssertionsByProcess(&unmanaged) == kIOReturnSuccess,
-              let dict = unmanaged?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else {
+              let cfDict = unmanaged?.takeRetainedValue() else {
             return nil
         }
-        return detectActiveRemoteControlClient(assertionsByProcess: dict)
+        return detectActiveRemoteControlClient(cfAssertionsByProcess: cfDict)
+    }
+
+    /// In-place CFDictionary/NSDictionary traversal avoiding full Swift dictionary/array bridging on periodic polls.
+    static func detectActiveRemoteControlClient(cfAssertionsByProcess cfDict: CFDictionary) -> String? {
+        let nsDict: NSDictionary = cfDict
+        let assertLevelKey: NSString = "AssertLevel"
+        let assertTypeKey: NSString = "AssertType"
+        let processNameKey: NSString = "Process Name"
+        let assertNameKey: NSString = "AssertName"
+
+        let enumerator = nsDict.objectEnumerator()
+        while let rawList = enumerator.nextObject() {
+            guard let assertions = rawList as? NSArray else { continue }
+            let count = assertions.count
+            for idx in 0..<count {
+                guard let item = assertions.object(at: idx) as? NSDictionary else { continue }
+                if let levelNum = item.object(forKey: assertLevelKey) as? NSNumber,
+                   levelNum.intValue == 0 {
+                    continue
+                }
+                guard let assertTypeObj = item.object(forKey: assertTypeKey) as? NSString else {
+                    continue
+                }
+                guard assertTypeObj.isEqual(to: "PreventUserIdleDisplaySleep")
+                        || assertTypeObj.isEqual(to: "NoDisplaySleepAssertion") else {
+                    continue
+                }
+                let procName = (item.object(forKey: processNameKey) as? String) ?? ""
+                let assertName = (item.object(forKey: assertNameKey) as? String) ?? ""
+                if let label = matchRemoteControlClient(procName: procName, assertName: assertName) {
+                    return label
+                }
+            }
+        }
+        return nil
     }
 
     /// Pure detector for remote-control sessions holding a display-sleep-preventing assertion.
     /// Explicitly ignores system-sleep-only background daemons (such as idle `UURemote`).
     static func detectActiveRemoteControlClient(assertionsByProcess: [NSNumber: [[String: Any]]]) -> String? {
-        let knownProcesses: [(needle: String, label: String)] = [
-            ("uuremoteserver", "UU 远程"),
-            ("screensharingd", "屏幕共享"),
-            ("ardagent", "Apple 远程桌面"),
-            ("todesk_session", "ToDesk"),
-            ("todesk_service", "ToDesk"),
-            ("sunloginclient", "向日葵"),
-            ("rustdesk", "RustDesk"),
-            ("anydesk", "AnyDesk"),
-            ("teamviewer_service", "TeamViewer"),
-            ("parsecd", "Parsec"),
-            ("sunshine", "Sunshine")
-        ]
-
         for (_, assertions) in assertionsByProcess {
             for item in assertions {
                 if let level = item["AssertLevel"] as? Int, level == 0 {
@@ -847,16 +903,10 @@ enum HardwarePowerReader {
                 guard assertType == "PreventUserIdleDisplaySleep" || assertType == "NoDisplaySleepAssertion" else {
                     continue
                 }
-                let procName = (item["Process Name"] as? String ?? "").lowercased()
-                let assertName = (item["AssertName"] as? String ?? "").lowercased()
-
-                if assertName.contains("uuremote disable display sleep") {
-                    return "UU 远程"
-                }
-                for entry in knownProcesses {
-                    if procName == entry.needle || procName.contains(entry.needle) {
-                        return entry.label
-                    }
+                let procName = item["Process Name"] as? String ?? ""
+                let assertName = item["AssertName"] as? String ?? ""
+                if let label = matchRemoteControlClient(procName: procName, assertName: assertName) {
+                    return label
                 }
             }
         }

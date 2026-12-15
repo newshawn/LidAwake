@@ -181,21 +181,29 @@ final class LiveWPSProcessBackend: WPSProcessBackend {
     }
 
     func listOwnedProcessesMatching(prefixes: [String]) -> [ManagedProcessInfo] {
-        let bytesNeeded = proc_listallpids(nil, 0)
-        guard bytesNeeded > 0 else { return [] }
-        let capacity = Int(bytesNeeded) / MemoryLayout<pid_t>.size + 64
+        let pidCount = proc_listallpids(nil, 0)
+        guard pidCount > 0 else { return [] }
+        var capacity = Int(pidCount) + 64
         var pids = [pid_t](repeating: 0, count: capacity)
-        let count = pids.withUnsafeMutableBufferPointer { buf in
+        var count = pids.withUnsafeMutableBufferPointer { buf in
             proc_listallpids(buf.baseAddress, Int32(buf.count * MemoryLayout<pid_t>.size))
+        }
+        if count >= capacity {
+            capacity *= 2
+            pids = [pid_t](repeating: 0, count: capacity)
+            count = pids.withUnsafeMutableBufferPointer { buf in
+                proc_listallpids(buf.baseAddress, Int32(buf.count * MemoryLayout<pid_t>.size))
+            }
         }
         guard count > 0 else { return [] }
 
+        let validCount = min(Int(count), pids.count)
         let myUID = currentUID
         let myPID = selfPID
         var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         var matched: [ManagedProcessInfo] = []
 
-        for i in 0..<Int(count) {
+        for i in 0..<validCount {
             let pid = pids[i]
             if pid <= 0 || pid == myPID { continue }
 
@@ -769,11 +777,6 @@ final class WPSAutoCleanerController {
         let prefixes = currentPrefixesOnQueue()
         let victims = backend.listOwnedProcessesMatching(prefixes: prefixes)
         if victims.isEmpty {
-            if countAsCleanupEvent {
-                cleanedCount += 1
-                lastCleanedProcessCount = 0
-                lastCleanedAt = nowDate()
-            }
             return
         }
 

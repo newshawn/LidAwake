@@ -1000,7 +1000,22 @@ final class AppUninstallerExecutor {
         var failedItems: [(path: String, reason: String)] = []
         var freedBytes: UInt64 = 0
 
-        // 1. Run admin-authorized items FIRST so canceling the password prompt leaves zero side effects
+        // 1. Quit running app cleanly for ALL selected items (including admin-only / root-owned .app)
+        //    BEFORE calling irreversible removeAdminItems, so a running app that refuses to quit throws
+        //    .appStillRunning before any system files are deleted.
+        //    (If the app is not running, runningPIDs is empty and zero side effects occur before the admin prompt.)
+        if !safeItems.isEmpty {
+            let running = systemActions.runningPIDs(for: app)
+            if !running.isEmpty {
+                let terminated = systemActions.terminateRunningApp(app, timeout: 3.0)
+                if !terminated {
+                    throw UninstallerError.appStillRunning(app.displayName)
+                }
+            }
+        }
+
+        // 2. Run admin-authorized items BEFORE mutating user items so canceling the password prompt
+        //    leaves zero user files trashed and zero user LaunchAgents unloaded.
         if !adminItems.isEmpty {
             let adminResult = try systemActions.removeAdminItems(paths: adminPaths, launchdPlists: adminLaunchdPlists)
             let removedSet = Set(adminResult.removedPaths)
@@ -1008,17 +1023,6 @@ final class AppUninstallerExecutor {
             failedItems.append(contentsOf: adminResult.failedItems)
             for item in adminItems where removedSet.contains(item.url.path) {
                 freedBytes &+= item.sizeBytes
-            }
-        }
-
-        // 2. Quit running app cleanly before trashing user items / app bundle
-        if !userItems.isEmpty {
-            let running = systemActions.runningPIDs(for: app)
-            if !running.isEmpty {
-                let terminated = systemActions.terminateRunningApp(app, timeout: 3.0)
-                if !terminated {
-                    throw UninstallerError.appStillRunning(app.displayName)
-                }
             }
         }
 

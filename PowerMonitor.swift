@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Darwin
 import Foundation
 import IOKit
@@ -95,6 +96,10 @@ struct PowerMonitorPreferences: Codable, Equatable {
         }
         return 2
     }
+
+    var showsInMenuBar: Bool {
+        isEnabled && barMetric != .hidden
+    }
 }
 
 enum PowerSubComponentKind: String, Equatable {
@@ -177,6 +182,7 @@ struct RawPowerSample: Equatable {
     var board5VWatts: Double? = nil
     var usb5VWatts: Double? = nil
     var ssdWatts: Double? = nil
+    var builtInDisplayOff: Bool = false
 }
 
 struct PowerSample: Equatable {
@@ -198,7 +204,8 @@ struct PowerSample: Equatable {
 
         let cleanDisplay: Double?
         if let d = raw.displayWatts, d.isFinite {
-            cleanDisplay = (d < 0.03) ? 0.0 : d
+            let floor = raw.builtInDisplayOff ? 0.15 : 0.03
+            cleanDisplay = (d < floor) ? 0.0 : d
         } else {
             cleanDisplay = nil
         }
@@ -973,6 +980,23 @@ final class LiveSMCPowerReader: PowerTelemetryReading {
         ssdKey = nil
     }
 
+    private static func isBuiltInDisplayOff() -> Bool {
+        var displayIDs = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(UInt32(displayIDs.count), &displayIDs, &count) == .success else {
+            return false
+        }
+        let n = min(Int(count), displayIDs.count)
+        for i in 0..<n {
+            let id = displayIDs[i]
+            if CGDisplayIsBuiltin(id) != 0 {
+                return CGDisplayIsAsleep(id) != 0
+            }
+        }
+        // No online built-in display exists (e.g., clamshell closed or CGS-disabled built-in panel)
+        return true
+    }
+
     private func buildSampleFromActiveKeys() -> RawPowerSample? {
         guard let tKey = totalKey, let totalVal = readPowerKey(tKey) else { return nil }
         let dispVal = displayKey.flatMap { readPowerKey($0) }
@@ -1005,7 +1029,8 @@ final class LiveSMCPowerReader: PowerTelemetryReading {
             wirelessSysWatts: wirelessVal,
             board5VWatts: board5VVal,
             usb5VWatts: usb5VVal,
-            ssdWatts: ssdVal
+            ssdWatts: ssdVal,
+            builtInDisplayOff: Self.isBuiltInDisplayOff()
         )
     }
 
@@ -1352,8 +1377,15 @@ enum ProcessActivityAggregator {
 }
 
 final class LiveProcessSnapshotReader: ProcessSnapshotReading {
+    private struct CachedProcessMeta {
+        let startTime: UInt64
+        let name: String
+        let path: String
+    }
+
     private let timebaseNumer: UInt64
     private let timebaseDenom: UInt64
+    private var metaCache: [pid_t: CachedProcessMeta] = [:]
 
     init() {
         var tb = mach_timebase_info_data_t(numer: 1, denom: 1)
@@ -1363,26 +1395,38 @@ final class LiveProcessSnapshotReader: ProcessSnapshotReading {
     }
 
     func captureSnapshot(monotonicTime: TimeInterval) -> ProcessRawSnapshot {
-        let bytesNeeded = proc_listallpids(nil, 0)
-        guard bytesNeeded > 0 else {
+        let pidCount = proc_listallpids(nil, 0)
+        guard pidCount > 0 else {
+            metaCache.removeAll()
             return ProcessRawSnapshot(monotonicTime: monotonicTime, entries: [:])
         }
-        let capacity = Int(bytesNeeded) / MemoryLayout<pid_t>.size + 64
+        var capacity = Int(pidCount) + 64
         var pids = [pid_t](repeating: 0, count: capacity)
-        let count = pids.withUnsafeMutableBufferPointer { buf in
+        var count = pids.withUnsafeMutableBufferPointer { buf in
             proc_listallpids(buf.baseAddress, Int32(buf.count * MemoryLayout<pid_t>.size))
         }
+        if count >= capacity {
+            capacity *= 2
+            pids = [pid_t](repeating: 0, count: capacity)
+            count = pids.withUnsafeMutableBufferPointer { buf in
+                proc_listallpids(buf.baseAddress, Int32(buf.count * MemoryLayout<pid_t>.size))
+            }
+        }
         guard count > 0 else {
+            metaCache.removeAll()
             return ProcessRawSnapshot(monotonicTime: monotonicTime, entries: [:])
         }
 
+        let validCount = min(Int(count), pids.count)
         var entries: [Int32: ProcessRawSnapshotEntry] = [:]
-        entries.reserveCapacity(Int(count))
+        entries.reserveCapacity(validCount)
+        var nextCache: [pid_t: CachedProcessMeta] = [:]
+        nextCache.reserveCapacity(validCount)
 
-        var nameBuf = [CChar](repeating: 0, count: 256)
-        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        var nameBuf: [CChar] = []
+        var pathBuf: [CChar] = []
 
-        for i in 0..<Int(count) {
+        for i in 0..<validCount {
             let pid = pids[i]
             if pid <= 0 { continue }
 
@@ -1398,18 +1442,35 @@ final class LiveProcessSnapshotReader: ProcessSnapshotReading {
             let cpuNanos = (totalTicks / timebaseDenom) &* timebaseNumer
                 &+ ((totalTicks % timebaseDenom) &* timebaseNumer) / timebaseDenom
 
-            nameBuf[0] = 0
-            let nameLen = proc_name(pid, &nameBuf, UInt32(nameBuf.count))
+            let startTime = ru.ri_proc_start_abstime
             let procName: String
-            if nameLen > 0 {
-                procName = String(cString: nameBuf)
+            let procPath: String
+            if startTime != 0, let cached = metaCache[pid], cached.startTime == startTime {
+                procName = cached.name
+                procPath = cached.path
+                nextCache[pid] = cached
             } else {
-                procName = "pid_\(pid)"
-            }
+                if nameBuf.isEmpty {
+                    nameBuf = [CChar](repeating: 0, count: 256)
+                    pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+                }
 
-            pathBuf[0] = 0
-            let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
-            let procPath = pathLen > 0 ? String(cString: pathBuf) : ""
+                nameBuf[0] = 0
+                let nameLen = proc_name(pid, &nameBuf, UInt32(nameBuf.count))
+                if nameLen > 0 {
+                    procName = String(cString: nameBuf)
+                } else {
+                    procName = "pid_\(pid)"
+                }
+
+                pathBuf[0] = 0
+                let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+                procPath = pathLen > 0 ? String(cString: pathBuf) : ""
+
+                if startTime != 0 {
+                    nextCache[pid] = CachedProcessMeta(startTime: startTime, name: procName, path: procPath)
+                }
+            }
 
             entries[pid] = ProcessRawSnapshotEntry(
                 pid: pid,
@@ -1420,6 +1481,7 @@ final class LiveProcessSnapshotReader: ProcessSnapshotReading {
             )
         }
 
+        metaCache = nextCache
         return ProcessRawSnapshot(monotonicTime: monotonicTime, entries: entries)
     }
 }
@@ -1477,6 +1539,7 @@ final class PowerMonitorController {
     private var isStopped = false
     private var sampleTimer: DispatchSourceTimer?
     private var activeTimerInterval: TimeInterval?
+    private var activeTimerLeewayMs: Int?
     private var menuQuickProcWorkItem: DispatchWorkItem?
 
     private let stateLock = NSLock()
@@ -1560,6 +1623,13 @@ final class PowerMonitorController {
             guard self.preferences.barMetric != metric else { return }
             self.preferences.barMetric = metric
             self.store.save(self.preferences)
+            if self.preferences.isEnabled && !self.isDisplayAsleep && metric == .runtimeAndTotal {
+                let now = self.monotonicNow()
+                if (now - self.lastBatteryReadTime) >= 4.0 || self.latestBatterySnapshot == nil {
+                    self.latestBatterySnapshot = self.batteryReader.readBatterySnapshot()
+                    self.lastBatteryReadTime = now
+                }
+            }
             self.emitStateOnQueue()
         }
     }
@@ -1620,6 +1690,13 @@ final class PowerMonitorController {
             guard let self, !self.isStopped else { return }
             guard self.isDisplayAsleep != asleep else { return }
             self.isDisplayAsleep = asleep
+            if !asleep && self.preferences.isEnabled && self.preferences.barMetric == .runtimeAndTotal {
+                let now = self.monotonicNow()
+                if (now - self.lastBatteryReadTime) >= 4.0 || self.latestBatterySnapshot == nil {
+                    self.latestBatterySnapshot = self.batteryReader.readBatterySnapshot()
+                    self.lastBatteryReadTime = now
+                }
+            }
             // Keep background SMC sampling running while enabled so closed-lid averages remain accurate;
             // UI layer checks `isDisplayAsleep` to skip menu bar redraws while screen is off.
             self.emitStateOnQueue()
@@ -1763,16 +1840,17 @@ final class PowerMonitorController {
             cancelTimersOnQueue()
             return
         }
-        if activeTimerInterval == desired && (sampleTimer != nil || !scheduleTimers) {
+        let leewayMs = isMenuOpen ? 100 : (desired >= 5 ? 1000 : 500)
+        if activeTimerInterval == desired && activeTimerLeewayMs == leewayMs && (sampleTimer != nil || !scheduleTimers) {
             return
         }
         sampleTimer?.cancel()
         sampleTimer = nil
         activeTimerInterval = desired
+        activeTimerLeewayMs = leewayMs
 
         guard scheduleTimers else { return }
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        let leewayMs = isMenuOpen ? 100 : 250
         timer.schedule(
             deadline: .now() + desired,
             repeating: desired,
@@ -1794,6 +1872,7 @@ final class PowerMonitorController {
         sampleTimer?.cancel()
         sampleTimer = nil
         activeTimerInterval = nil
+        activeTimerLeewayMs = nil
     }
 
     private func sampleProcessesOnlyOnQueue() {
@@ -1818,11 +1897,20 @@ final class PowerMonitorController {
             window.prune(now: now)
         }
 
-        // Throttle AppleSmartBattery IORegistry reads to 4s while menu closed (zero extra wakeups), immediate when open
-        let batteryStale = (now - lastBatteryReadTime) >= (isMenuOpen ? 1.5 : 4.0) || latestBatterySnapshot == nil
-        if batteryStale {
-            latestBatterySnapshot = batteryReader.readBatterySnapshot()
-            lastBatteryReadTime = now
+        let isSilentCollection = !isMenuOpen && (!preferences.showsInMenuBar || isDisplayAsleep)
+
+        // Skip AppleSmartBattery IORegistry reads during silent background collection
+        // unless runtime-and-total is actively visible on an awake display or the menu is open.
+        let shouldReadBattery = isMenuOpen
+            || !isSilentCollection
+            || (preferences.barMetric == .runtimeAndTotal && !isDisplayAsleep)
+        if shouldReadBattery {
+            // Throttle AppleSmartBattery IORegistry reads to 4s while menu closed, 1.5s when open
+            let batteryStale = (now - lastBatteryReadTime) >= (isMenuOpen ? 1.5 : 4.0) || latestBatterySnapshot == nil
+            if batteryStale {
+                latestBatterySnapshot = batteryReader.readBatterySnapshot()
+                lastBatteryReadTime = now
+            }
         }
 
         if includeProcesses {
@@ -1830,6 +1918,31 @@ final class PowerMonitorController {
         } else if lastProcessSnapshot != nil {
             lastProcessSnapshot = nil
             topAppsStatus = .idle
+        }
+
+        if isSilentCollection {
+            // Keep latest sample & rolling history updated without avg1m/avg5m math or main-thread wakeup.
+            let sensorDesc: String
+            if !preferences.isEnabled {
+                sensorDesc = "未开启（关闭时不采样，零后台开销）"
+            } else if let latest = latestSample {
+                sensorDesc = latest.source.descriptionText
+            } else {
+                sensorDesc = "正在读取传感器…"
+            }
+            stateLock.lock()
+            cachedState.isEnabled = preferences.isEnabled
+            cachedState.preferences = preferences
+            cachedState.latest = latestSample
+            cachedState.history = preferences.isEnabled ? window.samples : []
+            cachedState.latestMonotonicTime = latestSample?.monotonicTime ?? now
+            cachedState.topAppsStatus = preferences.isEnabled ? topAppsStatus : .idle
+            cachedState.sensorDescription = sensorDesc
+            cachedState.isDisplayAsleep = isDisplayAsleep
+            cachedState.isMenuOpen = isMenuOpen
+            cachedState.isTimerActive = desiredTimerIntervalOnQueue() != nil
+            stateLock.unlock()
+            return
         }
 
         emitStateOnQueue()

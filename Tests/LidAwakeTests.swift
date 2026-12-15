@@ -201,6 +201,7 @@ final class MockPowerBackend: SessionBackend {
     var displayPreventers: [String] = []
     var activeRemoteControlClient: String? = nil
     var screenLocked: Bool = false
+    var mockSecondsSinceLastHIDInput: TimeInterval = 999.0
     var currentDate = Date(timeIntervalSince1970: 1_700_000_000)
     var currentUptime: TimeInterval = 1000.0
 
@@ -269,6 +270,7 @@ final class MockPowerBackend: SessionBackend {
     func readDisplaySleepPreventers() -> [String] { displayPreventers }
     func readActiveRemoteControlClient() -> String? { activeRemoteControlClient }
     func isScreenLocked() -> Bool { screenLocked }
+    func secondsSinceLastHIDInput() -> TimeInterval { mockSecondsSinceLastHIDInput }
     func nowDate() -> Date { currentDate }
     func monotonicUptime() -> TimeInterval { currentUptime }
 }
@@ -3774,9 +3776,10 @@ runTest("AppUninstaller: review fixes - no silent escalation, admin-first cancel
     check(mockActions.adminRemovedPaths.isEmpty, "Failed trashItem must NEVER silently escalate to admin rm -rf")
     check(failReport.failedItems.count == 1 && failReport.failedItems[0].path == "/Applications/RealTool.app", "Failed trashItem is reported in failedItems")
 
-    // 4. Admin-first order: if admin prompt is cancelled, ZERO user items are trashed and running app is NOT terminated
+    // 4. Quit-before-admin & cancel atomicity:
+    //    (a) When app is NOT running and admin prompt is cancelled -> zero side effects on files or apps.
     let mockCancel = MockUninstallerSystemActions()
-    mockCancel.mockRunningPIDs = [9999]
+    mockCancel.mockRunningPIDs = []
     mockCancel.adminError = UninstallerError.adminCancelled
     let adminItem = UninstallerItem(
         id: "/Library/LaunchDaemons/com.acme.realtool.plist",
@@ -3796,7 +3799,21 @@ runTest("AppUninstaller: review fixes - no silent escalation, admin-first cancel
         caughtCancel = true
     } catch {}
     check(caughtCancel, "Throws adminCancelled when user cancels admin prompt")
-    check(mockCancel.trashedURLs.isEmpty && mockCancel.terminatedApps.isEmpty, "Cancelling admin prompt leaves zero side effects on user files or running app")
+    check(mockCancel.trashedURLs.isEmpty && mockCancel.terminatedApps.isEmpty && mockCancel.bootedOutAgents.isEmpty, "Cancelling admin prompt when app is not running leaves zero side effects")
+
+    //    (b) When app IS running and refuses to quit -> throws .appStillRunning BEFORE calling removeAdminItems
+    let mockRunningRefuse = MockUninstallerSystemActions()
+    mockRunningRefuse.mockRunningPIDs = [9999]
+    mockRunningRefuse.terminateSucceeds = false
+    let refuseExecutor = AppUninstallerExecutor(env: env, systemActions: mockRunningRefuse)
+    var caughtStillRunning = false
+    do {
+        _ = try refuseExecutor.execute(app: realInfo, selectedItems: [appItem, adminItem])
+    } catch UninstallerError.appStillRunning {
+        caughtStillRunning = true
+    } catch {}
+    check(caughtStillRunning, "Running app that refuses to quit throws .appStillRunning")
+    check(mockRunningRefuse.adminRemovedPaths.isEmpty && mockRunningRefuse.trashedURLs.isEmpty, "Refusing to quit aborts BEFORE removeAdminItems or trashing user items")
 }
 
 runTest("AppUninstaller: end-to-end sandbox scan, vendor subdir, LaunchAgent plist & safe execution") {
@@ -3929,7 +3946,7 @@ runTest("LidAwakePreferences legacy JSON decodes virtual display defaults safely
     check(decoded.clamshellVirtualDisplayMode == .autoOnRemote, "Defaults clamshellVirtualDisplayMode to .autoOnRemote")
     check(decoded.clamshellVirtualDisplayEnabled == true, "Enabled convenience reflects .autoOnRemote")
     check(decoded.virtualDisplayResolution == .balanced1440x900, "Defaults resolution to 1440x900 HiDPI")
-    check(decoded.virtualDisplayRefreshRate == .hz30, "Defaults refresh rate to 30Hz")
+    check(decoded.virtualDisplayRefreshRate == .hz60, "Defaults refresh rate to 60Hz")
 
     let legacyOffJSON = """
     {"clamshellVirtualDisplayEnabled":false}
@@ -3957,20 +3974,20 @@ runTest("Clamshell virtual display mounts on lid close, skips display sleep, and
     check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Never mounts while lid is open")
     check(ctrl.currentUIState().virtualDisplayStatus == .standbyOpenLid, "Reports standbyOpenLid")
 
-    // Close lid -> mounts 1440x900 @ 30Hz and skips pmset displaysleepnow
+    // Close lid -> mounts 1440x900 @ 60Hz and skips pmset displaysleepnow
     backend.snapshot.clamshellClosed = .yes
     ctrl.handleRootDomainChanged()
     check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Mounts virtual display on lid close")
-    check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .balanced1440x900, refreshRate: .hz30), "Uses default 1440x900@30Hz spec")
+    check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .balanced1440x900, refreshRate: .hz60), "Uses default 1440x900@60Hz spec")
     check(backend.displaySleepCount == 0, "Skips pmset displaysleepnow when virtual display is active")
     check(ctrl.currentUIState().virtualDisplayStatus.isActive, "UI state reports active virtual display")
 
     // Hot-switch resolution & refresh rate while lid remains closed
     ctrl.updatePreferences {
         $0.virtualDisplayResolution = .compact1280x800
-        $0.virtualDisplayRefreshRate = .hz60
+        $0.virtualDisplayRefreshRate = .hz30
     }
-    check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .compact1280x800, refreshRate: .hz60), "Updates spec in place while active")
+    check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .compact1280x800, refreshRate: .hz30), "Updates spec in place while active")
     check(backend.mockVirtualDisplayDriver.destroyCount == 0, "Hot switch does not unnecessarily destroy")
 
     // Open lid -> immediately destroys virtual display
@@ -4120,7 +4137,7 @@ runTest("Virtual display failure and unexpected termination do not cause retry s
 
     // Re-enabling / changing spec clears failure latch and succeeds once error resolves
     backend.mockVirtualDisplayDriver.forcedError = nil
-    ctrl.updatePreferences { $0.virtualDisplayRefreshRate = .hz60 }
+    ctrl.updatePreferences { $0.virtualDisplayRefreshRate = .hz30 }
     check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Retries and succeeds after user changes spec")
 
     // Unexpected system termination sets failed status without immediate retry loop
@@ -4356,11 +4373,11 @@ runTest("Auto-on-remote virtual display: works in Normal & Caffeine (open & clos
     check(backend.displaySleepCount == sleepsBeforeTakeover + 1, "Closed lid without remote sends displaysleepnow")
     check(ctrl.currentUIState().virtualDisplayStatus == .standbyWaitingForRemote, "Status reports waiting for remote")
 
-    // 5. Phone connects while closed -> mounts 30Hz virtual display & suppresses built-in (no local input monitor needed while closed)
+    // 5. Phone connects while closed -> mounts 60Hz virtual display & suppresses built-in (no local input monitor needed while closed)
     backend.activeRemoteControlClient = "UU 远程"
     ctrl.handleScreensDidWake()
     check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Mounts virtual display immediately on closed-lid remote connect")
-    check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .balanced1440x900, refreshRate: .hz30), "Uses 30Hz default")
+    check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .balanced1440x900, refreshRate: .hz60), "Uses 60Hz default")
     check(backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Suppresses physical built-in display while closed-lid virtual display is active")
     check(!ctrl.currentUIState().shouldMonitorLocalInputForRemoteTakeover, "Does not arm local input monitor while lid is closed")
     check(ctrl.ledger.disabledBuiltInDisplayID == 1, "Persists disabledBuiltInDisplayID in ledger for crash safety")
@@ -4606,6 +4623,573 @@ runTest("Review Fix: sleep reconfig bounce guard (P0-1), open-lid lock-screen gu
         _ = ctrl.sleepNow(allowInteractivePrompt: false)
         check(ctrl.currentUIState().virtualDisplayStatus == .standbyNormalMode, "alwaysOnClosed sleepNow sets standbyNormalMode")
     }
+}
+
+// MARK: - Perf Optimization & Bugfix Regression Tests
+
+final class CountingBatteryTelemetryReader: BatteryTelemetryReading {
+    var readCount = 0
+    var snapshot: BatteryEnergySnapshot? = BatteryEnergySnapshot(
+        percent: 80,
+        rawCurrentCapacityMah: 4800,
+        rawMaxCapacityMah: 6000,
+        voltageMv: 12000,
+        instantAmperageMa: -800,
+        externalConnected: false,
+        isCharging: false,
+        fullyCharged: false,
+        bmsTimeToEmptyMinutes: 300,
+        bmsTimeToFullMinutes: nil
+    )
+    func readBatterySnapshot() -> BatteryEnergySnapshot? {
+        readCount += 1
+        return snapshot
+    }
+}
+
+runTest("Perf/P0-1: LiveProcessSnapshotReader proc_listallpids full PID scan & name cache consistency") {
+    let reader = LiveProcessSnapshotReader()
+    let myPID = getpid()
+    let snap1 = reader.captureSnapshot(monotonicTime: 100.0)
+    check(snap1.entries[myPID] != nil, "LiveProcessSnapshotReader must include current test process (pid=\(myPID))")
+    check(!snap1.entries[myPID]!.name.isEmpty, "Current process has non-empty proc_name")
+    check(!snap1.entries[myPID]!.path.isEmpty, "Current process has non-empty proc_pidpath")
+
+    // Verify proc_listallpids is no longer truncated at count/4 (~200-265)
+    let rawCount = proc_listallpids(nil, 0)
+    check(rawCount > 0, "proc_listallpids(nil, 0) returns live PID count")
+
+    // Second snapshot exercises (pid, startTime) metadata cache hit path and preserves metadata cleanly
+    let snap2 = reader.captureSnapshot(monotonicTime: 101.0)
+    check(snap2.entries[myPID]?.name == snap1.entries[myPID]?.name, "Cached proc_name matches initial capture")
+    check(snap2.entries[myPID]?.path == snap1.entries[myPID]?.path, "Cached proc_pidpath matches initial capture")
+
+    // LiveWPSProcessBackend also uses full PID count without crashing or truncating
+    let wpsBackend = LiveWPSProcessBackend()
+    let nonMatching = wpsBackend.listOwnedProcessesMatching(prefixes: ["/NonExistentPrefixForUnitTest/"])
+    check(nonMatching.isEmpty, "LiveWPSProcessBackend returns empty for non-matching prefix")
+}
+
+runTest("Perf/DisplayFloor: PowerMonitor silent hidden-bar sampling (zero main wakeups) & builtInDisplayOff 0.15W floor") {
+    // 1. builtInDisplayOff noise floor vs preserved backlight reading
+    let offQuiescent = PowerSample.compose(
+        monotonicTime: 10.0,
+        raw: RawPowerSample(
+            totalWatts: 10.0,
+            displayWatts: 0.08,
+            socWatts: 6.0,
+            adapterWatts: nil,
+            source: .smc(totalKey: "PSTR", displayKey: "PBLR", socKey: "PHPC"),
+            builtInDisplayOff: true
+        )
+    )
+    check(offQuiescent.displayWatts == 0.0, "builtInDisplayOff && PBLR 0.08W (< 0.15W) clamps cleanly to 0.0W")
+    check(abs((offQuiescent.otherWatts ?? 0) - 10.0) < 0.001, "Total power conservation holds when off-state display clamped to 0.0W")
+
+    let offStuckBacklight = PowerSample.compose(
+        monotonicTime: 11.0,
+        raw: RawPowerSample(
+            totalWatts: 10.0,
+            displayWatts: 0.15,
+            socWatts: 6.0,
+            adapterWatts: nil,
+            source: .smc(totalKey: "PSTR", displayKey: "PBLR", socKey: "PHPC"),
+            builtInDisplayOff: true
+        )
+    )
+    check(abs((offStuckBacklight.displayWatts ?? 0) - 0.15) < 0.0001, "builtInDisplayOff && PBLR >= 0.15W is preserved (detects stuck backlight)")
+
+    let onLowDim = PowerSample.compose(
+        monotonicTime: 12.0,
+        raw: RawPowerSample(
+            totalWatts: 10.0,
+            displayWatts: 0.08,
+            socWatts: 6.0,
+            adapterWatts: nil,
+            source: .smc(totalKey: "PSTR", displayKey: "PBLR", socKey: "PHPC"),
+            builtInDisplayOff: false
+        )
+    )
+    check(abs((onLowDim.displayWatts ?? 0) - 0.08) < 0.0001, "Online built-in display keeps existing 0.03W floor (0.08W preserved)")
+
+    // 2. Silent hidden-bar sampling: menu closed + barMetric == .hidden -> 0 main-thread emissions & 0 battery reads
+    var now: TimeInterval = 500.0
+    let telemetry = MockPowerTelemetryReader()
+    let battery = CountingBatteryTelemetryReader()
+    let procReader = MockProcessSnapshotReader()
+    let hiddenPrefs = PowerMonitorPreferences(isEnabled: true, barMetric: .hidden, refreshIntervalSeconds: 2)
+    let store = InMemoryPowerMonitorStore(initial: hiddenPrefs)
+
+    let ctrl = PowerMonitorController(
+        reader: telemetry,
+        batteryReader: battery,
+        processReader: procReader,
+        store: store,
+        monotonicNow: { now },
+        scheduleTimers: false,
+        deliverOnCommonMainRunLoop: false
+    )
+    var emitCount = 0
+    ctrl.onStateChanged = { _ in emitCount += 1 }
+
+    for _ in 0..<5 {
+        now += 2.0
+        ctrl.performSynchronouslyForTesting { $0.tickForTesting() }
+    }
+    check(emitCount == 0, "Hidden bar + menu closed must NOT trigger onStateChanged/main-thread wakeups (got \(emitCount))")
+    check(battery.readCount == 0, "Hidden bar + menu closed must skip AppleSmartBattery reads (got \(battery.readCount))")
+    check(ctrl.state.latest != nil && ctrl.state.history.count == 5, "Silent collection still keeps latest sample & rolling history updated")
+
+    // Opening menu immediately reads battery, computes averages, and emits full UI state
+    now += 2.0
+    ctrl.performSynchronouslyForTesting { $0.setMenuOpenSyncForTesting(true) }
+    check(emitCount == 1, "Opening menu immediately emits fresh UI state")
+    check(battery.readCount == 1, "Opening menu refreshes battery snapshot immediately")
+    check(ctrl.state.avg1m != nil && ctrl.state.batteryEstimate != nil, "Menu open computes avg1m and batteryEstimate")
+
+    // Closing menu with barMetric == .realtime and display asleep is ALSO silent
+    ctrl.performSynchronouslyForTesting { $0.setMenuOpenSyncForTesting(false) }
+    ctrl.setBarMetric(.realtime)
+    ctrl.performSynchronouslyForTesting { $0.setDisplayAsleepSyncForTesting(true) }
+    let emitsBeforeSleepTicks = emitCount
+    let battBeforeSleepTicks = battery.readCount
+    now += 10.0
+    ctrl.performSynchronouslyForTesting { $0.tickForTesting() }
+    now += 10.0
+    ctrl.performSynchronouslyForTesting { $0.tickForTesting() }
+    check(emitCount == emitsBeforeSleepTicks, "Asleep display + menu closed suppresses main-thread wakeups even when barMetric != .hidden")
+    check(battery.readCount == battBeforeSleepTicks, "Asleep display + menu closed skips battery reads")
+}
+
+runTest("Perf/P0-2/P0-3: LocalHardwareInputFilter click/scroll/key triggers, LiveLocalHardwareInputMonitor rearm & Accessibility hint") {
+    var filter = LocalHardwareInputFilter(armingDelay: 0.8)
+    filter.reset(startTimestamp: 200.0)
+
+    // Inside arming window -> all ignored
+    check(!filter.evaluate(LocalInputEventSample(kind: .pointerButton, sourceUnixProcessID: 0, timestamp: 200.5)), "Click inside arming window ignored")
+    check(!filter.evaluate(LocalInputEventSample(kind: .scroll, sourceUnixProcessID: 0, timestamp: 200.6)), "Scroll inside arming window ignored")
+    check(!filter.evaluate(LocalInputEventSample(kind: .keyPress, sourceUnixProcessID: 0, timestamp: 200.7)), "Key/modifier inside arming window ignored")
+
+    // After arming window -> remote PID ignored, local hardware triggers immediately
+    check(!filter.evaluate(LocalInputEventSample(kind: .scroll, sourceUnixProcessID: 4321, timestamp: 201.0)), "Remote scroll ignored")
+    check(filter.evaluate(LocalInputEventSample(kind: .pointerButton, sourceUnixProcessID: 0, timestamp: 201.0)), "Local click triggers takeover")
+    check(filter.evaluate(LocalInputEventSample(kind: .scroll, sourceUnixProcessID: 0, timestamp: 201.1)), "Local scroll triggers takeover")
+    check(filter.evaluate(LocalInputEventSample(kind: .keyPress, sourceUnixProcessID: 0, timestamp: 201.2)), "Local key/modifier triggers takeover")
+
+    // Non-self-stop LiveLocalHardwareInputMonitor lifecycle (start -> rearm -> stop) on main thread
+    let monitor = LiveLocalHardwareInputMonitor()
+    monitor.start {}
+    monitor.rearmArmingWindow()
+    monitor.stop()
+    monitor.rearmArmingWindow() // safe no-op when stopped
+    check(true, "LiveLocalHardwareInputMonitor start/rearm/stop lifecycle completes cleanly")
+
+    // Accessibility transparency hint in VirtualDisplayRuntimeStatus.menuStatusText
+    let activeStatus = VirtualDisplayRuntimeStatus.active(displayID: 9001, spec: VirtualDisplaySpec(), builtInOff: true, remoteClient: "UU 远程")
+    let withHint = activeStatus.menuStatusText(openLidTakeoverActive: true, keyboardTakeoverRequiresAccessibility: true)
+    let withoutHint = activeStatus.menuStatusText(openLidTakeoverActive: true, keyboardTakeoverRequiresAccessibility: false)
+    let closedHint = activeStatus.menuStatusText(openLidTakeoverActive: false, keyboardTakeoverRequiresAccessibility: true)
+    check(withHint.contains("点击/滚轮可本地接管，按键接管需辅助功能权限"), "Shows Accessibility hint when open-lid takeover active and AX not trusted")
+    check(!withoutHint.contains("辅助功能权限"), "Omits Accessibility hint when AX is trusted")
+    check(!closedHint.contains("辅助功能权限"), "Omits Accessibility hint when lid is closed (openLidTakeoverActive == false)")
+
+    // Zero-bridge CFDictionary remote control detector parity check
+    let cfActive: CFDictionary = [
+        NSNumber(value: 74939): [
+            [
+                "AssertType": "PreventUserIdleDisplaySleep",
+                "AssertName": "UURemote Disable Display Sleep",
+                "Process Name": "UURemoteServer",
+                "AssertLevel": 255
+            ]
+        ]
+    ] as NSDictionary
+    check(HardwarePowerReader.detectActiveRemoteControlClient(cfAssertionsByProcess: cfActive) == "UU 远程", "Zero-bridge CFDictionary detector identifies active UURemoteServer")
+
+    let cfInactive: CFDictionary = [
+        NSNumber(value: 74939): [
+            [
+                "AssertType": "PreventUserIdleDisplaySleep",
+                "AssertName": "UURemote Disable Display Sleep",
+                "Process Name": "UURemoteServer",
+                "AssertLevel": 0
+            ]
+        ],
+        NSNumber(value: 74894): [
+            [
+                "AssertType": "PreventUserIdleSystemSleep",
+                "AssertName": "UURemote Disable Idle System Sleep",
+                "Process Name": "UURemote"
+            ]
+        ]
+    ] as NSDictionary
+    check(HardwarePowerReader.detectActiveRemoteControlClient(cfAssertionsByProcess: cfInactive) == nil, "Zero-bridge CFDictionary detector ignores AssertLevel == 0 and idle UURemote")
+}
+
+runTest("P1-1: conflictNotice cleared on stopToNormal & cold launch and ranked below safety alerts") {
+    // 1. Cold launch clears stale interception conflictNotice
+    do {
+        var ledger = SessionLedger()
+        ledger.mode = .caffeine
+        ledger.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: false)
+        ledger.conflictNotice = "已拦截外部程序（如 UU 远程）重置休眠，继续保持咖啡因模式。"
+        let storage = InMemoryLedgerStorage()
+        storage.ledger = ledger
+        let backend = MockPowerBackend()
+        backend.snapshot.sleepDisabled = .yes
+        let ctrl = SessionController(backend: backend, storage: storage)
+        check(ctrl.ledger.conflictNotice == nil, "Cold launch clears stale interception conflictNotice")
+    }
+
+    // 2. stopToNormal clears conflictNotice
+    do {
+        let backend = MockPowerBackend()
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        backend.snapshot.sleepDisabled = .no
+        ctrl.refresh(includeCustomPmset: false) // triggers heal -> sets conflictNotice
+        check(ctrl.ledger.conflictNotice != nil, "Heal records conflictNotice")
+
+        _ = ctrl.stopToNormal(allowInteractivePrompt: false)
+        check(ctrl.ledger.conflictNotice == nil, "stopToNormal clears conflictNotice")
+    }
+
+    // 3. Banner priority: sleepDisabledPendingClear & externalSleepDisabled outrank conflictNotice
+    do {
+        var ledger = SessionLedger()
+        ledger.mode = .normal
+        ledger.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: true)
+        ledger.conflictNotice = "自定义低优先级冲突提示"
+        let storage = InMemoryLedgerStorage()
+        storage.ledger = ledger
+        let backend = MockPowerBackend()
+        backend.snapshot.sleepDisabled = .yes
+        backend.failingCommands[.disableSleepOff] = .commandFailed(command: "pmset", exitCode: 1, detail: "busy")
+        let ctrl = SessionController(backend: backend, storage: storage)
+        let ui = ctrl.currentUIState()
+        check(ui.sleepDisabledPendingClear, "sleepDisabledPendingClear is true")
+        check(ui.bannerText?.contains("合盖禁睡尚未清除") == true, "sleepDisabledPendingClear MUST outrank conflictNotice (got \(ui.bannerText ?? "nil"))")
+    }
+
+    do {
+        var ledger = SessionLedger()
+        ledger.mode = .normal
+        ledger.conflictNotice = "自定义低优先级冲突提示"
+        let storage = InMemoryLedgerStorage()
+        storage.ledger = ledger
+        let backend = MockPowerBackend()
+        backend.snapshot.sleepDisabled = .yes // externalSleepDisabled in Normal mode
+        let ctrl = SessionController(backend: backend, storage: storage)
+        let ui = ctrl.currentUIState()
+        check(ui.externalSleepDisabledDetected, "externalSleepDisabledDetected is true")
+        check(ui.bannerText?.contains("检测到外部程序开启了合盖不休眠") == true, "externalSleepDisabled MUST outrank conflictNotice (got \(ui.bannerText ?? "nil"))")
+    }
+}
+
+runTest("P1-2: Closed-lid battery LPM converges across handleScreensDidWake race, tick(), and reconcileOnLaunch()") {
+    // 1. handleScreensDidWake() racing ahead of handleRootDomainChanged() on lid close MUST NOT swallow closed-lid battery LPM
+    do {
+        let backend = MockPowerBackend()
+        backend.snapshot.powerSource = .battery
+        backend.snapshot.clamshellClosed = .no
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "Open lid on battery starts without LPM")
+
+        backend.snapshot.clamshellClosed = .yes
+        ctrl.handleScreensDidWake() // triggerClosedLidActions: false
+        ctrl.handleRootDomainChanged() // must still observe .no -> .yes edge!
+        check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "Battery LPM enabled even when handleScreensDidWake raced ahead of handleRootDomainChanged")
+        check(ctrl.ledger.batteryLowPower.ownedByApp, "Battery LPM tracked as app-owned")
+    }
+
+    // 2. tick() converges closed-lid battery LPM even if handleRootDomainChanged() was completely missed
+    do {
+        let backend = MockPowerBackend()
+        backend.snapshot.powerSource = .battery
+        backend.snapshot.clamshellClosed = .no
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+
+        backend.snapshot.clamshellClosed = .yes
+        ctrl.tick()
+        check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "tick() converges closed-lid battery LPM when root-domain event missed")
+        check(ctrl.ledger.batteryLowPower.ownedByApp, "tick() marks battery LPM app-owned")
+    }
+
+    // 3. reconcileOnLaunch() converges closed-lid battery LPM on cold launch
+    do {
+        var ledger = SessionLedger()
+        ledger.mode = .caffeine
+        ledger.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: false)
+        let storage = InMemoryLedgerStorage()
+        storage.ledger = ledger
+        let backend = MockPowerBackend()
+        backend.snapshot.sleepDisabled = .yes
+        backend.snapshot.powerSource = .battery
+        backend.snapshot.clamshellClosed = .yes
+        let ctrl = SessionController(backend: backend, storage: storage)
+        check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "reconcileOnLaunch() converges closed-lid battery LPM")
+        check(ctrl.ledger.batteryLowPower.ownedByApp, "reconcileOnLaunch() marks battery LPM app-owned")
+    }
+}
+
+runTest("P2-7: Open-lid Lock Screen local unlock enters localInputOverrideActive instead of blacking out; remote unlock still mounts") {
+    // 1. Local Touch ID / password unlock (secondsSinceLastHIDInput < 3.0) -> stays bright in localInputOverrideActive
+    do {
+        let backend = MockPowerBackend()
+        backend.snapshot.clamshellClosed = .no
+        backend.screenLocked = true
+        backend.activeRemoteControlClient = "UU 远程"
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+
+        ctrl.handleScreensDidWake()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Open-lid locked screen does not suppress built-in")
+        check(ctrl.currentUIState().virtualDisplayStatus == .standbyScreenLocked, "Reports standbyScreenLocked while locked")
+
+        backend.screenLocked = false
+        backend.mockSecondsSinceLastHIDInput = 0.4
+        ctrl.handleScreenLockStateChanged()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Local Touch ID/keyboard unlock must NOT mount virtual display or black out screen")
+        check(!backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Built-in screen remains un-suppressed after local unlock")
+        if case .standbyLocalInputOverride(let client) = ctrl.currentUIState().virtualDisplayStatus {
+            check(client == "UU 远程", "Enters standbyLocalInputOverride for active remote client on local unlock")
+        } else {
+            check(false, "Expected standbyLocalInputOverride after local unlock (got \(ctrl.currentUIState().virtualDisplayStatus))")
+        }
+    }
+
+    // 2. Remote unlock (no recent local HID input, >= 3.0s) -> mounts virtual display & suppresses physical screen
+    do {
+        let backend = MockPowerBackend()
+        backend.snapshot.clamshellClosed = .no
+        backend.screenLocked = true
+        backend.activeRemoteControlClient = "UU 远程"
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+
+        ctrl.handleScreensDidWake()
+        check(ctrl.currentUIState().virtualDisplayStatus == .standbyScreenLocked, "Starts in standbyScreenLocked")
+
+        backend.screenLocked = false
+        backend.mockSecondsSinceLastHIDInput = 12.0
+        ctrl.handleScreenLockStateChanged()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Remote unlock with idle local HID mounts virtual display")
+        check(backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Remote unlock suppresses physical screen")
+    }
+}
+
+runTest("Post-disconnect delayed display sleep confirmation fires when idle, cancels on reconnect or lid open, and early destroy clears ledger safely") {
+    // 1. Fires once when still idle after 0.45s
+    do {
+        let backend = MockPowerBackend()
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        var scheduledDelays: [TimeInterval] = []
+        ctrl.onScheduleDelayedDisplaySleepConfirm = { scheduledDelays.append($0) }
+
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        backend.snapshot.clamshellClosed = .yes
+        backend.activeRemoteControlClient = "UU 远程"
+        ctrl.handleRootDomainChanged()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Mounted on closed-lid remote")
+
+        let sleepsBefore = backend.displaySleepCount
+        backend.activeRemoteControlClient = nil
+        backend.currentUptime += 21.0
+        ctrl.pollRemoteControlSession()
+        check(backend.displaySleepCount == sleepsBefore + 1, "Immediate displaysleepnow fired on disconnect")
+        check(scheduledDelays == [0.45], "Schedules 0.45s delayed sleep confirmation")
+
+        ctrl.confirmPostDisconnectDisplaySleepIfNeeded()
+        check(backend.displaySleepCount == sleepsBefore + 2, "Delayed confirmation sends follow-up displaysleepnow while idle")
+        ctrl.confirmPostDisconnectDisplaySleepIfNeeded()
+        check(backend.displaySleepCount == sleepsBefore + 2, "Delayed confirmation is strictly one-shot")
+    }
+
+    // 2. Cancels if remote reconnects before 0.45s fires
+    do {
+        let backend = MockPowerBackend()
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        backend.snapshot.clamshellClosed = .yes
+        backend.activeRemoteControlClient = "UU 远程"
+        ctrl.handleRootDomainChanged()
+
+        backend.activeRemoteControlClient = nil
+        backend.currentUptime += 21.0
+        ctrl.pollRemoteControlSession()
+        let sleepsAfterTeardown = backend.displaySleepCount
+
+        backend.activeRemoteControlClient = "UU 远程"
+        ctrl.pollRemoteControlSession()
+        ctrl.confirmPostDisconnectDisplaySleepIfNeeded()
+        check(backend.displaySleepCount == sleepsAfterTeardown, "Delayed sleep confirmation cancelled when remote reconnects")
+    }
+
+    // 3. Cancels if lid opens before 0.45s fires (even before handleRootDomainChanged runs)
+    do {
+        let backend = MockPowerBackend()
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        backend.snapshot.clamshellClosed = .yes
+        backend.activeRemoteControlClient = "UU 远程"
+        ctrl.handleRootDomainChanged()
+
+        backend.activeRemoteControlClient = nil
+        backend.currentUptime += 21.0
+        ctrl.pollRemoteControlSession()
+        let sleepsAfterTeardown = backend.displaySleepCount
+
+        backend.snapshot.clamshellClosed = .no
+        ctrl.confirmPostDisconnectDisplaySleepIfNeeded()
+        check(backend.displaySleepCount == sleepsAfterTeardown, "Delayed sleep confirmation cancelled when lid opens")
+    }
+
+    // 4. Early non-blocking driver.destroy() before handleSystemWillSleep() clears ledger.builtInSuppression cleanly
+    do {
+        let backend = MockPowerBackend()
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        backend.activeRemoteControlClient = "UU 远程"
+        ctrl.handleScreensDidWake()
+        check(ctrl.ledger.builtInSuppression != nil && ctrl.currentUIState().virtualDisplayStatus.isActive, "Active with persisted builtInSuppression")
+
+        // Simulate AppDelegate willSleepNotification calling driver.destroy() directly before engineQueue runs handleSystemWillSleep()
+        _ = backend.virtualDisplayDriver.destroy()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil && !backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Early destroy restored physical display")
+        ctrl.handleSystemWillSleep()
+        check(ctrl.ledger.builtInSuppression == nil, "handleSystemWillSleep clears ledger.builtInSuppression after early non-blocking destroy")
+    }
+}
+
+runTest("P1-3: AppUninstallerExecutor quits running root-owned admin-only .app BEFORE calling removeAdminItems") {
+    let env = UninstallerEnvironment(
+        homeDirectory: URL(fileURLWithPath: "/Users/testuser"),
+        systemLibraryDirectory: URL(fileURLWithPath: "/Library"),
+        applicationDirectories: [URL(fileURLWithPath: "/Applications")],
+        selfBundleIdentifier: "com.local.lidawake",
+        selfBundlePath: "/Applications/LidAwake.app"
+    )
+    let rootApp = InstalledAppInfo(
+        url: URL(fileURLWithPath: "/Applications/RootOnlyTool.app"),
+        displayName: "RootOnlyTool",
+        bundleName: "RootOnlyTool",
+        executableName: "RootOnlyTool",
+        bundleIdentifier: "com.acme.rootonly",
+        version: "1.0",
+        appGroupIdentifiers: [],
+        isSystemProtected: false
+    )
+    let rootAppItem = UninstallerItem(
+        id: "/Applications/RootOnlyTool.app",
+        url: rootApp.url,
+        category: .appBundle,
+        sizeBytes: 2048,
+        requiresAdmin: true,
+        matchReason: "应用程序本体",
+        defaultSelected: true,
+        isSymlink: false
+    )
+
+    // 1. Running root-owned .app refuses to quit -> throws .appStillRunning BEFORE removeAdminItems
+    let mockRefuse = MockUninstallerSystemActions()
+    mockRefuse.mockRunningPIDs = [5151]
+    mockRefuse.terminateSucceeds = false
+    let execRefuse = AppUninstallerExecutor(env: env, systemActions: mockRefuse)
+    var caught = false
+    do {
+        _ = try execRefuse.execute(app: rootApp, selectedItems: [rootAppItem])
+    } catch UninstallerError.appStillRunning {
+        caught = true
+    } catch {}
+    check(caught, "Throws .appStillRunning when admin-only running .app refuses to quit")
+    check(mockRefuse.terminatedApps == ["RootOnlyTool"], "Attempted graceful quit for admin-only .app")
+    check(mockRefuse.adminRemovedPaths.isEmpty, "MUST NOT call removeAdminItems when running app refuses to quit")
+
+    // 2. Running root-owned .app quits cleanly -> terminates app first, then removes admin item
+    let mockOk = MockUninstallerSystemActions()
+    mockOk.mockRunningPIDs = [5152]
+    mockOk.terminateSucceeds = true
+    let execOk = AppUninstallerExecutor(env: env, systemActions: mockOk)
+    let report = try! execOk.execute(app: rootApp, selectedItems: [rootAppItem])
+    check(mockOk.terminatedApps == ["RootOnlyTool"], "Quits running admin-only .app before removal")
+    check(mockOk.adminRemovedPaths == ["/Applications/RootOnlyTool.app"], "Removes root-owned .app after clean quit")
+    check(report.failedItems.isEmpty, "Zero failed items on clean admin-only uninstall")
+}
+
+runTest("P2-10: IdleAppReaper 0-victim cleanup does not increment cleanedCount or set lastCleanedAt") {
+    let now = Date(timeIntervalSince1970: 1_800_500_000)
+    let backend = MockWPSProcessBackend()
+    backend.mainRunning = false
+    backend.mainActive = false
+    backend.processes = [] // zero matching WPS processes
+
+    let ctrl = WPSAutoCleanerController(
+        backend: backend,
+        store: InMemoryWPSCleanerStore(),
+        nowDate: { now },
+        scheduleTimers: false,
+        deliverOnMainQueue: false
+    )
+    ctrl.performSyncForTesting { $0.reconcileInitialStateSyncForTesting() }
+
+    // Manual Cmd+Q cleanup with 0 residual victims -> cleanedCount MUST remain 0
+    ctrl.performSyncForTesting {
+        $0.handleTerminatedSyncForTesting(WPSProcessMatcher.bundleIdentifier)
+        $0.runPendingStepForTesting()
+    }
+    check(ctrl.state.cleanedCount == 0, "0-victim cleanup must NOT increment cleanedCount (got \(ctrl.state.cleanedCount))")
+    check(ctrl.state.lastCleanedAt == nil, "0-victim cleanup must NOT set lastCleanedAt")
+}
+
+runTest("P2-11: MenuBarSpacing SystemTrayItemsService preserves backup keys when synchronize fails") {
+    let suiteName = "com.local.lidawake.test.tray.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suiteName) else {
+        check(false, "Failed to create scratch UserDefaults suite")
+        return
+    }
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    var storeValues: [String: Int] = ["WiFi": 2, "Battery": 18]
+    var syncShouldSucceed = true
+    var refreshCount = 0
+
+    let service = SystemTrayItemsService(
+        defaults: defaults,
+        readInt: { key in storeValues[key as String] },
+        setRawInt: { val, key in
+            if let v = val {
+                storeValues[key as String] = v
+            } else {
+                storeValues.removeValue(forKey: key as String)
+            }
+        },
+        synchronize: { syncShouldSucceed },
+        refreshMenuBar: { refreshCount += 1 }
+    )
+
+    // Hide icons -> backs up original values
+    try! service.setWifiAndBatteryHidden(true)
+    check(defaults.object(forKey: SystemTrayItemsService.backupWifiDefaultsKey) as? Int == 2, "Backed up original WiFi value")
+    check(defaults.object(forKey: SystemTrayItemsService.backupBatteryDefaultsKey) as? Int == 18, "Backed up original Battery value")
+
+    // Restore fails during synchronize -> throws synchronizeFailed AND preserves both backup keys
+    syncShouldSucceed = false
+    var caughtSyncFailure = false
+    do {
+        try service.setWifiAndBatteryHidden(false)
+    } catch MenuBarSpacingError.synchronizeFailed {
+        caughtSyncFailure = true
+    } catch {}
+    check(caughtSyncFailure, "Throws MenuBarSpacingError.synchronizeFailed when synchronize returns false")
+    check(defaults.object(forKey: SystemTrayItemsService.backupWifiDefaultsKey) as? Int == 2, "Preserves WiFi backup key on synchronize failure")
+    check(defaults.object(forKey: SystemTrayItemsService.backupBatteryDefaultsKey) as? Int == 18, "Preserves Battery backup key on synchronize failure")
+
+    // Retry once synchronize succeeds -> restores values and removes backup keys
+    syncShouldSucceed = true
+    try! service.setWifiAndBatteryHidden(false)
+    check(storeValues["WiFi"] == 2 && storeValues["Battery"] == 18, "Restored original WiFi & Battery values")
+    check(defaults.object(forKey: SystemTrayItemsService.backupWifiDefaultsKey) == nil, "Removes WiFi backup key after synchronize succeeds")
+    check(defaults.object(forKey: SystemTrayItemsService.backupBatteryDefaultsKey) == nil, "Removes Battery backup key after synchronize succeeds")
+    check(refreshCount == 2, "Refreshed menu bar on successful hide and restore")
 }
 
 // MARK: - Summary

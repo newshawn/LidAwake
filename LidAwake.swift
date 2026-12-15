@@ -107,6 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var localInputMonitorActive = false
     private var lastMonitoredVirtualSpec: VirtualDisplaySpec?
     private var backgroundTimer: DispatchSourceTimer?
+    private var backgroundTimerIntervalSeconds: TimeInterval = 0
     private var caffeineGuardTimer: DispatchSourceTimer?
     private var remotePollTimer: DispatchSourceTimer?
     private var signalSources: [DispatchSourceSignal] = []
@@ -201,7 +202,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var latestState: SessionUIState?
     private var lastLaunchAtLoginState: Bool?
     private var lastStatusVisualKey: String?
+    private var lastStatusTooltip: String?
     private var lastPowerSubmenuKey: String?
+    private var isMenuCurrentlyOpen = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupInvisibleMainMenuIfNeeded()
@@ -243,8 +246,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 }
             )
+            ctrl.onScheduleDelayedDisplaySleepConfirm = { [weak self] delay in
+                self?.engineQueue.asyncAfter(deadline: .now() + delay) {
+                    self?.controller?.confirmPostDisconnectDisplaySleepIfNeeded()
+                }
+            }
             ctrl.onStateChanged = { [weak self] state in
                 guard let self else { return }
+                self.updateBackgroundTimerOnEngineQueue(state: state)
                 self.updateCaffeineGuardTimerOnEngineQueue(active: state.mode == .caffeine && !state.protectionLocked)
                 self.updateRemotePollTimerOnEngineQueue(active: state.shouldPollRemoteControlFast)
                 self.updateDisplayReconfigObserverOnEngineQueue(active: state.shouldObserveDisplayReconfiguration)
@@ -272,16 +281,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             monitor.start()
             self.eventMonitor = monitor
 
-            let timer = DispatchSource.makeTimerSource(queue: self.engineQueue)
-            timer.schedule(deadline: .now() + 10.0, repeating: 10.0, leeway: .seconds(1))
-            timer.setEventHandler { [weak ctrl] in
-                ctrl?.tick()
-            }
-            timer.resume()
-            self.backgroundTimer = timer
-
             let initial = ctrl.currentUIState()
             self.lastEmittedEngineState = initial
+            self.updateBackgroundTimerOnEngineQueue(state: initial)
             self.updateCaffeineGuardTimerOnEngineQueue(active: initial.mode == .caffeine && !initial.protectionLocked)
             self.updateRemotePollTimerOnEngineQueue(active: initial.shouldPollRemoteControlFast)
             self.updateDisplayReconfigObserverOnEngineQueue(active: initial.shouldObserveDisplayReconfiguration)
@@ -319,11 +321,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DistributedNotificationCenter.default().removeObserver(observer)
         }
         distributedObservers.removeAll()
-        // Restore any suppressed built-in display and tear down virtual display before exiting.
+        // Restore any suppressed built-in display and tear down virtual display IMMEDIATELY before engineQueue
+        // (LiveCGVirtualDisplayDriver uses its own NSLock, never blocked by pmset on engineQueue).
+        _ = backend.virtualDisplayDriver.destroy()
         localInputMonitor.stop()
         engineQueue.sync {
             self.backgroundTimer?.cancel()
             self.backgroundTimer = nil
+            self.backgroundTimerIntervalSeconds = 0
             self.caffeineGuardTimer?.cancel()
             self.caffeineGuardTimer = nil
             self.remotePollTimer?.cancel()
@@ -357,13 +362,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Runs strictly on engineQueue. Only schedules the 1s guard timer while in active caffeine mode
-    /// so Normal mode incurs zero 1s idle wakeups.
+    /// Runs strictly on engineQueue. Uses a relaxed 30s cadence in idle Normal mode
+    /// and a 10s cadence while caffeine, pending restores, protection lock, or remote virtual display is active.
+    private func updateBackgroundTimerOnEngineQueue(state: SessionUIState) {
+        let isIdleNormal = (state.mode == .normal
+            && !state.sleepDisabledPendingClear
+            && !state.virtualDisplayStatus.isActive
+            && !state.shouldPollRemoteControlFast
+            && !state.protectionLocked)
+        let desiredInterval: TimeInterval = isIdleNormal ? 30.0 : 10.0
+        if backgroundTimer != nil && backgroundTimerIntervalSeconds == desiredInterval {
+            return
+        }
+        backgroundTimerIntervalSeconds = desiredInterval
+        let leeway: DispatchTimeInterval = isIdleNormal ? .seconds(2) : .seconds(1)
+        if let existing = backgroundTimer {
+            existing.schedule(deadline: .now() + desiredInterval, repeating: desiredInterval, leeway: leeway)
+        } else {
+            let timer = DispatchSource.makeTimerSource(queue: engineQueue)
+            timer.schedule(deadline: .now() + desiredInterval, repeating: desiredInterval, leeway: leeway)
+            timer.setEventHandler { [weak self] in
+                self?.controller?.tick()
+            }
+            timer.resume()
+            backgroundTimer = timer
+        }
+    }
+
+    /// Runs strictly on engineQueue. Only schedules the 5s guard timer while in active caffeine mode
+    /// so Normal mode incurs zero guard wakeups.
     private func updateCaffeineGuardTimerOnEngineQueue(active: Bool) {
         if active {
             guard caffeineGuardTimer == nil else { return }
             let guardTimer = DispatchSource.makeTimerSource(queue: engineQueue)
-            guardTimer.schedule(deadline: .now() + 1.0, repeating: 1.0, leeway: .milliseconds(100))
+            guardTimer.schedule(deadline: .now() + 5.0, repeating: 5.0, leeway: .seconds(1))
             guardTimer.setEventHandler { [weak self] in
                 guard let self, let ctrl = self.controller,
                       ctrl.ledger.mode == .caffeine,
@@ -382,13 +414,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Runs strictly on engineQueue. Schedules 2s remote-session polling ONLY while actively remote-controlled,
+    /// Runs strictly on engineQueue. Schedules 4s remote-session polling ONLY while actively remote-controlled,
     /// locally overridden during an active remote session, or waiting in closed-lid caffeine mode.
     private func updateRemotePollTimerOnEngineQueue(active: Bool) {
         if active {
             guard remotePollTimer == nil else { return }
             let timer = DispatchSource.makeTimerSource(queue: engineQueue)
-            timer.schedule(deadline: .now() + 2.0, repeating: 2.0, leeway: .milliseconds(200))
+            timer.schedule(deadline: .now() + 4.0, repeating: 4.0, leeway: .milliseconds(500))
             timer.setEventHandler { [weak self] in
                 self?.controller?.pollRemoteControlSession()
             }
@@ -408,8 +440,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 localInputMonitorActive = true
                 lastMonitoredVirtualSpec = spec
                 localInputMonitor.start { [weak self] in
-                    self?.engineQueue.async {
-                        self?.controller?.handleLocalHardwareInputDetected()
+                    self?.engineQueue.async { [weak self] in
+                        guard let self, let ctrl = self.controller else { return }
+                        ctrl.handleLocalHardwareInputDetected()
+                        if ctrl.currentUIState().shouldMonitorLocalInputForRemoteTakeover {
+                            self.localInputMonitor.rearmArmingWindow()
+                        }
                     }
                 }
             } else if spec != lastMonitoredVirtualSpec {
@@ -931,9 +967,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === self.menu else { return }
+        isMenuCurrentlyOpen = true
         let launchAtLogin = LaunchAgentManager.isEnabled()
-        if lastLaunchAtLoginState != launchAtLogin {
-            lastLaunchAtLoginState = launchAtLogin
+        lastLaunchAtLoginState = launchAtLogin
+        if let state = latestState {
+            updateMenuItems(state, launchAtLogin: launchAtLogin)
+        } else {
             launchAtLoginItem.state = launchAtLogin ? .on : .off
         }
         inputSourceGuardController.refresh()
@@ -950,20 +989,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuDidClose(_ menu: NSMenu) {
         guard menu === self.menu else { return }
+        isMenuCurrentlyOpen = false
         powerMonitorController.setMenuOpen(false)
     }
 
     // MARK: - UI State Binding
 
     private func applyUIState(_ state: SessionUIState) {
-        let launchAtLogin = LaunchAgentManager.isEnabled()
+        let launchAtLogin = isMenuCurrentlyOpen
+            ? LaunchAgentManager.isEnabled()
+            : (lastLaunchAtLoginState ?? LaunchAgentManager.isEnabled())
         if latestState == state && lastLaunchAtLoginState == launchAtLogin {
             return
         }
         latestState = state
         lastLaunchAtLoginState = launchAtLogin
         updateStatusButton(state)
-        updateMenuItems(state, launchAtLogin: launchAtLogin)
+        if isMenuCurrentlyOpen {
+            updateMenuItems(state, launchAtLogin: launchAtLogin)
+        }
     }
 
     private func updateStatusButton(_ state: SessionUIState) {
@@ -1029,48 +1073,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let powerVisualKey = powerMonitorState.barVisualCacheKey
-        let visualKey = "\(symbolName)|\(pointSize)|\(effectiveTooltip)|\(powerVisualKey)"
-        if lastStatusVisualKey == visualKey {
-            return
-        }
-        lastStatusVisualKey = visualKey
+        let visualKey = "\(symbolName)|\(pointSize)|\(showPowerInBar)|\(powerVisualKey)"
+        if lastStatusVisualKey != visualKey {
+            lastStatusVisualKey = visualKey
 
-        if showPowerInBar {
-            let lines = PowerStatusBarRenderer.twoLineTexts(for: powerMonitorState)
-            let composite = PowerStatusBarRenderer.renderCompositeImage(
-                symbolName: symbolName,
-                symbolPointSize: pointSize,
-                topLine: lines.top,
-                bottomLine: lines.bottom
-            )
-            button.image = composite
-            button.title = ""
-        } else {
-            let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
-            if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: effectiveTooltip)?
-                .withSymbolConfiguration(config) {
-                img.isTemplate = true
-                button.image = img
+            if showPowerInBar {
+                let lines = PowerStatusBarRenderer.twoLineTexts(for: powerMonitorState)
+                let composite = PowerStatusBarRenderer.renderCompositeImage(
+                    symbolName: symbolName,
+                    symbolPointSize: pointSize,
+                    topLine: lines.top,
+                    bottomLine: lines.bottom
+                )
+                button.image = composite
                 button.title = ""
             } else {
-                if keyboardCleaningState.isActive {
-                    button.title = "⌨"
-                } else if state.mode == .caffeine {
-                    button.title = "☕"
-                } else if state.externalSleepDisabledDetected {
-                    button.title = "!"
+                let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
+                if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: effectiveTooltip)?
+                    .withSymbolConfiguration(config) {
+                    img.isTemplate = true
+                    button.image = img
+                    button.title = ""
                 } else {
-                    button.title = "🌙"
+                    if keyboardCleaningState.isActive {
+                        button.title = "⌨"
+                    } else if state.mode == .caffeine {
+                        button.title = "☕"
+                    } else if state.externalSleepDisabledDetected {
+                        button.title = "!"
+                    } else {
+                        button.title = "🌙"
+                    }
                 }
             }
+            button.alphaValue = 1.0
         }
-        button.alphaValue = 1.0
-        button.toolTip = effectiveTooltip
+
+        if lastStatusTooltip != effectiveTooltip {
+            lastStatusTooltip = effectiveTooltip
+            button.toolTip = effectiveTooltip
+        }
     }
 
     private func updateMenuItems(_ state: SessionUIState, launchAtLogin: Bool) {
         if let banner = state.bannerText, !banner.isEmpty {
-            bannerItem.title = "⚠️ \(banner)"
+            let dismissHint = state.protectionLocked ? "" : "（点击关闭）"
+            bannerItem.title = "⚠️ \(banner)\(dismissHint)"
             bannerItem.isHidden = false
             bannerItem.isEnabled = !state.protectionLocked
         } else {
@@ -1144,7 +1192,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for (rate, item) in virtualDisplayRefreshRateItems {
             item.state = (rate == state.preferences.virtualDisplayRefreshRate) ? .on : .off
         }
-        virtualDisplayStatusItem.title = state.virtualDisplayStatus.menuStatusText
+        virtualDisplayStatusItem.title = state.virtualDisplayStatus.menuStatusText(
+            openLidTakeoverActive: state.shouldMonitorLocalInputForRemoteTakeover,
+            keyboardTakeoverRequiresAccessibility: LiveLocalHardwareInputMonitor.keyboardTakeoverRequiresAccessibility
+        )
 
         lowPowerModeItem.state = state.snapshot.activeLowPowerMode ? .on : .off
         if state.snapshot.activeLowPowerMode {
@@ -1515,10 +1566,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         workspaceObservers.append(
             nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.powerMonitorController.setSystemAsleep(true)
-                self?.localInputMonitor.stop()
-                self?.engineQueue.sync {
-                    self?.controller?.handleSystemWillSleep()
+                guard let self else { return }
+                self.powerMonitorController.setSystemAsleep(true)
+                // Restore physical display immediately without waiting for any in-flight pmset on engineQueue.
+                _ = self.backend.virtualDisplayDriver.destroy()
+                self.localInputMonitor.stop()
+                self.engineQueue.async {
+                    self.controller?.handleSystemWillSleep()
                 }
             }
         )
@@ -1919,7 +1973,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             • 输入法保护：在密码框或锁屏触发系统强制切到 ABC 且未自动切回时，离开后立即自动恢复原输入法；平时手动切 ABC 绝不干预。
             • 功耗监测：显式开启后在菜单栏以双行小字实时拆解「屏幕 + 屏幕外」功耗（或切为「剩余续航 + 整机功耗」），展开菜单展示实时 / 近 1 分钟 / 近 5 分钟均耗、电池剩余能量与续航/充电时长估算、双色 5 分钟折线图、多子轨硬件占比与 Top 3 活跃应用；关闭后零后台采样。
             • WPS 后台清理：离开前台满 15 分钟自动优雅退出 WPS 并清光 wpscloudsvr / wpsbackend 等后台云进程（默认保护未保存文档不丢稿）；手动 ⌘Q 退出 WPS 时也会自动一并清光残留后台。
-            • 远控虚拟屏：默认「远控时自动开启」——在正常模式和咖啡因模式下、无论开盖还是合盖，只要检测到 UU 远程等远控连入，自动挂载 HiDPI 虚拟屏（默认 1440×900 @ 30Hz，可切分辨率与 30/60Hz）并临时下线物理内置屏（省电且防窥）；开盖时一旦动了本地物理键鼠或触控板（自动过滤远控注入事件）或掀开盖子，立刻恢复物理屏且本轮远控不再切黑；远控自动断开（缓冲 20 秒）后恢复并熄屏。也可切换为「合盖始终开启」或「关闭」。
+            • 远控虚拟屏：默认「远控时自动开启」——在正常模式和咖啡因模式下、无论开盖还是合盖，只要检测到 UU 远程等远控连入，自动挂载 HiDPI 虚拟屏（默认 1440×900 @ 60Hz，可切分辨率与 60/30Hz）并临时下线物理内置屏（省电且防窥）；开盖时本地点击、滚轮或按键（自动过滤远控注入事件；纯按键接管需授予「辅助功能」权限）或掀开盖子，立刻恢复物理屏且本轮远控不再切黑；远控自行断开（缓冲 20 秒）后自动恢复并补发熄屏。也可切换为「合盖始终开启」或「关闭」。
 
             【安全底线】
             拔电不会中断咖啡因模式；仅在危急过热或电池 ≤ 20% 时才会自动保护休眠。

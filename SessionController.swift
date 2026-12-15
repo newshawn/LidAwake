@@ -136,7 +136,7 @@ struct LidAwakePreferences: Codable, Equatable {
     var lowBatteryWarningThreshold: Int = 25
     var clamshellVirtualDisplayMode: ClamshellVirtualDisplayMode = .autoOnRemote
     var virtualDisplayResolution: VirtualDisplayResolutionPreset = .balanced1440x900
-    var virtualDisplayRefreshRate: VirtualDisplayRefreshRate = .hz30
+    var virtualDisplayRefreshRate: VirtualDisplayRefreshRate = .hz60
 
     var clamshellVirtualDisplayEnabled: Bool {
         get { clamshellVirtualDisplayMode.isEnabled }
@@ -168,7 +168,7 @@ struct LidAwakePreferences: Codable, Equatable {
         clamshellVirtualDisplayMode: ClamshellVirtualDisplayMode = .autoOnRemote,
         clamshellVirtualDisplayEnabled: Bool? = nil,
         virtualDisplayResolution: VirtualDisplayResolutionPreset = .balanced1440x900,
-        virtualDisplayRefreshRate: VirtualDisplayRefreshRate = .hz30
+        virtualDisplayRefreshRate: VirtualDisplayRefreshRate = .hz60
     ) {
         self.autoLowPower = autoLowPower
         self.protectOnCriticalThermal = protectOnCriticalThermal
@@ -199,7 +199,7 @@ struct LidAwakePreferences: Codable, Equatable {
             clamshellVirtualDisplayMode = .autoOnRemote
         }
         virtualDisplayResolution = (try? c.decodeIfPresent(VirtualDisplayResolutionPreset.self, forKey: .virtualDisplayResolution)) ?? .balanced1440x900
-        virtualDisplayRefreshRate = (try? c.decodeIfPresent(VirtualDisplayRefreshRate.self, forKey: .virtualDisplayRefreshRate)) ?? .hz30
+        virtualDisplayRefreshRate = (try? c.decodeIfPresent(VirtualDisplayRefreshRate.self, forKey: .virtualDisplayRefreshRate)) ?? .hz60
     }
 
     func encode(to encoder: Encoder) throws {
@@ -269,8 +269,15 @@ protocol SessionBackend: AnyObject {
     func readDisplaySleepPreventers() -> [String]
     func readActiveRemoteControlClient() -> String?
     func isScreenLocked() -> Bool
+    func secondsSinceLastHIDInput() -> TimeInterval
     func nowDate() -> Date
     func monotonicUptime() -> TimeInterval
+}
+
+extension SessionBackend {
+    func secondsSinceLastHIDInput() -> TimeInterval {
+        999.0
+    }
 }
 
 final class LivePowerBackend: SessionBackend {
@@ -306,6 +313,10 @@ final class LivePowerBackend: SessionBackend {
 
     func isScreenLocked() -> Bool {
         HardwarePowerReader.isSessionScreenLocked()
+    }
+
+    func secondsSinceLastHIDInput() -> TimeInterval {
+        HardwarePowerReader.secondsSinceLastHIDInput()
     }
 
     func nowDate() -> Date {
@@ -364,9 +375,12 @@ final class SessionController {
     private var lastRemoteControlSeenUptime: TimeInterval? = nil
     private var localInputOverrideActive = false
     private var isSystemSleeping = false
+    private var cachedScreenLocked = false
+    private var pendingPostDisconnectSleepConfirm = false
 
     var onStateChanged: ((SessionUIState) -> Void)?
     var onVirtualDisplayUnexpectedlyTerminated: (() -> Void)?
+    var onScheduleDelayedDisplaySleepConfirm: ((TimeInterval) -> Void)?
 
     static let cooldownRestoreDelay: TimeInterval = 5 * 60
     static let maxHealsPerMinute = 3
@@ -385,6 +399,7 @@ final class SessionController {
         self.snapshot = backend.readSnapshot(includeCustomPmset: true)
         self.sudoers = backend.inspectSudoers()
         self.lastClamshellClosed = self.snapshot.clamshellClosed
+        self.cachedScreenLocked = backend.isScreenLocked()
 
         reconcileOnLaunch()
     }
@@ -392,6 +407,11 @@ final class SessionController {
     // MARK: - Launch Reconciliation
 
     private func reconcileOnLaunch() {
+        if let notice = ledger.conflictNotice, notice.hasPrefix("已拦截外部程序") {
+            ledger.conflictNotice = nil
+            storage.saveLedger(ledger)
+        }
+
         if let deadline = ledger.deadlineEpoch {
             let remaining = deadline - backend.nowDate().timeIntervalSince1970
             monotonicDeadline = backend.monotonicUptime() + max(0, remaining)
@@ -443,6 +463,11 @@ final class SessionController {
                 ledger.builtInSuppression = nil
                 storage.saveLedger(ledger)
             }
+        }
+
+        if shouldApplyAutoLowPowerNow && !ledger.batteryLowPower.ownedByApp && !ledger.batteryLowPower.pendingRestore {
+            refreshSnapshot(includeCustomPmset: true)
+            _ = ensureLowPowerForCurrentSource(allowInteractivePrompt: false)
         }
 
         evaluateThermalAndBatteryHazards()
@@ -647,6 +672,8 @@ final class SessionController {
             }
         }
 
+        ledger.conflictNotice = nil
+        pendingPostDisconnectSleepConfirm = false
         _ = restoreManagedLowPowerModes(allowInteractivePrompt: allowInteractivePrompt)
 
         ledger.mode = .normal
@@ -986,6 +1013,7 @@ final class SessionController {
             return .failure(err)
         }
         isSystemSleeping = true
+        pendingPostDisconnectSleepConfirm = false
         teardownVirtualDisplay(requestSleepAfterDisconnect: false)
         activeRemoteControlClient = nil
         lastRemoteControlSeenUptime = nil
@@ -1003,6 +1031,7 @@ final class SessionController {
 
     func handleSystemWillSleep() {
         isSystemSleeping = true
+        pendingPostDisconnectSleepConfirm = false
         teardownVirtualDisplay(requestSleepAfterDisconnect: false)
         activeRemoteControlClient = nil
         lastRemoteControlSeenUptime = nil
@@ -1012,10 +1041,20 @@ final class SessionController {
     }
 
     func handleScreenLockStateChanged() {
+        refreshSnapshot(includeCustomPmset: false)
+        let wasLocked = cachedScreenLocked
+        cachedScreenLocked = backend.isScreenLocked()
+
         guard !isSystemSleeping,
               !ledger.protectionLocked,
               preferences.clamshellVirtualDisplayMode == .autoOnRemote else {
             return
+        }
+        if wasLocked && !cachedScreenLocked && snapshot.clamshellClosed != .yes,
+           backend.readActiveRemoteControlClient() != nil,
+           backend.secondsSinceLastHIDInput() < 3.0 {
+            localInputOverrideActive = true
+            pendingPostDisconnectSleepConfirm = false
         }
         let prevStatus = virtualDisplayStatus
         syncVirtualDisplayIfNeeded()
@@ -1037,10 +1076,31 @@ final class SessionController {
             return
         }
         localInputOverrideActive = true
+        pendingPostDisconnectSleepConfirm = false
         let client = activeRemoteControlClient
         teardownVirtualDisplay(requestSleepAfterDisconnect: false)
         virtualDisplayStatus = .standbyLocalInputOverride(remoteClient: client)
         emitState()
+    }
+
+    func confirmPostDisconnectDisplaySleepIfNeeded() {
+        guard pendingPostDisconnectSleepConfirm else { return }
+        pendingPostDisconnectSleepConfirm = false
+        let prevClosed = lastClamshellClosed
+        refreshSnapshot(includeCustomPmset: false)
+        applyClamshellEdgeIfChanged(prevClosed: prevClosed, triggerClosedLidActions: false)
+        guard !isSystemSleeping,
+              !ledger.protectionLocked,
+              !virtualDisplayStatus.isActive,
+              !localInputOverrideActive,
+              !backend.virtualDisplayDriver.hasAnyNonBuiltInOnlineDisplay(),
+              backend.readActiveRemoteControlClient() == nil else {
+            return
+        }
+        if prevClosed == .yes && snapshot.clamshellClosed == .no {
+            return
+        }
+        _ = backend.requestDisplaySleep()
     }
 
     func updatePreferences(_ mutate: (inout LidAwakePreferences) -> Void) {
@@ -1071,6 +1131,7 @@ final class SessionController {
 
     func shutdownForTermination() {
         isSystemSleeping = false
+        pendingPostDisconnectSleepConfirm = false
         teardownVirtualDisplay(requestSleepAfterDisconnect: false)
         activeRemoteControlClient = nil
         lastRemoteControlSeenUptime = nil
@@ -1149,11 +1210,12 @@ final class SessionController {
     /// Single source of truth for lid open/close edges so `refresh()`, `pollRemoteControlSession()`,
     /// `handleScreensDidWake()`, and `handleRootDomainChanged()` never swallow lid-open takeover or closed-lid LPM/sleep.
     private func applyClamshellEdgeIfChanged(prevClosed: TriStateBool, triggerClosedLidActions: Bool) {
-        lastClamshellClosed = snapshot.clamshellClosed
-
         if prevClosed != .yes && snapshot.clamshellClosed == .yes {
             localInputOverrideActive = false
             suppressVirtualDisplayRetryUntilReset = false
+            if triggerClosedLidActions || ledger.mode != .caffeine {
+                lastClamshellClosed = .yes
+            }
             if triggerClosedLidActions && ledger.mode == .caffeine && !isSystemSleeping {
                 syncVirtualDisplayIfNeeded()
                 if !backend.virtualDisplayDriver.hasAnyNonBuiltInOnlineDisplay() {
@@ -1168,8 +1230,14 @@ final class SessionController {
                     _ = ensureLowPowerForCurrentSource(allowInteractivePrompt: false)
                 }
             }
-        } else if prevClosed == .yes && snapshot.clamshellClosed == .no {
+            return
+        }
+
+        lastClamshellClosed = snapshot.clamshellClosed
+
+        if prevClosed == .yes && snapshot.clamshellClosed == .no {
             isSystemSleeping = false
+            pendingPostDisconnectSleepConfirm = false
             suppressVirtualDisplayRetryUntilReset = false
             if preferences.clamshellVirtualDisplayMode == .autoOnRemote,
                (virtualDisplayStatus.isActive || activeRemoteControlClient != nil) {
@@ -1187,6 +1255,7 @@ final class SessionController {
     func handleRootDomainChanged() {
         let prevClosed = lastClamshellClosed
         refreshSnapshot(includeCustomPmset: false)
+        cachedScreenLocked = backend.isScreenLocked()
 
         // Immediately defend active caffeine mode if an external daemon (e.g., UURemote) resets SleepDisabled to 0
         guardCaffeineAgainstExternalReset()
@@ -1234,14 +1303,15 @@ final class SessionController {
     }
 
     func handleScreensDidWake() {
-        // Screen woke -> system is no longer sleeping; refresh clamshell state via unified edge handler.
+        // Screen woke -> system is no longer sleeping; refresh clamshell & lock-screen state via unified edge handler.
         isSystemSleeping = false
         let prevClosed = lastClamshellClosed
         refreshSnapshot(includeCustomPmset: false)
+        cachedScreenLocked = backend.isScreenLocked()
         applyClamshellEdgeIfChanged(prevClosed: prevClosed, triggerClosedLidActions: false)
 
         // Immediate auto-mount hook in BOTH Normal and Caffeine modes: if a sleeping screen was woken by an incoming
-        // remote session (e.g., UU Remote), mount the 30Hz virtual display and shut off the physical built-in panel right away.
+        // remote session (e.g., UU Remote), mount the virtual display and shut off the physical built-in panel right away.
         if !ledger.protectionLocked,
            preferences.clamshellVirtualDisplayMode == .autoOnRemote {
             syncVirtualDisplayIfNeeded()
@@ -1280,6 +1350,7 @@ final class SessionController {
         isSystemSleeping = false
         let prevClosed = lastClamshellClosed
         refreshSnapshot(includeCustomPmset: true)
+        cachedScreenLocked = backend.isScreenLocked()
         applyClamshellEdgeIfChanged(prevClosed: prevClosed, triggerClosedLidActions: false)
         if ledger.pendingCooldownLowPowerRestore && snapshot.thermalPressure <= .fair {
             if ledger.cooldownStartedEpoch == nil {
@@ -1340,6 +1411,11 @@ final class SessionController {
             _ = restoreManagedLowPowerModes(allowInteractivePrompt: false)
         } else if !ledger.pendingCooldownLowPowerRestore && hasManagedOrPendingACLowPower {
             _ = restoreManagedLowPowerModes(allowInteractivePrompt: false, includeBattery: false)
+        }
+
+        if !isSystemSleeping && shouldApplyAutoLowPowerNow && !ledger.batteryLowPower.ownedByApp && !ledger.batteryLowPower.pendingRestore {
+            refreshSnapshot(includeCustomPmset: true)
+            _ = ensureLowPowerForCurrentSource(allowInteractivePrompt: false)
         }
 
         if let pendingSuppression = ledger.builtInSuppression,
@@ -1516,6 +1592,7 @@ final class SessionController {
     }
 
     private func triggerEmergencyProtection(reason: String, preserveLowPowerForCooldown: Bool) {
+        pendingPostDisconnectSleepConfirm = false
         ledger.protectionLocked = true
         ledger.protectionReason = reason
         ledger.mode = .normal
@@ -1828,9 +1905,9 @@ final class SessionController {
         let banner = ledger.protectionReason
             ?? thermalWarningBanner
             ?? lowBatteryWarningBanner
-            ?? ledger.conflictNotice
             ?? (sleepDisabledPendingClear ? "合盖禁睡尚未清除（待恢复正常休眠；点「正常模式」可立即重试）" : nil)
             ?? (externalSleepDisabled ? "检测到外部程序开启了合盖不休眠（未受保护；点「咖啡因模式」可接管，或点「正常模式」关闭）" : nil)
+            ?? ledger.conflictNotice
 
         let isAlert = ledger.protectionLocked
             || sleepDisabledPendingClear
@@ -1884,8 +1961,9 @@ final class SessionController {
             wasFailed = false
         }
 
+        let wasManagedActive = wasActive || virtualDisplayStatus.isActive
         let restored = driver.destroy()
-        if wasActive && restored {
+        if wasManagedActive && restored && !driver.isBuiltInDisplaySuppressed {
             if ledger.builtInSuppression != nil {
                 ledger.builtInSuppression = nil
                 storage.saveLedger(ledger)
@@ -1898,6 +1976,8 @@ final class SessionController {
            !ledger.protectionLocked,
            !driver.hasOtherNonBuiltInOnlineDisplay(excluding: previousVirtualID) {
             _ = backend.requestDisplaySleep()
+            pendingPostDisconnectSleepConfirm = true
+            onScheduleDelayedDisplaySleepConfirm?(0.45)
         }
     }
 
@@ -1972,6 +2052,7 @@ final class SessionController {
             if let remoteClient = backend.readActiveRemoteControlClient() {
                 activeRemoteControlClient = remoteClient
                 lastRemoteControlSeenUptime = now
+                pendingPostDisconnectSleepConfirm = false
 
                 if localInputOverrideActive && snapshot.clamshellClosed != .yes {
                     teardownVirtualDisplay(requestSleepAfterDisconnect: false)
@@ -1983,7 +2064,7 @@ final class SessionController {
                 }
                 // On an open-lid Lock Screen, macOS blocks user-space global input monitoring, so do NOT suppress
                 // the built-in display while open & locked (otherwise a user walking up cannot take over locally).
-                if snapshot.clamshellClosed != .yes && backend.isScreenLocked() {
+                if snapshot.clamshellClosed != .yes && cachedScreenLocked {
                     teardownVirtualDisplay(requestSleepAfterDisconnect: false)
                     virtualDisplayStatus = .standbyScreenLocked
                     return
@@ -2021,6 +2102,7 @@ final class SessionController {
             }
         }
 
+        pendingPostDisconnectSleepConfirm = false
         let spec = preferences.virtualDisplaySpec
         let res = driver.createOrUpdate(
             spec: spec,
