@@ -3484,6 +3484,355 @@ runTest("BatteryRuntimeEstimator Wh math, signed mA, window priority, AC chargin
     check(hDis == hChg && hChg == hFull && hFull == hNil, "Fixed 24pt runtime strip keeps card height invariant across all battery states (\(hDis))")
 }
 
+// MARK: - AppUninstaller Tests
+
+final class MockUninstallerSystemActions: UninstallerSystemActions {
+    var mockRunningPIDs: [pid_t] = []
+    var terminateSucceeds: Bool = true
+    var terminatedApps: [String] = []
+    var bootedOutAgents: [String] = []
+    var trashedURLs: [URL] = []
+    var adminRemovedPaths: [String] = []
+    var adminLaunchdPlists: [String] = []
+    var failTrashForPaths: Set<String> = []
+    var adminError: Error?
+
+    func runningPIDs(for app: InstalledAppInfo) -> [pid_t] {
+        mockRunningPIDs
+    }
+
+    func terminateRunningApp(_ app: InstalledAppInfo, timeout: TimeInterval) -> Bool {
+        terminatedApps.append(app.displayName)
+        if terminateSucceeds {
+            mockRunningPIDs = []
+            return true
+        }
+        return false
+    }
+
+    func bootoutUserLaunchAgent(plistPath: String) -> Bool {
+        bootedOutAgents.append(plistPath)
+        return true
+    }
+
+    func trashItem(at url: URL) throws {
+        if failTrashForPaths.contains(url.path) {
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError, userInfo: [NSLocalizedDescriptionKey: "Permission denied"])
+        }
+        trashedURLs.append(url)
+    }
+
+    func removeAdminItems(paths: [String], launchdPlists: [String]) throws -> AdminRemovalResult {
+        if let err = adminError { throw err }
+        adminRemovedPaths.append(contentsOf: paths)
+        adminLaunchdPlists.append(contentsOf: launchdPlists)
+        return AdminRemovalResult(removedPaths: paths, failedItems: [])
+    }
+}
+
+runTest("AppUninstaller: matcher precision, short-name guard, sibling apps, Group Containers & admin path safety") {
+    let fakeApp = InstalledAppInfo(
+        url: URL(fileURLWithPath: "/Applications/Arc.app"),
+        displayName: "Arc",
+        bundleName: "Arc",
+        executableName: "Arc",
+        bundleIdentifier: "company.thebrowser.Browser",
+        version: "1.42.0",
+        appGroupIdentifiers: ["group.company.thebrowser.shared"],
+        isSystemProtected: false
+    )
+    let profile = AppRemnantMatcher.buildProfile(for: fakeApp)
+
+    // Short name "Arc" (< 4 chars) must NOT match arbitrary "Arc" or "Archive" folders
+    check(profile.exactNamesLower.isEmpty, "Short 3-char app name 'Arc' must be excluded from exactNamesLower")
+    check(AppRemnantMatcher.matchReason(entryName: "Arc", profile: profile) == nil, "Short name 'Arc' must not match by name")
+    check(AppRemnantMatcher.matchReason(entryName: "Archive", profile: profile) == nil, "Unrelated 'Archive' must not match")
+
+    // Bundle ID & App Group & TeamID Group Container must match
+    check(AppRemnantMatcher.matchReason(entryName: "company.thebrowser.Browser.plist", profile: profile) == "Bundle ID 匹配", "Bundle ID plist matches")
+    check(AppRemnantMatcher.matchReason(entryName: "company.thebrowser.Browser.A1B2C3D4.plist", profile: profile) == "Bundle ID 匹配", "ByHost Bundle ID plist matches")
+    check(AppRemnantMatcher.matchReason(entryName: "group.company.thebrowser.shared", profile: profile, isGroupContainer: true) == "App Group 匹配", "Explicit App Group matches")
+    check(AppRemnantMatcher.matchReason(entryName: "5U8LBRXG2A.company.thebrowser.Browser", profile: profile, isGroupContainer: true) == "Group Container 匹配", "TeamID-prefixed Group Container matches")
+    check(AppRemnantMatcher.matchReason(entryName: "company.thebrowser", profile: profile) == nil, "Parent vendor prefix alone must NOT match")
+
+    // Sibling app protection: com.google.Chrome must NOT match com.google.Chrome.canary when Canary is installed
+    let chrome = InstalledAppInfo(
+        url: URL(fileURLWithPath: "/Applications/Google Chrome.app"),
+        displayName: "Google Chrome",
+        bundleName: "Google Chrome",
+        executableName: "Google Chrome",
+        bundleIdentifier: "com.google.Chrome",
+        version: "130.0",
+        appGroupIdentifiers: ["group.com.google.shared"],
+        isSystemProtected: false
+    )
+    let chromeCanary = InstalledAppInfo(
+        url: URL(fileURLWithPath: "/Applications/Google Chrome Canary.app"),
+        displayName: "Google Chrome Canary",
+        bundleName: "Google Chrome Canary",
+        executableName: "Google Chrome Canary",
+        bundleIdentifier: "com.google.Chrome.canary",
+        version: "132.0",
+        appGroupIdentifiers: ["group.com.google.shared"],
+        isSystemProtected: false
+    )
+    let chromeProfile = AppRemnantMatcher.buildProfile(for: chrome, otherInstalledApps: [chrome, chromeCanary])
+    check(AppRemnantMatcher.match(entryName: "com.google.Chrome.canary.plist", profile: chromeProfile) == nil, "Sibling app com.google.Chrome.canary must NOT match Chrome")
+    check(AppRemnantMatcher.match(entryName: "com.google.Chrome.helper.plist", profile: chromeProfile) != nil, "Chrome's own helper still matches")
+    let sharedGroupOutcome = AppRemnantMatcher.match(entryName: "group.com.google.shared", profile: chromeProfile, isGroupContainer: true)
+    check(sharedGroupOutcome != nil && sharedGroupOutcome!.isPotentiallyShared, "Shared App Group between two installed apps is flagged isPotentiallyShared=true")
+
+    // Two-segment bundle ID (e.g. com.google) must NEVER prefix-match other vendor apps
+    let twoSegApp = InstalledAppInfo(
+        url: URL(fileURLWithPath: "/Applications/GoogleHub.app"),
+        displayName: "GoogleHub",
+        bundleName: "GoogleHub",
+        executableName: "GoogleHub",
+        bundleIdentifier: "com.google",
+        version: "1.0",
+        appGroupIdentifiers: [],
+        isSystemProtected: false
+    )
+    let twoSegProfile = AppRemnantMatcher.buildProfile(for: twoSegApp)
+    check(!twoSegProfile.bundleIDAllowsPrefixMatch, "2-segment bundleID must disable prefix match")
+    check(AppRemnantMatcher.matchReason(entryName: "com.google.Chrome.plist", profile: twoSegProfile) == nil, "2-segment com.google must NOT match com.google.Chrome")
+    check(AppRemnantMatcher.matchReason(entryName: "com.google.plist", profile: twoSegProfile) == "Bundle ID 匹配", "2-segment exact plist still matches")
+
+    // Generic & macOS system subfolder name guard (e.g., "Code", "ByHost")
+    let byHostApp = InstalledAppInfo(
+        url: URL(fileURLWithPath: "/Applications/ByHost.app"),
+        displayName: "ByHost",
+        bundleName: "ByHost",
+        executableName: "ByHost",
+        bundleIdentifier: "com.example.byhost",
+        version: "1.0",
+        appGroupIdentifiers: [],
+        isSystemProtected: false
+    )
+    let byHostProfile = AppRemnantMatcher.buildProfile(for: byHostApp)
+    check(AppRemnantMatcher.matchReason(entryName: "ByHost", profile: byHostProfile) == nil, "System subfolder name 'ByHost' must not match by name alone")
+    check(AppRemnantMatcher.isProtectedPath(URL(fileURLWithPath: "/Users/test/Library/Preferences/ByHost"), env: UninstallerEnvironment(homeDirectory: URL(fileURLWithPath: "/Users/test"), systemLibraryDirectory: URL(fileURLWithPath: "/Library"), applicationDirectories: [], selfBundleIdentifier: "com.local.lidawake", selfBundlePath: "/Applications/LidAwake.app")), "Preferences/ByHost is strictly protected")
+    check(AppRemnantMatcher.isProtectedPath(URL(fileURLWithPath: "/system/Applications/Safari.app"), env: .live()), "Case-insensitive /system path is strictly protected")
+
+    // Admin path & launchdPlist safety validation
+    check(AppRemnantMatcher.isSafeAdminRemovalPath("/Library/LaunchDaemons/com.foo.bar.plist"), "Valid LaunchDaemon path accepted")
+    check(AppRemnantMatcher.isSafeAdminRemovalPath("/Applications/TestApp.app"), "Valid /Applications path accepted")
+    check(!AppRemnantMatcher.isSafeAdminRemovalPath("/Library/LaunchDaemons"), "Top-level LaunchDaemons dir rejected")
+    check(!AppRemnantMatcher.isSafeAdminRemovalPath("/Library/LaunchDaemons/"), "Top-level LaunchDaemons dir with slash rejected")
+    check(!AppRemnantMatcher.isSafeAdminRemovalPath("/System/Library/LaunchDaemons/com.apple.foo.plist"), "/System path rejected")
+    check(!AppRemnantMatcher.isSafeAdminRemovalPath("/Library/Caches/../Keychains/login.keychain"), "Traversal path rejected")
+    check(!AppRemnantMatcher.isSafeAdminRemovalPath("/Users/test/Documents"), "User Documents rejected for admin removal")
+    check(AppRemnantMatcher.isSafeAdminLaunchdPlistPath("/Library/LaunchAgents/com.foo.bar.plist"), "Valid LaunchAgent plist accepted")
+    check(!AppRemnantMatcher.isSafeAdminLaunchdPlistPath("/Library/Caches/com.foo.bar.plist"), "Non-LaunchAgent plist rejected by launchdPlist validator")
+    check(!AppRemnantMatcher.isSafeAdminLaunchdPlistPath("/Library/LaunchDaemons/evil;rm -rf /"), "Non-.plist path rejected by launchdPlist validator")
+}
+
+runTest("AppUninstaller: review fixes - no silent escalation, admin-first cancel atomicity, com.apple block & symlink rejection") {
+    let fm = FileManager.default
+    let tmpRoot = fm.temporaryDirectory.appendingPathComponent("LidAwakeUninstallerReviewFix-\(UUID().uuidString)", isDirectory: true)
+    defer { try? fm.removeItem(at: tmpRoot) }
+
+    let fakeHome = tmpRoot.appendingPathComponent("Home", isDirectory: true)
+    let fakeApps = tmpRoot.appendingPathComponent("Applications", isDirectory: true)
+    let fakeSysLib = tmpRoot.appendingPathComponent("SysLibrary", isDirectory: true)
+    try! fm.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+    try! fm.createDirectory(at: fakeApps, withIntermediateDirectories: true)
+    try! fm.createDirectory(at: fakeSysLib, withIntermediateDirectories: true)
+
+    // 1. Forged com.apple.Safari app on Desktop must be marked isSystemProtected=true
+    let forgedSafari = tmpRoot.appendingPathComponent("ForgedSafari.app", isDirectory: true)
+    try! fm.createDirectory(at: forgedSafari.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+    let forgedPlist = try! PropertyListSerialization.data(
+        fromPropertyList: ["CFBundleIdentifier": "com.apple.Safari", "CFBundleName": "Safari"],
+        format: .xml, options: 0
+    )
+    try! forgedPlist.write(to: forgedSafari.appendingPathComponent("Contents/Info.plist"))
+    let env = UninstallerEnvironment(
+        homeDirectory: fakeHome,
+        systemLibraryDirectory: fakeSysLib,
+        applicationDirectories: [fakeApps],
+        selfBundleIdentifier: "com.local.lidawake",
+        selfBundlePath: "/Applications/LidAwake.app"
+    )
+    let scanner = AppUninstallerScanner(env: env)
+    let inspectedForged = scanner.inspectApp(at: forgedSafari)
+    check(inspectedForged != nil && inspectedForged!.isSystemProtected, "Forged com.apple.* app outside /System must still be system-protected")
+
+    // 2. Symlink .app in /Applications must be skipped by listInstalledApps and rejected by execute
+    let realApp = fakeApps.appendingPathComponent("RealTool.app", isDirectory: true)
+    try! fm.createDirectory(at: realApp.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+    let realPlist = try! PropertyListSerialization.data(
+        fromPropertyList: ["CFBundleIdentifier": "com.acme.realtool", "CFBundleName": "RealTool"],
+        format: .xml, options: 0
+    )
+    try! realPlist.write(to: realApp.appendingPathComponent("Contents/Info.plist"))
+    let symlinkApp = fakeApps.appendingPathComponent("AliasTool.app", isDirectory: false)
+    try! fm.createSymbolicLink(at: symlinkApp, withDestinationURL: realApp)
+    let listed = scanner.listInstalledApps()
+    check(listed.count == 1 && listed[0].url.lastPathComponent == "RealTool.app", "listInstalledApps skips symlink .app bundles")
+    check(scanner.isSymlinkBundle(at: symlinkApp), "isSymlinkBundle detects symlinked .app")
+
+    // 3. Failed trashItem MUST NOT silently escalate to admin rm -rf
+    let mockActions = MockUninstallerSystemActions()
+    let appItem = UninstallerItem(
+        id: "/Applications/RealTool.app",
+        url: URL(fileURLWithPath: "/Applications/RealTool.app"),
+        category: .appBundle,
+        sizeBytes: 1024,
+        requiresAdmin: false,
+        matchReason: "应用本体",
+        defaultSelected: true,
+        isSymlink: false
+    )
+    mockActions.failTrashForPaths = ["/Applications/RealTool.app"]
+    let executor = AppUninstallerExecutor(env: env, systemActions: mockActions)
+    let realInfo = scanner.inspectApp(at: realApp)!
+    let failReport = try! executor.execute(app: realInfo, selectedItems: [appItem])
+    check(mockActions.adminRemovedPaths.isEmpty, "Failed trashItem must NEVER silently escalate to admin rm -rf")
+    check(failReport.failedItems.count == 1 && failReport.failedItems[0].path == "/Applications/RealTool.app", "Failed trashItem is reported in failedItems")
+
+    // 4. Admin-first order: if admin prompt is cancelled, ZERO user items are trashed and running app is NOT terminated
+    let mockCancel = MockUninstallerSystemActions()
+    mockCancel.mockRunningPIDs = [9999]
+    mockCancel.adminError = UninstallerError.adminCancelled
+    let adminItem = UninstallerItem(
+        id: "/Library/LaunchDaemons/com.acme.realtool.plist",
+        url: URL(fileURLWithPath: "/Library/LaunchDaemons/com.acme.realtool.plist"),
+        category: .launchItems,
+        sizeBytes: 512,
+        requiresAdmin: true,
+        matchReason: "Bundle ID 匹配",
+        defaultSelected: false,
+        isSymlink: false
+    )
+    let cancelExecutor = AppUninstallerExecutor(env: env, systemActions: mockCancel)
+    var caughtCancel = false
+    do {
+        _ = try cancelExecutor.execute(app: realInfo, selectedItems: [appItem, adminItem])
+    } catch UninstallerError.adminCancelled {
+        caughtCancel = true
+    } catch {}
+    check(caughtCancel, "Throws adminCancelled when user cancels admin prompt")
+    check(mockCancel.trashedURLs.isEmpty && mockCancel.terminatedApps.isEmpty, "Cancelling admin prompt leaves zero side effects on user files or running app")
+}
+
+runTest("AppUninstaller: end-to-end sandbox scan, vendor subdir, LaunchAgent plist & safe execution") {
+    let fm = FileManager.default
+    let tmpRoot = fm.temporaryDirectory.appendingPathComponent("LidAwakeUninstallerTest-\(UUID().uuidString)", isDirectory: true)
+    defer { try? fm.removeItem(at: tmpRoot) }
+
+    let fakeHome = tmpRoot.appendingPathComponent("Home", isDirectory: true)
+    let fakeApps = tmpRoot.appendingPathComponent("Applications", isDirectory: true)
+    let fakeSysLib = tmpRoot.appendingPathComponent("SysLibrary", isDirectory: true)
+
+    let appBundle = fakeApps.appendingPathComponent("SampleTool.app", isDirectory: true)
+    let appContents = appBundle.appendingPathComponent("Contents", isDirectory: true)
+    try! fm.createDirectory(at: appContents, withIntermediateDirectories: true)
+
+    let infoPlist: [String: Any] = [
+        "CFBundleIdentifier": "com.acme.sampletool",
+        "CFBundleName": "SampleTool",
+        "CFBundleDisplayName": "SampleTool",
+        "CFBundleShortVersionString": "2.3.1",
+        "CFBundleExecutable": "SampleTool"
+    ]
+    let infoData = try! PropertyListSerialization.data(fromPropertyList: infoPlist, format: .xml, options: 0)
+    try! infoData.write(to: appContents.appendingPathComponent("Info.plist"))
+    try! Data(repeating: 0x41, count: 4096).write(to: appContents.appendingPathComponent("payload.bin"))
+
+    // Create user remnants + unrelated sibling that must NOT be matched
+    let userLib = fakeHome.appendingPathComponent("Library", isDirectory: true)
+    let appSupportAcme = userLib.appendingPathComponent("Application Support/Acme", isDirectory: true)
+    try! fm.createDirectory(at: appSupportAcme.appendingPathComponent("SampleTool"), withIntermediateDirectories: true)
+    try! fm.createDirectory(at: appSupportAcme.appendingPathComponent("OtherAcmeApp"), withIntermediateDirectories: true)
+    try! Data(repeating: 0x42, count: 2048).write(to: appSupportAcme.appendingPathComponent("SampleTool/data.db"))
+
+    let cachesDir = userLib.appendingPathComponent("Caches", isDirectory: true)
+    try! fm.createDirectory(at: cachesDir.appendingPathComponent("com.acme.sampletool"), withIntermediateDirectories: true)
+    try! fm.createDirectory(at: cachesDir.appendingPathComponent("com.acme.other"), withIntermediateDirectories: true)
+
+    let prefsDir = userLib.appendingPathComponent("Preferences", isDirectory: true)
+    try! fm.createDirectory(at: prefsDir, withIntermediateDirectories: true)
+    try! Data("plist".utf8).write(to: prefsDir.appendingPathComponent("com.acme.sampletool.plist"))
+
+    let groupDir = userLib.appendingPathComponent("Group Containers", isDirectory: true)
+    try! fm.createDirectory(at: groupDir.appendingPathComponent("ABC1234567.com.acme.sampletool"), withIntermediateDirectories: true)
+
+    // LaunchAgent whose filename doesn't match bundle ID, but ProgramArguments points inside SampleTool.app
+    let launchAgentsDir = userLib.appendingPathComponent("LaunchAgents", isDirectory: true)
+    try! fm.createDirectory(at: launchAgentsDir, withIntermediateDirectories: true)
+    let agentPlist: [String: Any] = [
+        "Label": "custom.helper.daemon",
+        "ProgramArguments": [appBundle.path + "/Contents/MacOS/SampleToolHelper"]
+    ]
+    let agentData = try! PropertyListSerialization.data(fromPropertyList: agentPlist, format: .xml, options: 0)
+    let agentURL = launchAgentsDir.appendingPathComponent("custom.helper.daemon.plist")
+    try! agentData.write(to: agentURL)
+
+    // System-level LaunchDaemon (requiresAdmin = true, defaultSelected = false)
+    let sysDaemons = fakeSysLib.appendingPathComponent("LaunchDaemons", isDirectory: true)
+    try! fm.createDirectory(at: sysDaemons, withIntermediateDirectories: true)
+    try! Data("daemon".utf8).write(to: sysDaemons.appendingPathComponent("com.acme.sampletool.helper.plist"))
+
+    let env = UninstallerEnvironment(
+        homeDirectory: fakeHome,
+        systemLibraryDirectory: fakeSysLib,
+        applicationDirectories: [fakeApps],
+        selfBundleIdentifier: "com.local.lidawake",
+        selfBundlePath: "/Applications/LidAwake.app"
+    )
+    let scanner = AppUninstallerScanner(env: env)
+    let apps = scanner.listInstalledApps()
+    check(apps.count == 1 && apps[0].bundleIdentifier == "com.acme.sampletool", "Lists SampleTool.app from sandbox")
+
+    let mockActions = MockUninstallerSystemActions()
+    mockActions.mockRunningPIDs = [4242]
+    let result = scanner.scan(app: apps[0], systemActions: mockActions)
+    let paths = Set(result.items.map { $0.url.path })
+
+    check(result.isCurrentlyRunning && result.runningPIDs == [4242], "Detects running PID")
+    check(paths.contains(appBundle.path), "Includes app bundle")
+    check(paths.contains(appSupportAcme.appendingPathComponent("SampleTool").path), "Includes vendor subdir SampleTool")
+    check(!paths.contains(appSupportAcme.path), "Must NOT include parent vendor folder Acme")
+    check(!paths.contains(appSupportAcme.appendingPathComponent("OtherAcmeApp").path), "Must NOT include sibling OtherAcmeApp")
+    check(paths.contains(cachesDir.appendingPathComponent("com.acme.sampletool").path), "Includes cache dir")
+    check(!paths.contains(cachesDir.appendingPathComponent("com.acme.other").path), "Must NOT include unrelated com.acme.other")
+    check(paths.contains(prefsDir.appendingPathComponent("com.acme.sampletool.plist").path), "Includes preferences plist")
+    check(paths.contains(groupDir.appendingPathComponent("ABC1234567.com.acme.sampletool").path), "Includes TeamID Group Container")
+    check(paths.contains(agentURL.path), "Includes LaunchAgent referencing app binary")
+
+    let sysItem = result.items.first(where: { $0.url.lastPathComponent == "com.acme.sampletool.helper.plist" })
+    check(sysItem != nil && sysItem!.requiresAdmin && !sysItem!.defaultSelected, "System daemon requiresAdmin=true and defaultSelected=false")
+
+    // Execute with defaultSelected items (user-only, no admin)
+    let executor = AppUninstallerExecutor(env: env, systemActions: mockActions)
+    let defaultItems = result.items.filter { $0.defaultSelected }
+    let report = try! executor.execute(app: apps[0], selectedItems: defaultItems)
+    check(mockActions.terminatedApps == ["SampleTool"], "Terminates running app before trashing")
+    check(report.unloadedLaunchAgents == [agentURL.path], "Unloads user LaunchAgent before trashing")
+    check(report.trashedPaths.count == defaultItems.count, "Trashes all default user items")
+    check(report.adminRemovedPaths.isEmpty, "Does not trigger admin removal when no admin items selected")
+
+    // Self-uninstall must be forbidden
+    let selfApp = InstalledAppInfo(
+        url: URL(fileURLWithPath: "/Applications/LidAwake.app"),
+        displayName: "LidAwake",
+        bundleName: "LidAwake",
+        executableName: "LidAwake",
+        bundleIdentifier: "com.local.lidawake",
+        version: "1.0",
+        appGroupIdentifiers: [],
+        isSystemProtected: false
+    )
+    var blockedSelf = false
+    do {
+        _ = try executor.execute(app: selfApp, selectedItems: [])
+    } catch UninstallerError.selfUninstallForbidden {
+        blockedSelf = true
+    } catch {}
+    check(blockedSelf, "Forbids uninstalling LidAwake itself")
+}
+
 // MARK: - Summary
 
 print("\nExecuted \(totalTests) checks, \(failedTests.count) failures.")

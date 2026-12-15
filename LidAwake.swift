@@ -121,6 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let eyeCareController = EyeCareBrightnessController()
     private var eyeCareState = EyeCareBrightnessUIState()
     private let eyeCareHUDController = EyeCareBrightnessHUDController()
+    private let appUninstallerWindowManager = AppUninstallerWindowManager()
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isTogglingTrayItems = false
     private let interactiveStateLock = NSLock()
@@ -193,6 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastPowerSubmenuKey: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        setupInvisibleMainMenuIfNeeded()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         setupMenu()
         statusItem.menu = menu
@@ -272,7 +274,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if appUninstallerWindowManager.isExecutingUninstall {
+            NSSound.beep()
+            return .terminateCancel
+        }
+        return .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        appUninstallerWindowManager.closeIfOpen()
         for observer in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
@@ -728,6 +739,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         wpsCleanerMenuItem.submenu = wpsSubmenu
         menu.addItem(wpsCleanerMenuItem)
+
+        // 5e. Thorough App Uninstaller (on-demand window, zero idle overhead)
+        let appUninstallerItem = NSMenuItem(
+            title: "彻底卸载软件…",
+            action: #selector(openAppUninstaller),
+            keyEquivalent: ""
+        )
+        appUninstallerItem.target = self
+        appUninstallerItem.image = menuIcon("trash")
+        menu.addItem(appUninstallerItem)
 
         menu.addItem(.separator())
 
@@ -1732,6 +1753,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             点「设置与保护 → 免密切换权限」升级 6 条最小权限规则，之后全自动免输密码。
             """
         )
+    }
+
+    @objc private func openAppUninstaller() {
+        appUninstallerWindowManager.show()
+    }
+
+    private func setupInvisibleMainMenuIfNeeded() {
+        guard NSApp.mainMenu == nil else { return }
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(withTitle: "退出 LidAwake", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     @objc private func quitApp() {
