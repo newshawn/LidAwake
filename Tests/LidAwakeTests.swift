@@ -46,16 +46,28 @@ final class MockVirtualDisplayDriver: VirtualDisplayDriver {
     var isAvailable: Bool = true
     var activeDisplayID: CGDirectDisplayID? = nil
     var activeSpec: VirtualDisplaySpec? = nil
+    var suppressedBuiltInDisplayID: CGDirectDisplayID? = nil
+    var isBuiltInDisplaySuppressed: Bool { suppressedBuiltInDisplayID != nil }
     var otherNonBuiltInOnline: Bool = false
+    var lingeringDestroyedDisplayID: CGDirectDisplayID? = nil
+    var builtInDisplayIDToSuppress: CGDirectDisplayID = 1
+    var suppressionKindToUse: BuiltInDisplaySuppressionKind = .cgsDisabled
+    var simulatedPreviousBrightness: Float = 0.48
+    var allowBuiltInSuppression: Bool = true
+    var failNextRestore: Bool = false
     var nextDisplayID: CGDirectDisplayID = 9001
     var forcedError: VirtualDisplayError? = nil
     var createOrUpdateCalls: [VirtualDisplaySpec] = []
     var destroyCount: Int = 0
+    var restoreBuiltInCalls: [BuiltInDisplaySuppressionRecord] = []
+    var lifecycleEvents: [String] = []
     var lastTerminationHandler: (() -> Void)? = nil
 
     @discardableResult
     func createOrUpdate(
         spec: VirtualDisplaySpec,
+        suppressBuiltIn: Bool,
+        onBeforeBuiltInSuppress: ((BuiltInDisplaySuppressionRecord) -> Void)?,
         onUnexpectedTermination: @escaping () -> Void
     ) -> Result<CGDirectDisplayID, VirtualDisplayError> {
         createOrUpdateCalls.append(spec)
@@ -66,36 +78,92 @@ final class MockVirtualDisplayDriver: VirtualDisplayDriver {
         if let err = forcedError {
             return .failure(err)
         }
+        let resultID: CGDirectDisplayID
         if let existing = activeDisplayID {
             activeSpec = spec
-            return .success(existing)
+            resultID = existing
+        } else {
+            let id = nextDisplayID
+            nextDisplayID += 1
+            activeDisplayID = id
+            activeSpec = spec
+            lifecycleEvents.append("mount:\(id)")
+            resultID = id
         }
-        let id = nextDisplayID
-        nextDisplayID += 1
-        activeDisplayID = id
-        activeSpec = spec
-        return .success(id)
+        if suppressBuiltIn && allowBuiltInSuppression && suppressedBuiltInDisplayID == nil {
+            let record = BuiltInDisplaySuppressionRecord(
+                displayID: builtInDisplayIDToSuppress,
+                kind: suppressionKindToUse,
+                previousBrightness: suppressionKindToUse == .dimmedToZero ? simulatedPreviousBrightness : nil
+            )
+            onBeforeBuiltInSuppress?(record)
+            suppressedBuiltInDisplayID = builtInDisplayIDToSuppress
+            lifecycleEvents.append("suppressBuiltIn:\(builtInDisplayIDToSuppress)")
+        } else if !suppressBuiltIn && suppressedBuiltInDisplayID != nil {
+            lifecycleEvents.append("restoreBuiltIn:\(suppressedBuiltInDisplayID!)")
+            suppressedBuiltInDisplayID = nil
+        }
+        return .success(resultID)
     }
 
-    func destroy() {
-        if activeDisplayID != nil {
+    @discardableResult
+    func destroy() -> Bool {
+        var restored = true
+        if let suppressed = suppressedBuiltInDisplayID {
+            if failNextRestore {
+                failNextRestore = false
+                restored = false
+                lifecycleEvents.append("restoreBuiltInFailed:\(suppressed)")
+            } else {
+                lifecycleEvents.append("restoreBuiltIn:\(suppressed)")
+                suppressedBuiltInDisplayID = nil
+            }
+        }
+        if let id = activeDisplayID {
             destroyCount += 1
+            lifecycleEvents.append("destroy:\(id)")
         }
         activeDisplayID = nil
         activeSpec = nil
         lastTerminationHandler = nil
+        return restored
+    }
+
+    @discardableResult
+    func restoreBuiltInDisplayIfNeeded(record: BuiltInDisplaySuppressionRecord) -> Bool {
+        restoreBuiltInCalls.append(record)
+        if failNextRestore {
+            failNextRestore = false
+            lifecycleEvents.append("recoverBuiltInFailed:\(record.displayID)")
+            return false
+        }
+        if let suppressed = suppressedBuiltInDisplayID {
+            lifecycleEvents.append("restoreBuiltIn:\(suppressed)")
+            suppressedBuiltInDisplayID = nil
+        } else {
+            lifecycleEvents.append("recoverBuiltIn:\(record.displayID):\(record.kind.rawValue)")
+        }
+        return true
     }
 
     func hasOtherNonBuiltInOnlineDisplay(excluding ownDisplayID: CGDirectDisplayID?) -> Bool {
-        otherNonBuiltInOnline
+        if otherNonBuiltInOnline { return true }
+        if let lingering = lingeringDestroyedDisplayID, lingering != ownDisplayID {
+            return true
+        }
+        return false
     }
 
     func hasAnyNonBuiltInOnlineDisplay() -> Bool {
-        otherNonBuiltInOnline || activeDisplayID != nil
+        otherNonBuiltInOnline || activeDisplayID != nil || lingeringDestroyedDisplayID != nil
     }
 
     func simulateUnexpectedTermination() {
         let handler = lastTerminationHandler
+        if let suppressed = suppressedBuiltInDisplayID {
+            lifecycleEvents.append("restoreBuiltInOnTerm:\(suppressed)")
+            suppressedBuiltInDisplayID = nil
+        }
         activeDisplayID = nil
         activeSpec = nil
         lastTerminationHandler = nil
@@ -131,6 +199,7 @@ final class MockPowerBackend: SessionBackend {
     var displaySleepCount = 0
     var systemSleepCount = 0
     var displayPreventers: [String] = []
+    var activeRemoteControlClient: String? = nil
     var currentDate = Date(timeIntervalSince1970: 1_700_000_000)
     var currentUptime: TimeInterval = 1000.0
 
@@ -197,6 +266,7 @@ final class MockPowerBackend: SessionBackend {
     }
 
     func readDisplaySleepPreventers() -> [String] { displayPreventers }
+    func readActiveRemoteControlClient() -> String? { activeRemoteControlClient }
     func nowDate() -> Date { currentDate }
     func monotonicUptime() -> TimeInterval { currentUptime }
 }
@@ -4029,9 +4099,22 @@ runTest("LidAwakePreferences legacy JSON decodes virtual display defaults safely
     check(decoded.autoLowPower == true, "Preserves autoLowPower")
     check(decoded.protectOnLowBattery == false, "Preserves protectOnLowBattery")
     check(decoded.lowBatteryThreshold == 15, "Preserves lowBatteryThreshold")
-    check(decoded.clamshellVirtualDisplayEnabled == false, "Defaults clamshellVirtualDisplayEnabled to false")
+    check(decoded.clamshellVirtualDisplayMode == .autoOnRemote, "Defaults clamshellVirtualDisplayMode to .autoOnRemote")
+    check(decoded.clamshellVirtualDisplayEnabled == true, "Enabled convenience reflects .autoOnRemote")
     check(decoded.virtualDisplayResolution == .balanced1440x900, "Defaults resolution to 1440x900 HiDPI")
     check(decoded.virtualDisplayRefreshRate == .hz30, "Defaults refresh rate to 30Hz")
+
+    let legacyOffJSON = """
+    {"clamshellVirtualDisplayEnabled":false}
+    """.data(using: .utf8)!
+    let decodedOff = try! JSONDecoder().decode(LidAwakePreferences.self, from: legacyOffJSON)
+    check(decodedOff.clamshellVirtualDisplayMode == .off, "Maps legacy clamshellVirtualDisplayEnabled=false to .off")
+
+    let legacyOnJSON = """
+    {"clamshellVirtualDisplayEnabled":true}
+    """.data(using: .utf8)!
+    let decodedOn = try! JSONDecoder().decode(LidAwakePreferences.self, from: legacyOnJSON)
+    check(decodedOn.clamshellVirtualDisplayMode == .alwaysOnClosed, "Maps legacy clamshellVirtualDisplayEnabled=true to .alwaysOnClosed")
 }
 
 runTest("Clamshell virtual display mounts on lid close, skips display sleep, and destroys on lid open") {
@@ -4322,6 +4405,240 @@ runTest("Review Fix: VirtualDisplayResolutionPreset geometry and DisplayReconfig
     observer.stop()
     observer.stop() // idempotent double-stop
     check(true, "DisplayReconfigurationObserver survived concurrent start/stop stress")
+}
+
+runTest("RemoteControlSessionDetector: identifies active UURemoteServer display session and ignores idle daemons/other apps") {
+    let idleOnly: [NSNumber: [[String: Any]]] = [
+        74894: [[
+            "AssertType": "PreventUserIdleSystemSleep",
+            "AssertName": "UURemote Disable Idle System Sleep",
+            "Process Name": "UURemote"
+        ]],
+        74939: [[
+            "AssertType": "UserIsActive",
+            "AssertName": "Wake Up Display",
+            "Process Name": "UURemoteServer"
+        ]],
+        44904: [[
+            "AssertType": "NoDisplaySleepAssertion",
+            "AssertName": "Electron",
+            "Process Name": "Antigravity"
+        ]]
+    ]
+    check(HardwarePowerReader.detectActiveRemoteControlClient(assertionsByProcess: idleOnly) == nil, "Idle UURemote, stale UserIsActive, and Antigravity must NOT trigger remote detection")
+
+    var activeUU = idleOnly
+    activeUU[74939]?.append([
+        "AssertType": "PreventUserIdleDisplaySleep",
+        "AssertName": "UURemote Disable Display Sleep",
+        "Process Name": "UURemoteServer",
+        "AssertLevel": 0
+    ])
+    check(HardwarePowerReader.detectActiveRemoteControlClient(assertionsByProcess: activeUU) == nil, "AssertLevel == 0 must be ignored as inactive")
+
+    activeUU[74939]?.append([
+        "AssertType": "PreventUserIdleDisplaySleep",
+        "AssertName": "UURemote Disable Display Sleep",
+        "Process Name": "UURemoteServer",
+        "AssertLevel": 255
+    ])
+    check(HardwarePowerReader.detectActiveRemoteControlClient(assertionsByProcess: activeUU) == "UU 远程", "Active UURemoteServer PreventUserIdleDisplaySleep detected as UU 远程")
+
+    let screenSharing: [NSNumber: [[String: Any]]] = [
+        888: [[
+            "AssertType": "PreventUserIdleDisplaySleep",
+            "AssertName": "Remote Control",
+            "Process Name": "screensharingd"
+        ]]
+    ]
+    check(HardwarePowerReader.detectActiveRemoteControlClient(assertionsByProcess: screenSharing) == "屏幕共享", "Detects macOS Screen Sharing")
+}
+
+runTest("Auto-on-remote virtual display: mounts & suppresses built-in on connect, debounces 20s on disconnect, restores before destroy, and crash-recovers") {
+    let backend = MockPowerBackend()
+    let storage = JSONRoundTripLedgerStorage()
+    let ctrl = SessionController(backend: backend, storage: storage)
+
+    check(ctrl.preferences.clamshellVirtualDisplayMode == .autoOnRemote, "Defaults to .autoOnRemote")
+    _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+
+    // 1. Open lid with remote connected -> never mounts virtual display, never touches built-in
+    backend.activeRemoteControlClient = "UU 远程"
+    ctrl.pollRemoteControlSession()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Open lid never mounts virtual display even if remote is connected")
+    check(backend.mockVirtualDisplayDriver.suppressedBuiltInDisplayID == nil, "Open lid never suppresses built-in display")
+
+    // 2. Close lid with NO remote -> no virtual display, triggers displaysleepnow, status = standbyWaitingForRemote
+    backend.activeRemoteControlClient = nil
+    backend.snapshot.clamshellClosed = .yes
+    ctrl.handleRootDomainChanged()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Closed lid without remote keeps virtual display off")
+    check(backend.displaySleepCount == 1, "Closed lid without remote sends displaysleepnow")
+    check(ctrl.currentUIState().virtualDisplayStatus == .standbyWaitingForRemote, "Status reports waiting for remote")
+
+    // 3. Phone connects via UU Remote -> screensDidWake immediately mounts 30Hz virtual display & suppresses built-in display
+    backend.activeRemoteControlClient = "UU 远程"
+    ctrl.handleScreensDidWake()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Mounts virtual display immediately on remote connect")
+    check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .balanced1440x900, refreshRate: .hz30), "Uses 30Hz default")
+    check(backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Suppresses physical built-in display while virtual display is active")
+    check(ctrl.ledger.disabledBuiltInDisplayID == 1, "Persists disabledBuiltInDisplayID in ledger for crash safety")
+    if case .active(_, _, let builtInOff, let client) = ctrl.currentUIState().virtualDisplayStatus {
+        check(builtInOff && client == "UU 远程", "Status reflects builtInOff=true and client=UU 远程")
+    } else {
+        check(false, "Expected active virtual display status")
+    }
+
+    // 4. Remote drops briefly (10s < 20s grace) -> stays mounted without flicker
+    backend.activeRemoteControlClient = nil
+    backend.currentUptime += 10.0
+    ctrl.pollRemoteControlSession()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Stays mounted inside 20s disconnect grace window")
+    check(backend.displaySleepCount == 1, "Does not sleep display during grace window")
+
+    // 5. Remote reconnects at 15s -> grace resets cleanly
+    backend.activeRemoteControlClient = "UU 远程"
+    backend.currentUptime += 5.0
+    ctrl.pollRemoteControlSession()
+    check(backend.mockVirtualDisplayDriver.destroyCount == 0, "Reconnect inside grace avoids destroy/recreate flicker")
+
+    // 6. Remote disconnects for >= 20s -> restores built-in BEFORE destroy, clears ledger, and re-sleeps display
+    backend.activeRemoteControlClient = nil
+    backend.currentUptime += 21.0
+    ctrl.pollRemoteControlSession()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Unmounts virtual display after disconnect grace")
+    check(!backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Restores built-in display on disconnect")
+    check(ctrl.ledger.disabledBuiltInDisplayID == nil, "Clears disabledBuiltInDisplayID ledger after restore")
+    check(backend.displaySleepCount == 2, "Re-issues displaysleepnow after remote teardown while still closed")
+    check(ctrl.currentUIState().virtualDisplayStatus == .standbyWaitingForRemote, "Returns to standbyWaitingForRemote")
+
+    // Verify restoreBuiltIn happened strictly BEFORE destroy in driver lifecycle events
+    let events = backend.mockVirtualDisplayDriver.lifecycleEvents
+    if let restoreIdx = events.firstIndex(where: { $0.hasPrefix("restoreBuiltIn:") }),
+       let destroyIdx = events.firstIndex(where: { $0.hasPrefix("destroy:") }) {
+        check(restoreIdx < destroyIdx, "Built-in display MUST be restored BEFORE virtual display is destroyed (events=\(events))")
+    } else {
+        check(false, "Expected restoreBuiltIn and destroy events (got \(events))")
+    }
+
+    // 7. Reconnect while closed, then OPEN LID -> immediately restores built-in & destroys virtual display WITHOUT sending displaysleepnow
+    backend.activeRemoteControlClient = "UU 远程"
+    ctrl.pollRemoteControlSession()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Remounts on second remote session")
+    let sleepsBeforeOpen = backend.displaySleepCount
+    backend.snapshot.clamshellClosed = .no
+    ctrl.handleRootDomainChanged()
+    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Destroys virtual display on lid open")
+    check(!backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Restores built-in display on lid open")
+    check(ctrl.ledger.disabledBuiltInDisplayID == nil, "Clears disabledBuiltInDisplayID on lid open")
+    check(backend.displaySleepCount == sleepsBeforeOpen, "Opening lid MUST NOT send displaysleepnow")
+
+    // 8. Crash recovery: stale disabledBuiltInDisplayID & dimmedToZero records in persisted ledger are restored on cold launch
+    var crashLedger = SessionLedger()
+    crashLedger.mode = .normal
+    crashLedger.builtInSuppression = BuiltInDisplaySuppressionRecord(displayID: 1, kind: .dimmedToZero, previousBrightness: 0.42)
+    let crashStorage = JSONRoundTripLedgerStorage()
+    crashStorage.saveLedger(crashLedger)
+    let crashBackend = MockPowerBackend()
+    crashBackend.mockVirtualDisplayDriver.failNextRestore = true
+    let recoveredCtrl = SessionController(backend: crashBackend, storage: crashStorage)
+    check(crashBackend.mockVirtualDisplayDriver.restoreBuiltInCalls == [BuiltInDisplaySuppressionRecord(displayID: 1, kind: .dimmedToZero, previousBrightness: 0.42)], "Cold launch attempts dimmedToZero restore with saved brightness")
+    check(recoveredCtrl.ledger.builtInSuppression != nil, "Keeps builtInSuppression in ledger when initial restore fails")
+    recoveredCtrl.tick()
+    check(recoveredCtrl.ledger.builtInSuppression == nil, "tick() retries and clears builtInSuppression once restore succeeds")
+}
+
+runTest("Review Fix: async teardown sleep, lid-open wake race, post-failed disconnect sleep, and EyeCare suppression coordination") {
+    // 1. P0-1: lingering destroyed virtual display ID in WindowServer must NOT suppress post-disconnect displaysleepnow
+    do {
+        let backend = MockPowerBackend()
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        backend.snapshot.clamshellClosed = .yes
+        backend.activeRemoteControlClient = "UU 远程"
+        ctrl.handleRootDomainChanged()
+        guard let mountedID = backend.mockVirtualDisplayDriver.activeDisplayID else {
+            check(false, "Expected mounted virtual display")
+            return
+        }
+        // Simulate WindowServer keeping destroyedID online for a brief window after destroy()
+        backend.mockVirtualDisplayDriver.lingeringDestroyedDisplayID = mountedID
+        backend.activeRemoteControlClient = nil
+        backend.currentUptime += 25.0
+        ctrl.pollRemoteControlSession()
+        check(backend.displaySleepCount == 1, "Must still send displaysleepnow even if destroyed virtual display lingers in online list")
+    }
+
+    // 2. P1-5: handleScreensDidWake() refreshes clamshellClosed so lid-open wake never mounts on stale .yes
+    do {
+        let backend = MockPowerBackend()
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        backend.snapshot.clamshellClosed = .yes
+        ctrl.handleRootDomainChanged()
+        // Lid physically opens before IOPMrootDomain callback arrives, while stale remote assertion exists
+        backend.snapshot.clamshellClosed = .no
+        backend.activeRemoteControlClient = "UU 远程"
+        ctrl.handleScreensDidWake()
+        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Lid-open screensDidWake must refresh clamshell state and NOT mount virtual display")
+    }
+
+    // 3. P1-7: Remote disconnect after unexpected virtual display termination (.failed) still sleeps physical display
+    do {
+        let backend = MockPowerBackend()
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        backend.snapshot.clamshellClosed = .yes
+        backend.activeRemoteControlClient = "UU 远程"
+        ctrl.handleRootDomainChanged()
+        backend.mockVirtualDisplayDriver.simulateUnexpectedTermination()
+        ctrl.handleVirtualDisplayUnexpectedTermination()
+        if case .failed = ctrl.currentUIState().virtualDisplayStatus {
+            check(true, "Entered failed state after unexpected termination")
+        } else {
+            check(false, "Expected failed status")
+        }
+        backend.activeRemoteControlClient = nil
+        ctrl.pollRemoteControlSession()
+        check(backend.displaySleepCount == 1, "Post-failed remote disconnect must re-sleep physical display")
+        check(ctrl.currentUIState().virtualDisplayStatus == .standbyWaitingForRemote, "Returns to standbyWaitingForRemote")
+    }
+
+    // 4. P0-3: EyeCareBrightnessController freezes during built-in suppression, preserves 40% target across CGS offline & dimmedToZero
+    do {
+        let mockBackend = MockEyeCareDisplayBackend()
+        mockBackend.hardwareBrightness = 0.40
+        let store = InMemoryEyeCareStore()
+        store.prefs = EyeCareBrightnessPreferences(isEnabled: true)
+        let eyeCare = EyeCareBrightnessController(
+            backend: mockBackend,
+            store: store,
+            initialPowerSource: .ac,
+            deliverOnMainQueue: false
+        )
+        eyeCare.start()
+        eyeCare.performSyncForTesting { _ in }
+        check(abs(eyeCare.state.virtualBrightness - 0.40) < 0.01, "EyeCare starts at 40% virtual brightness")
+        check(abs(mockBackend.hardwareBrightness - 0.65) < 0.01, "EyeCare holds hardware at 65% floor")
+
+        // Freeze while LidAwake suppresses built-in display
+        eyeCare.setBuiltInDisplaySuppressedSyncForTesting(true)
+        // Path A: dimmedToZero drops hardware brightness to 0.0; refresh/wake must NOT raise it back to 65%!
+        mockBackend.hardwareBrightness = 0.0
+        eyeCare.refreshSyncForTesting()
+        check(mockBackend.hardwareBrightness == 0.0, "EyeCare must NOT raise dimmedToZero backlight back to 65% while suppressed")
+        // Path B: CGS offline makes builtInDisplayID == nil; refresh must NOT reset virtualBrightness!
+        mockBackend.builtInID = nil
+        eyeCare.refreshSyncForTesting()
+        check(abs(eyeCare.state.virtualBrightness - 0.40) < 0.01, "EyeCare preserves 40% virtualBrightness while built-in display is offline")
+
+        // Unsuppress after physical display returns (at hardware 0.65) -> restores 40% virtual target + LUT cleanly
+        mockBackend.builtInID = 1
+        mockBackend.hardwareBrightness = 0.65
+        eyeCare.setBuiltInDisplaySuppressedSyncForTesting(false)
+        check(abs(eyeCare.state.virtualBrightness - 0.40) < 0.01, "EyeCare restores exact 40% virtualBrightness instead of jumping to 65%")
+        check(eyeCare.state.isSoftwareDimmingActive, "EyeCare re-engages LUT dimming for 40% on AC")
+    }
 }
 
 // MARK: - Summary

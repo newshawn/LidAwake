@@ -797,6 +797,58 @@ enum HardwarePowerReader {
         return parseDisplaySleepPreventers(res.stdout)
     }
 
+    /// Zero-subprocess in-process IOKit inspection for active remote-control display sessions (e.g. UURemoteServer).
+    static func readActiveRemoteControlClient() -> String? {
+        var unmanaged: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&unmanaged) == kIOReturnSuccess,
+              let dict = unmanaged?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else {
+            return nil
+        }
+        return detectActiveRemoteControlClient(assertionsByProcess: dict)
+    }
+
+    /// Pure detector for remote-control sessions holding a display-sleep-preventing assertion.
+    /// Explicitly ignores system-sleep-only background daemons (such as idle `UURemote`).
+    static func detectActiveRemoteControlClient(assertionsByProcess: [NSNumber: [[String: Any]]]) -> String? {
+        let knownProcesses: [(needle: String, label: String)] = [
+            ("uuremoteserver", "UU 远程"),
+            ("screensharingd", "屏幕共享"),
+            ("ardagent", "Apple 远程桌面"),
+            ("todesk_session", "ToDesk"),
+            ("todesk_service", "ToDesk"),
+            ("sunloginclient", "向日葵"),
+            ("rustdesk", "RustDesk"),
+            ("anydesk", "AnyDesk"),
+            ("teamviewer_service", "TeamViewer"),
+            ("parsecd", "Parsec"),
+            ("sunshine", "Sunshine")
+        ]
+
+        for (_, assertions) in assertionsByProcess {
+            for item in assertions {
+                if let level = item["AssertLevel"] as? Int, level == 0 {
+                    continue
+                }
+                let assertType = item["AssertType"] as? String ?? ""
+                guard assertType == "PreventUserIdleDisplaySleep" || assertType == "NoDisplaySleepAssertion" else {
+                    continue
+                }
+                let procName = (item["Process Name"] as? String ?? "").lowercased()
+                let assertName = (item["AssertName"] as? String ?? "").lowercased()
+
+                if assertName.contains("uuremote disable display sleep") {
+                    return "UU 远程"
+                }
+                for entry in knownProcesses {
+                    if procName == entry.needle || procName.contains(entry.needle) {
+                        return entry.label
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     static func parseDisplaySleepPreventers(_ output: String) -> [String] {
         var owners: [String] = []
         for line in output.components(separatedBy: .newlines) {

@@ -102,13 +102,77 @@ enum VirtualDisplayError: LocalizedError, Equatable {
     }
 }
 
+enum ClamshellVirtualDisplayMode: String, CaseIterable, Codable, Equatable {
+    case off
+    case autoOnRemote
+    case alwaysOnClosed
+
+    var isEnabled: Bool {
+        self != .off
+    }
+
+    var menuTitle: String {
+        switch self {
+        case .off:
+            return "关闭"
+        case .autoOnRemote:
+            return "远控时自动开启（推荐 · 自动关物理屏）"
+        case .alwaysOnClosed:
+            return "合盖始终开启（自动关物理屏）"
+        }
+    }
+}
+
+enum BuiltInDisplaySuppressionKind: String, Codable, Equatable {
+    case cgsDisabled
+    case dimmedToZero
+}
+
+struct BuiltInDisplaySuppressionRecord: Codable, Equatable {
+    var displayID: UInt32
+    var kind: BuiltInDisplaySuppressionKind
+    var previousBrightness: Float? = nil
+}
+
+enum BuiltInDisplaySuppressionState: Equatable {
+    case none
+    case disabledByCGS(displayID: CGDirectDisplayID)
+    case dimmedToZero(displayID: CGDirectDisplayID, previousBrightness: Float)
+
+    var isSuppressed: Bool {
+        if case .none = self { return false }
+        return true
+    }
+
+    var suppressedDisplayID: CGDirectDisplayID? {
+        switch self {
+        case .none:
+            return nil
+        case .disabledByCGS(let id), .dimmedToZero(let id, _):
+            return id
+        }
+    }
+
+    var persistedRecord: BuiltInDisplaySuppressionRecord? {
+        switch self {
+        case .none:
+            return nil
+        case .disabledByCGS(let id):
+            return BuiltInDisplaySuppressionRecord(displayID: id, kind: .cgsDisabled, previousBrightness: nil)
+        case .dimmedToZero(let id, let prev):
+            return BuiltInDisplaySuppressionRecord(displayID: id, kind: .dimmedToZero, previousBrightness: prev)
+        }
+    }
+}
+
 enum VirtualDisplayRuntimeStatus: Equatable {
     case disabled
     case standbyOpenLid
     case standbyNormalMode
+    case standbyWaitingForRemote
     case standbyProtectionLocked
     case skippedExternalDisplayPresent
-    case active(displayID: CGDirectDisplayID, spec: VirtualDisplaySpec)
+    case active(displayID: CGDirectDisplayID, spec: VirtualDisplaySpec, builtInOff: Bool, remoteClient: String?)
     case failed(String)
 
     var isActive: Bool {
@@ -117,7 +181,7 @@ enum VirtualDisplayRuntimeStatus: Equatable {
     }
 
     var activeSpec: VirtualDisplaySpec? {
-        if case .active(_, let spec) = self { return spec }
+        if case .active(_, let spec, _, _) = self { return spec }
         return nil
     }
 
@@ -126,15 +190,24 @@ enum VirtualDisplayRuntimeStatus: Equatable {
         case .disabled:
             return "当前状态：已关闭"
         case .standbyOpenLid:
-            return "当前状态：待机（合盖时自动挂载）"
+            return "当前状态：待机（合盖时生效）"
         case .standbyNormalMode:
             return "当前状态：待机（仅咖啡因模式生效）"
+        case .standbyWaitingForRemote:
+            return "当前状态：待机（合盖熄屏中 · 远控连入自动挂载）"
         case .standbyProtectionLocked:
             return "当前状态：已暂停（保护休眠锁定中）"
         case .skippedExternalDisplayPresent:
             return "当前状态：已跳过（检测到其他外接/虚拟屏）"
-        case .active(_, let spec):
-            return "当前状态：已挂载（\(spec.shortDescription)）"
+        case .active(_, let spec, let builtInOff, let remoteClient):
+            var parts = [spec.shortDescription]
+            if builtInOff {
+                parts.append("物理屏已关")
+            }
+            if let remoteClient, !remoteClient.isEmpty {
+                parts.append("远控：\(remoteClient)")
+            }
+            return "当前状态：已挂载（\(parts.joined(separator: " · "))）"
         case .failed(let message):
             return "当前状态：异常（\(message)）"
         }
@@ -146,17 +219,41 @@ enum VirtualDisplayRuntimeStatus: Equatable {
 protocol VirtualDisplayDriver: AnyObject {
     var activeDisplayID: CGDirectDisplayID? { get }
     var activeSpec: VirtualDisplaySpec? { get }
+    var suppressedBuiltInDisplayID: CGDirectDisplayID? { get }
+    var isBuiltInDisplaySuppressed: Bool { get }
     var isAvailable: Bool { get }
 
     @discardableResult
     func createOrUpdate(
         spec: VirtualDisplaySpec,
+        suppressBuiltIn: Bool,
+        onBeforeBuiltInSuppress: ((BuiltInDisplaySuppressionRecord) -> Void)?,
         onUnexpectedTermination: @escaping () -> Void
     ) -> Result<CGDirectDisplayID, VirtualDisplayError>
 
-    func destroy()
+    @discardableResult
+    func destroy() -> Bool
+
+    @discardableResult
+    func restoreBuiltInDisplayIfNeeded(record: BuiltInDisplaySuppressionRecord) -> Bool
+
     func hasOtherNonBuiltInOnlineDisplay(excluding ownDisplayID: CGDirectDisplayID?) -> Bool
     func hasAnyNonBuiltInOnlineDisplay() -> Bool
+}
+
+extension VirtualDisplayDriver {
+    @discardableResult
+    func createOrUpdate(
+        spec: VirtualDisplaySpec,
+        onUnexpectedTermination: @escaping () -> Void
+    ) -> Result<CGDirectDisplayID, VirtualDisplayError> {
+        createOrUpdate(
+            spec: spec,
+            suppressBuiltIn: true,
+            onBeforeBuiltInSuppress: nil,
+            onUnexpectedTermination: onUnexpectedTermination
+        )
+    }
 }
 
 // MARK: - Live CoreGraphics Private API Driver
@@ -172,10 +269,40 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
     private var virtualDisplayObject: AnyObject?
     private var currentDisplayID: CGDirectDisplayID?
     private var currentSpec: VirtualDisplaySpec?
+    private var builtInSuppression: BuiltInDisplaySuppressionState = .none
     private var generation: UInt64 = 0
 
     // Objective-C runtime message-send wrappers for arm64 ABI safety (zero bridging header required)
     private let msgSendPtr: UnsafeMutableRawPointer? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "objc_msgSend")
+
+    // CoreGraphics / SkyLight private built-in display enable/disable & DisplayServices brightness fallback
+    private typealias ConfigureDisplayEnabledFn = @convention(c) (CGDisplayConfigRef?, CGDirectDisplayID, Bool) -> CGError
+    private typealias DSGetBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+    private typealias DSSetBrightnessFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
+
+    private let configureDisplayEnabledFn: ConfigureDisplayEnabledFn? = {
+        let cgHandle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY)
+        if let sym = cgHandle.flatMap({ dlsym($0, "CGSConfigureDisplayEnabled") }) {
+            return unsafeBitCast(sym, to: ConfigureDisplayEnabledFn.self)
+        }
+        let slHandle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+        if let sym = slHandle.flatMap({ dlsym($0, "SLSConfigureDisplayEnabled") }) {
+            return unsafeBitCast(sym, to: ConfigureDisplayEnabledFn.self)
+        }
+        return nil
+    }()
+
+    private let dsGetBrightnessFn: DSGetBrightnessFn? = {
+        guard let h = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY),
+              let sym = dlsym(h, "DisplayServicesGetBrightness") else { return nil }
+        return unsafeBitCast(sym, to: DSGetBrightnessFn.self)
+    }()
+
+    private let dsSetBrightnessFn: DSSetBrightnessFn? = {
+        guard let h = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY),
+              let sym = dlsym(h, "DisplayServicesSetBrightness") else { return nil }
+        return unsafeBitCast(sym, to: DSSetBrightnessFn.self)
+    }()
 
     private typealias AllocFn = @convention(c) (UnsafeMutableRawPointer, Selector) -> UnsafeMutableRawPointer?
     private typealias InitFn = @convention(c) (UnsafeMutableRawPointer, Selector) -> UnsafeMutableRawPointer?
@@ -204,6 +331,18 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
         return currentSpec
     }
 
+    var suppressedBuiltInDisplayID: CGDirectDisplayID? {
+        lock.lock()
+        defer { lock.unlock() }
+        return builtInSuppression.suppressedDisplayID
+    }
+
+    var isBuiltInDisplaySuppressed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return builtInSuppression.isSuppressed
+    }
+
     var isAvailable: Bool {
         msgSendPtr != nil
             && NSClassFromString("CGVirtualDisplay") != nil
@@ -215,6 +354,8 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
     @discardableResult
     func createOrUpdate(
         spec: VirtualDisplaySpec,
+        suppressBuiltIn: Bool,
+        onBeforeBuiltInSuppress: ((BuiltInDisplaySuppressionRecord) -> Void)?,
         onUnexpectedTermination: @escaping () -> Void
     ) -> Result<CGDirectDisplayID, VirtualDisplayError> {
         lock.lock()
@@ -226,6 +367,11 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
 
         // Fast path: already active with the exact same spec
         if virtualDisplayObject != nil, let existingID = currentDisplayID, currentSpec == spec {
+            if suppressBuiltIn && !builtInSuppression.isSuppressed {
+                suppressBuiltInDisplayLocked(virtualDisplayID: existingID, onBeforeBuiltInSuppress: onBeforeBuiltInSuppress)
+            } else if !suppressBuiltIn && builtInSuppression.isSuppressed {
+                _ = restoreBuiltInDisplayLocked()
+            }
             return .success(existingID)
         }
 
@@ -233,10 +379,15 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
         if let existing = virtualDisplayObject, let existingID = currentDisplayID {
             if let settings = makeSettings(for: spec), applySettings(settings, to: existing) {
                 currentSpec = spec
+                if suppressBuiltIn && !builtInSuppression.isSuppressed {
+                    suppressBuiltInDisplayLocked(virtualDisplayID: existingID, onBeforeBuiltInSuppress: onBeforeBuiltInSuppress)
+                } else if !suppressBuiltIn && builtInSuppression.isSuppressed {
+                    _ = restoreBuiltInDisplayLocked()
+                }
                 return .success(existingID)
             }
-            // Fallback: tear down and recreate cleanly
-            teardownLocked()
+            // Fallback: tear down and recreate cleanly (restoring built-in first inside teardownLocked)
+            _ = teardownLocked()
         }
 
         generation &+= 1
@@ -259,13 +410,45 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
         virtualDisplayObject = displayObj
         currentDisplayID = displayID
         currentSpec = spec
+
+        if suppressBuiltIn {
+            suppressBuiltInDisplayLocked(virtualDisplayID: displayID, onBeforeBuiltInSuppress: onBeforeBuiltInSuppress)
+        }
         return .success(displayID)
     }
 
-    func destroy() {
+    @discardableResult
+    func destroy() -> Bool {
         lock.lock()
-        teardownLocked()
+        let restored = teardownLocked()
         lock.unlock()
+        return restored
+    }
+
+    @discardableResult
+    func restoreBuiltInDisplayIfNeeded(record: BuiltInDisplaySuppressionRecord) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if builtInSuppression.isSuppressed {
+            return restoreBuiltInDisplayLocked()
+        }
+        guard record.displayID != 0 else {
+            return true
+        }
+        switch record.kind {
+        case .cgsDisabled:
+            // Idempotent re-enable with retry handles both offline and online-but-inactive crash states.
+            let enabled = setDisplayEnabledWithRetry(record.displayID, enabled: true)
+            if enabled {
+                _ = waitForDisplayOnline(record.displayID, online: true, timeoutMs: 250)
+                return true
+            }
+            return Self.onlineBuiltInDisplayID().map { CGDisplayIsActive($0) != 0 } ?? false
+        case .dimmedToZero:
+            guard let setBr = dsSetBrightnessFn else { return false }
+            let target = min(1.0, max(0.05, record.previousBrightness ?? 0.5))
+            return setBr(record.displayID, target) == 0
+        }
     }
 
     func hasOtherNonBuiltInOnlineDisplay(excluding ownDisplayID: CGDirectDisplayID?) -> Bool {
@@ -296,11 +479,148 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
 
     // MARK: - Private Helpers
 
-    private func teardownLocked() {
+    @discardableResult
+    private func teardownLocked() -> Bool {
         generation &+= 1
+        // Always restore built-in display BEFORE releasing the virtual display so macOS never drops to 0 displays.
+        let restored = restoreBuiltInDisplayLocked()
+        let destroyedID = currentDisplayID
         virtualDisplayObject = nil
         currentDisplayID = nil
         currentSpec = nil
+        if let destroyedID {
+            // Wait briefly for WindowServer XPC teardown so subsequent displaysleepnow checks see clean online list.
+            _ = waitForDisplayOnline(destroyedID, online: false, timeoutMs: 300)
+        }
+        return restored
+    }
+
+    private func suppressBuiltInDisplayLocked(
+        virtualDisplayID: CGDirectDisplayID,
+        onBeforeBuiltInSuppress: ((BuiltInDisplaySuppressionRecord) -> Void)?
+    ) {
+        // Never disable the built-in screen until the virtual display is confirmed BOTH online and active.
+        guard waitForDisplayReady(virtualDisplayID, timeoutMs: 450) else {
+            return
+        }
+        guard let builtInID = Self.onlineBuiltInDisplayID(),
+              builtInID != virtualDisplayID else {
+            return
+        }
+
+        onBeforeBuiltInSuppress?(BuiltInDisplaySuppressionRecord(displayID: builtInID, kind: .cgsDisabled, previousBrightness: nil))
+
+        if setDisplayEnabled(builtInID, enabled: false) {
+            if waitForDisplayOnline(builtInID, online: false, timeoutMs: 300) || CGDisplayIsActive(builtInID) == 0 {
+                builtInSuppression = .disabledByCGS(displayID: builtInID)
+                return
+            }
+            // Roll back CGS disable if WindowServer kept the panel active
+            _ = setDisplayEnabledWithRetry(builtInID, enabled: true)
+        }
+
+        // Safe fallback: persist brightness recovery record BEFORE zeroing hardware backlight
+        if let getBr = dsGetBrightnessFn, let setBr = dsSetBrightnessFn {
+            var prev: Float = 0.5
+            let gotPrev = (getBr(builtInID, &prev) == 0)
+            let savedPrev = (gotPrev && prev > 0.01) ? prev : 0.5
+            onBeforeBuiltInSuppress?(BuiltInDisplaySuppressionRecord(
+                displayID: builtInID,
+                kind: .dimmedToZero,
+                previousBrightness: savedPrev
+            ))
+            if setBr(builtInID, 0.0) == 0 {
+                builtInSuppression = .dimmedToZero(displayID: builtInID, previousBrightness: savedPrev)
+            }
+        }
+    }
+
+    @discardableResult
+    private func restoreBuiltInDisplayLocked() -> Bool {
+        switch builtInSuppression {
+        case .none:
+            return true
+        case .disabledByCGS(let builtInID):
+            let ok = setDisplayEnabledWithRetry(builtInID, enabled: true)
+            if ok {
+                _ = waitForDisplayOnline(builtInID, online: true, timeoutMs: 250)
+                builtInSuppression = .none
+                return true
+            }
+            if CGDisplayIsOnline(builtInID) != 0 && CGDisplayIsActive(builtInID) != 0 {
+                builtInSuppression = .none
+                return true
+            }
+            return false
+        case .dimmedToZero(let builtInID, let previousBrightness):
+            guard let setBr = dsSetBrightnessFn else { return false }
+            let target = min(1.0, max(0.05, previousBrightness))
+            if setBr(builtInID, target) == 0 {
+                builtInSuppression = .none
+                return true
+            }
+            return false
+        }
+    }
+
+    private func setDisplayEnabledWithRetry(_ displayID: CGDirectDisplayID, enabled: Bool, attempts: Int = 3) -> Bool {
+        for attempt in 0..<max(1, attempts) {
+            if setDisplayEnabled(displayID, enabled: enabled) {
+                return true
+            }
+            if attempt + 1 < attempts {
+                usleep(50_000)
+            }
+        }
+        return false
+    }
+
+    private func setDisplayEnabled(_ displayID: CGDirectDisplayID, enabled: Bool) -> Bool {
+        guard let configureFn = configureDisplayEnabledFn else { return false }
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else {
+            return false
+        }
+        let err = configureFn(cfg, displayID, enabled)
+        guard err == .success else {
+            CGCancelDisplayConfiguration(cfg)
+            return false
+        }
+        return CGCompleteDisplayConfiguration(cfg, .forSession) == .success
+    }
+
+    private func waitForDisplayReady(_ displayID: CGDirectDisplayID, timeoutMs: Int) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(timeoutMs) / 1000.0
+        while true {
+            if CGDisplayIsOnline(displayID) != 0 && CGDisplayIsActive(displayID) != 0 {
+                return true
+            }
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                return false
+            }
+            usleep(25_000)
+        }
+    }
+
+    private func waitForDisplayOnline(_ displayID: CGDirectDisplayID, online expectedOnline: Bool, timeoutMs: Int) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(timeoutMs) / 1000.0
+        while true {
+            let isOnline = CGDisplayIsOnline(displayID) != 0
+            if isOnline == expectedOnline {
+                return true
+            }
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                return false
+            }
+            usleep(25_000)
+        }
+    }
+
+    private static func onlineBuiltInDisplayID() -> CGDirectDisplayID? {
+        for id in onlineDisplayIDs() where CGDisplayIsBuiltin(id) != 0 {
+            return id
+        }
+        return nil
     }
 
     private static func onlineDisplayIDs() -> [CGDirectDisplayID] {
@@ -373,6 +693,8 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
             var shouldNotify = false
             self.lock.lock()
             if self.generation == expectedGen && self.virtualDisplayObject != nil {
+                // Immediately restore built-in display if macOS unexpectedly tears down our virtual display
+                self.restoreBuiltInDisplayLocked()
                 self.virtualDisplayObject = nil
                 self.currentDisplayID = nil
                 self.currentSpec = nil

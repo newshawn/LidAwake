@@ -473,6 +473,7 @@ final class EyeCareBrightnessController {
     private var isKeyTapActive = false
     private var needsAccessibility = false
     private var isStopped = false
+    private var isBuiltInDisplaySuppressed = false
 
     // Fast lock-protected snapshot for synchronous Main-RunLoop CGEventTap callback
     private let tapLock = NSLock()
@@ -560,6 +561,15 @@ final class EyeCareBrightnessController {
         }
     }
 
+    /// Freezes EyeCare brightness/LUT reconciliation while LidAwake's clamshell virtual display suppresses the built-in panel,
+    /// preserving the user's `virtualBrightness` and preventing dimmedToZero fallback from being raised back to the 65% floor.
+    func setBuiltInDisplaySuppressed(_ suppressed: Bool) {
+        queue.sync {
+            guard !isStopped else { return }
+            setBuiltInDisplaySuppressedOnQueue(suppressed)
+        }
+    }
+
     func setEnabled(_ enabled: Bool, completion: ((Result<Void, EyeCareBrightnessError>) -> Void)? = nil) {
         queue.async { [weak self] in
             guard let self, !self.isStopped else { return }
@@ -599,6 +609,10 @@ final class EyeCareBrightnessController {
         reconcileModeOnQueue(triggerTapCheck: true)
     }
 
+    func setBuiltInDisplaySuppressedSyncForTesting(_ suppressed: Bool) {
+        setBuiltInDisplaySuppressedOnQueue(suppressed)
+    }
+
     // MARK: - Internal Queue Logic
 
     private func handleDisplayReconfigured() {
@@ -636,10 +650,33 @@ final class EyeCareBrightnessController {
         return .success(())
     }
 
+    private func setBuiltInDisplaySuppressedOnQueue(_ suppressed: Bool) {
+        guard suppressed != isBuiltInDisplaySuppressed else { return }
+        isBuiltInDisplaySuppressed = suppressed
+        if suppressed {
+            stopKeyTapOnQueue()
+            return
+        }
+        // Unsuppressed: restore EyeCare using the preserved `virtualBrightness` without adopting transient hardware brightness.
+        guard let did = backend.builtInDisplayID() else {
+            emitStateOnQueue()
+            return
+        }
+        if preferences.isEnabled && powerSource == .ac {
+            applyVirtualBrightnessOnQueue(displayID: did, target: virtualBrightness)
+            reconcileKeyTapOnQueue(displayID: did)
+            syncTapSnapshotOnQueue(displayID: did)
+        } else if isSoftwareDimmingActive {
+            restorePureHardwareOnQueue()
+        }
+        emitStateOnQueue()
+    }
+
     private func applyPowerSourceChangeOnQueue(_ newSource: PowerSourceKind) {
         let previous = powerSource
         powerSource = newSource
         guard previous != newSource else { return }
+        guard !isBuiltInDisplaySuppressed else { return }
 
         if newSource == .ac {
             // Battery -> AC: read current pure-hardware brightness as starting virtual target before raising to floor
@@ -660,7 +697,7 @@ final class EyeCareBrightnessController {
     }
 
     private func reconcileModeOnQueue(triggerTapCheck: Bool) {
-        guard !isStopped else { return }
+        guard !isStopped, !isBuiltInDisplaySuppressed else { return }
         guard let did = backend.builtInDisplayID() else {
             stopKeyTapOnQueue()
             isSoftwareDimmingActive = false

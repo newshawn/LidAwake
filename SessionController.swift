@@ -44,6 +44,36 @@ struct SessionLedger: Codable, Equatable {
     var protectionLocked: Bool = false
     var protectionReason: String? = nil
     var conflictNotice: String? = nil
+    var builtInSuppression: BuiltInDisplaySuppressionRecord? = nil
+
+    var disabledBuiltInDisplayID: UInt32? {
+        get { builtInSuppression?.displayID }
+        set {
+            if let id = newValue {
+                builtInSuppression = BuiltInDisplaySuppressionRecord(displayID: id, kind: .cgsDisabled, previousBrightness: nil)
+            } else {
+                builtInSuppression = nil
+            }
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case sessionID
+        case mode
+        case deadlineEpoch
+        case sleepDisabled
+        case batteryLowPower
+        case acLowPower
+        case pendingCooldownLowPowerRestore
+        case cooldownStartedEpoch
+        case pendingEmergencySleep
+        case protectionLocked
+        case protectionReason
+        case conflictNotice
+        case builtInSuppression
+        case disabledBuiltInDisplayID
+    }
 
     init() {}
 
@@ -62,6 +92,31 @@ struct SessionLedger: Codable, Equatable {
         protectionLocked = (try? c.decodeIfPresent(Bool.self, forKey: .protectionLocked)) ?? false
         protectionReason = try? c.decodeIfPresent(String.self, forKey: .protectionReason)
         conflictNotice = try? c.decodeIfPresent(String.self, forKey: .conflictNotice)
+        if let rec = try? c.decodeIfPresent(BuiltInDisplaySuppressionRecord.self, forKey: .builtInSuppression) {
+            builtInSuppression = rec
+        } else if let legacyID = try? c.decodeIfPresent(UInt32.self, forKey: .disabledBuiltInDisplayID) {
+            builtInSuppression = BuiltInDisplaySuppressionRecord(displayID: legacyID, kind: .cgsDisabled, previousBrightness: nil)
+        } else {
+            builtInSuppression = nil
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(schemaVersion, forKey: .schemaVersion)
+        try c.encode(sessionID, forKey: .sessionID)
+        try c.encode(mode, forKey: .mode)
+        try c.encodeIfPresent(deadlineEpoch, forKey: .deadlineEpoch)
+        try c.encode(sleepDisabled, forKey: .sleepDisabled)
+        try c.encode(batteryLowPower, forKey: .batteryLowPower)
+        try c.encode(acLowPower, forKey: .acLowPower)
+        try c.encode(pendingCooldownLowPowerRestore, forKey: .pendingCooldownLowPowerRestore)
+        try c.encodeIfPresent(cooldownStartedEpoch, forKey: .cooldownStartedEpoch)
+        try c.encode(pendingEmergencySleep, forKey: .pendingEmergencySleep)
+        try c.encode(protectionLocked, forKey: .protectionLocked)
+        try c.encodeIfPresent(protectionReason, forKey: .protectionReason)
+        try c.encodeIfPresent(conflictNotice, forKey: .conflictNotice)
+        try c.encodeIfPresent(builtInSuppression, forKey: .builtInSuppression)
     }
 
     var hasAnyPendingRestore: Bool {
@@ -79,12 +134,29 @@ struct LidAwakePreferences: Codable, Equatable {
     var protectOnLowBattery: Bool = true
     var lowBatteryThreshold: Int = 20
     var lowBatteryWarningThreshold: Int = 25
-    var clamshellVirtualDisplayEnabled: Bool = false
+    var clamshellVirtualDisplayMode: ClamshellVirtualDisplayMode = .autoOnRemote
     var virtualDisplayResolution: VirtualDisplayResolutionPreset = .balanced1440x900
     var virtualDisplayRefreshRate: VirtualDisplayRefreshRate = .hz30
 
+    var clamshellVirtualDisplayEnabled: Bool {
+        get { clamshellVirtualDisplayMode.isEnabled }
+        set { clamshellVirtualDisplayMode = newValue ? .alwaysOnClosed : .off }
+    }
+
     var virtualDisplaySpec: VirtualDisplaySpec {
         VirtualDisplaySpec(resolution: virtualDisplayResolution, refreshRate: virtualDisplayRefreshRate)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case autoLowPower
+        case protectOnCriticalThermal
+        case protectOnLowBattery
+        case lowBatteryThreshold
+        case lowBatteryWarningThreshold
+        case clamshellVirtualDisplayMode
+        case clamshellVirtualDisplayEnabled
+        case virtualDisplayResolution
+        case virtualDisplayRefreshRate
     }
 
     init(
@@ -93,7 +165,8 @@ struct LidAwakePreferences: Codable, Equatable {
         protectOnLowBattery: Bool = true,
         lowBatteryThreshold: Int = 20,
         lowBatteryWarningThreshold: Int = 25,
-        clamshellVirtualDisplayEnabled: Bool = false,
+        clamshellVirtualDisplayMode: ClamshellVirtualDisplayMode = .autoOnRemote,
+        clamshellVirtualDisplayEnabled: Bool? = nil,
         virtualDisplayResolution: VirtualDisplayResolutionPreset = .balanced1440x900,
         virtualDisplayRefreshRate: VirtualDisplayRefreshRate = .hz30
     ) {
@@ -102,7 +175,11 @@ struct LidAwakePreferences: Codable, Equatable {
         self.protectOnLowBattery = protectOnLowBattery
         self.lowBatteryThreshold = lowBatteryThreshold
         self.lowBatteryWarningThreshold = lowBatteryWarningThreshold
-        self.clamshellVirtualDisplayEnabled = clamshellVirtualDisplayEnabled
+        if let legacyEnabled = clamshellVirtualDisplayEnabled {
+            self.clamshellVirtualDisplayMode = legacyEnabled ? .alwaysOnClosed : .off
+        } else {
+            self.clamshellVirtualDisplayMode = clamshellVirtualDisplayMode
+        }
         self.virtualDisplayResolution = virtualDisplayResolution
         self.virtualDisplayRefreshRate = virtualDisplayRefreshRate
     }
@@ -114,9 +191,28 @@ struct LidAwakePreferences: Codable, Equatable {
         protectOnLowBattery = (try? c.decodeIfPresent(Bool.self, forKey: .protectOnLowBattery)) ?? true
         lowBatteryThreshold = (try? c.decodeIfPresent(Int.self, forKey: .lowBatteryThreshold)) ?? 20
         lowBatteryWarningThreshold = (try? c.decodeIfPresent(Int.self, forKey: .lowBatteryWarningThreshold)) ?? 25
-        clamshellVirtualDisplayEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .clamshellVirtualDisplayEnabled)) ?? false
+        if let mode = try? c.decodeIfPresent(ClamshellVirtualDisplayMode.self, forKey: .clamshellVirtualDisplayMode) {
+            clamshellVirtualDisplayMode = mode
+        } else if let legacyEnabled = try? c.decodeIfPresent(Bool.self, forKey: .clamshellVirtualDisplayEnabled) {
+            clamshellVirtualDisplayMode = legacyEnabled ? .alwaysOnClosed : .off
+        } else {
+            clamshellVirtualDisplayMode = .autoOnRemote
+        }
         virtualDisplayResolution = (try? c.decodeIfPresent(VirtualDisplayResolutionPreset.self, forKey: .virtualDisplayResolution)) ?? .balanced1440x900
         virtualDisplayRefreshRate = (try? c.decodeIfPresent(VirtualDisplayRefreshRate.self, forKey: .virtualDisplayRefreshRate)) ?? .hz30
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(autoLowPower, forKey: .autoLowPower)
+        try c.encode(protectOnCriticalThermal, forKey: .protectOnCriticalThermal)
+        try c.encode(protectOnLowBattery, forKey: .protectOnLowBattery)
+        try c.encode(lowBatteryThreshold, forKey: .lowBatteryThreshold)
+        try c.encode(lowBatteryWarningThreshold, forKey: .lowBatteryWarningThreshold)
+        try c.encode(clamshellVirtualDisplayMode, forKey: .clamshellVirtualDisplayMode)
+        try c.encode(clamshellVirtualDisplayMode.isEnabled, forKey: .clamshellVirtualDisplayEnabled)
+        try c.encode(virtualDisplayResolution, forKey: .virtualDisplayResolution)
+        try c.encode(virtualDisplayRefreshRate, forKey: .virtualDisplayRefreshRate)
     }
 }
 
@@ -171,6 +267,7 @@ protocol SessionBackend: AnyObject {
     func requestDisplaySleep() -> Result<Void, PowerEngineError>
     func requestSystemSleep() -> Result<Void, PowerEngineError>
     func readDisplaySleepPreventers() -> [String]
+    func readActiveRemoteControlClient() -> String?
     func nowDate() -> Date
     func monotonicUptime() -> TimeInterval
 }
@@ -200,6 +297,10 @@ final class LivePowerBackend: SessionBackend {
 
     func readDisplaySleepPreventers() -> [String] {
         HardwarePowerReader.readDisplaySleepPreventers()
+    }
+
+    func readActiveRemoteControlClient() -> String? {
+        HardwarePowerReader.readActiveRemoteControlClient()
     }
 
     func nowDate() -> Date {
@@ -251,21 +352,27 @@ final class SessionController {
     private var isRemovingSudoers = false
     private var virtualDisplayStatus: VirtualDisplayRuntimeStatus = .disabled
     private var suppressVirtualDisplayRetryUntilReset = false
+    private var activeRemoteControlClient: String? = nil
+    private var lastRemoteControlSeenUptime: TimeInterval? = nil
 
     var onStateChanged: ((SessionUIState) -> Void)?
     var onVirtualDisplayUnexpectedlyTerminated: (() -> Void)?
+    var onBuiltInDisplaySuppressionChanged: ((Bool) -> Void)?
 
     static let cooldownRestoreDelay: TimeInterval = 5 * 60
     static let maxHealsPerMinute = 3
+    static let remoteDisconnectGraceSeconds: TimeInterval = 20.0
 
     init(
         backend: SessionBackend,
         storage: LedgerStorage,
-        onVirtualDisplayUnexpectedlyTerminated: (() -> Void)? = nil
+        onVirtualDisplayUnexpectedlyTerminated: (() -> Void)? = nil,
+        onBuiltInDisplaySuppressionChanged: ((Bool) -> Void)? = nil
     ) {
         self.backend = backend
         self.storage = storage
         self.onVirtualDisplayUnexpectedlyTerminated = onVirtualDisplayUnexpectedlyTerminated
+        self.onBuiltInDisplaySuppressionChanged = onBuiltInDisplaySuppressionChanged
         self.preferences = storage.loadPreferences() ?? LidAwakePreferences()
         self.ledger = storage.loadLedger() ?? SessionLedger()
         self.snapshot = backend.readSnapshot(includeCustomPmset: true)
@@ -321,6 +428,15 @@ final class SessionController {
             storage.saveLedger(ledger)
         } else if let deadline = ledger.deadlineEpoch, backend.nowDate().timeIntervalSince1970 >= deadline {
             handleDeadlineExpired()
+        }
+
+        // Crash recovery safety: if a prior session crashed while built-in display was suppressed (CGS disabled or dimmed to zero), restore it first.
+        if let staleSuppression = ledger.builtInSuppression {
+            if backend.virtualDisplayDriver.restoreBuiltInDisplayIfNeeded(record: staleSuppression) {
+                ledger.builtInSuppression = nil
+                storage.saveLedger(ledger)
+                onBuiltInDisplaySuppressionChanged?(false)
+            }
         }
 
         evaluateThermalAndBatteryHazards()
@@ -860,12 +976,12 @@ final class SessionController {
     }
 
     func updatePreferences(_ mutate: (inout LidAwakePreferences) -> Void) {
-        let oldEnabled = preferences.clamshellVirtualDisplayEnabled
+        let oldMode = preferences.clamshellVirtualDisplayMode
         let oldSpec = preferences.virtualDisplaySpec
         let oldAutoLowPower = preferences.autoLowPower
         mutate(&preferences)
         storage.savePreferences(preferences)
-        if oldEnabled != preferences.clamshellVirtualDisplayEnabled || oldSpec != preferences.virtualDisplaySpec {
+        if oldMode != preferences.clamshellVirtualDisplayMode || oldSpec != preferences.virtualDisplaySpec {
             suppressVirtualDisplayRetryUntilReset = false
         }
         if oldAutoLowPower != preferences.autoLowPower {
@@ -882,8 +998,10 @@ final class SessionController {
     }
 
     func shutdownForTermination() {
-        backend.virtualDisplayDriver.destroy()
-        virtualDisplayStatus = preferences.clamshellVirtualDisplayEnabled ? .standbyOpenLid : .disabled
+        teardownVirtualDisplay(requestSleepAfterIfClosed: false)
+        activeRemoteControlClient = nil
+        lastRemoteControlSeenUptime = nil
+        virtualDisplayStatus = preferences.clamshellVirtualDisplayMode.isEnabled ? .standbyOpenLid : .disabled
     }
 
     func handleDisplayReconfiguration() {
@@ -894,8 +1012,15 @@ final class SessionController {
 
     func handleVirtualDisplayUnexpectedTermination() {
         refreshSnapshot(includeCustomPmset: false)
+        if !backend.virtualDisplayDriver.isBuiltInDisplaySuppressed {
+            if ledger.builtInSuppression != nil {
+                ledger.builtInSuppression = nil
+                storage.saveLedger(ledger)
+            }
+            onBuiltInDisplaySuppressionChanged?(false)
+        }
         // Guard against stale async callbacks arriving after lid open, mode switch, disable, protection lock, external screen attach, or fresh remount.
-        guard preferences.clamshellVirtualDisplayEnabled,
+        guard preferences.clamshellVirtualDisplayMode.isEnabled,
               ledger.mode == .caffeine,
               !ledger.protectionLocked,
               snapshot.clamshellClosed == .yes,
@@ -1000,6 +1125,19 @@ final class SessionController {
     }
 
     func handleScreensDidWake() {
+        // Refresh clamshell state first so a lid-open wake racing ahead of IOPMrootDomain never mounts on stale .yes.
+        refreshSnapshot(includeCustomPmset: false)
+        lastClamshellClosed = snapshot.clamshellClosed
+
+        // Immediate auto-mount hook: if closed-lid caffeine screen was woken by an incoming remote session (e.g., UU Remote),
+        // mount the 30Hz virtual display and shut off the physical built-in panel right away.
+        if ledger.mode == .caffeine,
+           !ledger.protectionLocked,
+           preferences.clamshellVirtualDisplayMode == .autoOnRemote,
+           (snapshot.clamshellClosed == .yes || virtualDisplayStatus.isActive) {
+            syncVirtualDisplayIfNeeded()
+        }
+
         let elapsed = backend.monotonicUptime() - lastDisplaySleepRequestUptime
         if elapsed >= 0 && elapsed < 15.0 {
             let preventers = backend.readDisplaySleepPreventers()
@@ -1008,6 +1146,25 @@ final class SessionController {
             }
         }
         emitState()
+    }
+
+    /// Lightweight periodic poll invoked only while closed-lid caffeine (or an active virtual display) is in `.autoOnRemote` mode.
+    func pollRemoteControlSession() {
+        guard ledger.mode == .caffeine,
+              !ledger.protectionLocked,
+              preferences.clamshellVirtualDisplayMode == .autoOnRemote else {
+            return
+        }
+        refreshSnapshot(includeCustomPmset: false)
+        lastClamshellClosed = snapshot.clamshellClosed
+        guard snapshot.clamshellClosed == .yes || virtualDisplayStatus.isActive else {
+            return
+        }
+        let prevStatus = virtualDisplayStatus
+        syncVirtualDisplayIfNeeded()
+        if virtualDisplayStatus != prevStatus {
+            emitState()
+        }
     }
 
     func handleSystemDidWake() {
@@ -1070,6 +1227,15 @@ final class SessionController {
             _ = restoreManagedLowPowerModes(allowInteractivePrompt: false)
         } else if !ledger.pendingCooldownLowPowerRestore && hasManagedOrPendingACLowPower {
             _ = restoreManagedLowPowerModes(allowInteractivePrompt: false, includeBattery: false)
+        }
+
+        if let pendingSuppression = ledger.builtInSuppression,
+           backend.virtualDisplayDriver.activeDisplayID == nil {
+            if backend.virtualDisplayDriver.restoreBuiltInDisplayIfNeeded(record: pendingSuppression) {
+                ledger.builtInSuppression = nil
+                storage.saveLedger(ledger)
+                onBuiltInDisplaySuppressionChanged?(false)
+            }
         }
 
         evaluateThermalAndBatteryHazards()
@@ -1576,41 +1742,106 @@ final class SessionController {
         )
     }
 
+    private func teardownVirtualDisplay(requestSleepAfterIfClosed: Bool) {
+        let driver = backend.virtualDisplayDriver
+        let previousVirtualID = driver.activeDisplayID
+        let wasActive = (previousVirtualID != nil || driver.isBuiltInDisplaySuppressed)
+        let wasFailed: Bool
+        if case .failed = virtualDisplayStatus {
+            wasFailed = true
+        } else {
+            wasFailed = false
+        }
+
+        let restored = driver.destroy()
+        if wasActive && restored {
+            if ledger.builtInSuppression != nil {
+                ledger.builtInSuppression = nil
+                storage.saveLedger(ledger)
+            }
+            onBuiltInDisplaySuppressionChanged?(false)
+        }
+
+        if requestSleepAfterIfClosed,
+           (wasActive || wasFailed),
+           ledger.mode == .caffeine,
+           !ledger.protectionLocked,
+           snapshot.clamshellClosed == .yes,
+           !driver.hasOtherNonBuiltInOnlineDisplay(excluding: previousVirtualID) {
+            _ = backend.requestDisplaySleep()
+        }
+    }
+
     private func syncVirtualDisplayIfNeeded() {
         let driver = backend.virtualDisplayDriver
+        let mode = preferences.clamshellVirtualDisplayMode
 
-        guard preferences.clamshellVirtualDisplayEnabled else {
-            driver.destroy()
+        guard mode != .off else {
+            activeRemoteControlClient = nil
+            lastRemoteControlSeenUptime = nil
             suppressVirtualDisplayRetryUntilReset = false
+            teardownVirtualDisplay(requestSleepAfterIfClosed: true)
             virtualDisplayStatus = .disabled
             return
         }
 
         if ledger.protectionLocked {
-            driver.destroy()
+            activeRemoteControlClient = nil
+            lastRemoteControlSeenUptime = nil
+            teardownVirtualDisplay(requestSleepAfterIfClosed: false)
             virtualDisplayStatus = .standbyProtectionLocked
             return
         }
 
         guard ledger.mode == .caffeine else {
-            driver.destroy()
+            activeRemoteControlClient = nil
+            lastRemoteControlSeenUptime = nil
+            teardownVirtualDisplay(requestSleepAfterIfClosed: false)
             virtualDisplayStatus = .standbyNormalMode
             return
         }
 
         guard snapshot.clamshellClosed == .yes else {
-            driver.destroy()
+            activeRemoteControlClient = nil
+            lastRemoteControlSeenUptime = nil
             suppressVirtualDisplayRetryUntilReset = false
+            teardownVirtualDisplay(requestSleepAfterIfClosed: false)
             virtualDisplayStatus = .standbyOpenLid
             return
         }
 
         // If another non-built-in display (e.g. physical monitor or third-party virtual screen) is already online,
-        // do not stack a duplicate virtual screen on top of it.
+        // do not stack a duplicate virtual screen on top of it or touch the built-in display.
         if driver.hasOtherNonBuiltInOnlineDisplay(excluding: driver.activeDisplayID) {
-            driver.destroy()
+            activeRemoteControlClient = nil
+            lastRemoteControlSeenUptime = nil
+            teardownVirtualDisplay(requestSleepAfterIfClosed: false)
             virtualDisplayStatus = .skippedExternalDisplayPresent
             return
+        }
+
+        if mode == .autoOnRemote {
+            let now = backend.monotonicUptime()
+            if let remoteClient = backend.readActiveRemoteControlClient() {
+                activeRemoteControlClient = remoteClient
+                lastRemoteControlSeenUptime = now
+            } else {
+                if driver.activeDisplayID != nil,
+                   let lastSeen = lastRemoteControlSeenUptime,
+                   now - lastSeen < Self.remoteDisconnectGraceSeconds {
+                    // Within disconnect grace period: keep virtual display steady to avoid flicker on brief reconnects.
+                    return
+                }
+                activeRemoteControlClient = nil
+                lastRemoteControlSeenUptime = nil
+                suppressVirtualDisplayRetryUntilReset = false
+                teardownVirtualDisplay(requestSleepAfterIfClosed: true)
+                virtualDisplayStatus = .standbyWaitingForRemote
+                return
+            }
+        } else {
+            activeRemoteControlClient = nil
+            lastRemoteControlSeenUptime = nil
         }
 
         if suppressVirtualDisplayRetryUntilReset {
@@ -1620,13 +1851,42 @@ final class SessionController {
         }
 
         let spec = preferences.virtualDisplaySpec
-        let res = driver.createOrUpdate(spec: spec) { [weak self] in
-            self?.onVirtualDisplayUnexpectedlyTerminated?()
-        }
+        let res = driver.createOrUpdate(
+            spec: spec,
+            suppressBuiltIn: true,
+            onBeforeBuiltInSuppress: { [weak self] record in
+                guard let self else { return }
+                self.onBuiltInDisplaySuppressionChanged?(true)
+                self.ledger.builtInSuppression = record
+                self.storage.saveLedger(self.ledger)
+            },
+            onUnexpectedTermination: { [weak self] in
+                self?.onVirtualDisplayUnexpectedlyTerminated?()
+            }
+        )
         switch res {
         case .success(let displayID):
-            virtualDisplayStatus = .active(displayID: displayID, spec: spec)
+            if !driver.isBuiltInDisplaySuppressed {
+                if ledger.builtInSuppression != nil {
+                    ledger.builtInSuppression = nil
+                    storage.saveLedger(ledger)
+                }
+                onBuiltInDisplaySuppressionChanged?(false)
+            }
+            virtualDisplayStatus = .active(
+                displayID: displayID,
+                spec: spec,
+                builtInOff: driver.isBuiltInDisplaySuppressed,
+                remoteClient: activeRemoteControlClient
+            )
         case .failure(let err):
+            if !driver.isBuiltInDisplaySuppressed {
+                if ledger.builtInSuppression != nil {
+                    ledger.builtInSuppression = nil
+                    storage.saveLedger(ledger)
+                }
+                onBuiltInDisplaySuppressionChanged?(false)
+            }
             suppressVirtualDisplayRetryUntilReset = true
             virtualDisplayStatus = .failed(err.localizedDescription)
         }
