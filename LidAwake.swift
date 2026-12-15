@@ -121,9 +121,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var powerMonitorState = PowerMonitorUIState()
     private let wpsCleanerController = WPSAutoCleanerController()
     private var wpsCleanerState = WPSCleanerUIState()
-    private let eyeCareController = EyeCareBrightnessController()
-    private var eyeCareState = EyeCareBrightnessUIState()
-    private let eyeCareHUDController = EyeCareBrightnessHUDController()
     private let appUninstallerWindowManager = AppUninstallerWindowManager()
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isTogglingTrayItems = false
@@ -150,7 +147,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var sleepDisplayNowItem: NSMenuItem!
     private var lowPowerModeItem: NSMenuItem!
     private var cleanKeyboardItem: NSMenuItem!
-    private var eyeCareToggleItem: NSMenuItem!
 
     // Clamshell Virtual Display Submenu
     private var virtualDisplayMenuItem: NSMenuItem!
@@ -226,19 +222,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         wpsCleanerController.onStateChanged = { [weak self] cleanerState in
             self?.applyWPSCleanerState(cleanerState)
         }
-        eyeCareController.onStateChanged = { [weak self] eyeState in
-            self?.applyEyeCareBrightnessState(eyeState)
-        }
-        eyeCareController.onHUDFeedback = { [weak self] payload in
-            self?.eyeCareHUDController.show(payload)
-        }
         setupWorkspaceObservers()
         powerMonitorController.start()
         applyPowerMonitorState(powerMonitorController.state)
         wpsCleanerController.start()
         applyWPSCleanerState(wpsCleanerController.state)
-        eyeCareController.start()
-        applyEyeCareBrightnessState(eyeCareController.state)
 
         engineQueue.async { [weak self] in
             guard let self else { return }
@@ -249,9 +237,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self?.engineQueue.async {
                         self?.controller?.handleVirtualDisplayUnexpectedTermination()
                     }
-                },
-                onBuiltInDisplaySuppressionChanged: { [weak self] suppressed in
-                    self?.eyeCareController.setBuiltInDisplaySuppressed(suppressed)
                 }
             )
             ctrl.onStateChanged = { [weak self] state in
@@ -320,7 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
         workspaceObservers.removeAll()
-        // Restore any suppressed built-in display and tear down virtual display FIRST so EyeCare restores LUT cleanly.
+        // Restore any suppressed built-in display and tear down virtual display before exiting.
         engineQueue.sync {
             self.backgroundTimer?.cancel()
             self.backgroundTimer = nil
@@ -332,8 +317,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.eventMonitor = nil
             self.controller?.shutdownForTermination()
         }
-        eyeCareController.stop()
-        eyeCareHUDController.dismiss()
         wpsCleanerController.stop()
         powerMonitorController.stop()
         inputSourceGuardController.stop()
@@ -512,15 +495,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cleanKeyboardItem.target = self
         cleanKeyboardItem.image = menuIcon("keyboard")
         menu.addItem(cleanKeyboardItem)
-
-        eyeCareToggleItem = NSMenuItem(
-            title: "插电防频闪调光（65% 硬件托底）",
-            action: #selector(toggleEyeCareBrightness),
-            keyEquivalent: ""
-        )
-        eyeCareToggleItem.target = self
-        eyeCareToggleItem.image = menuIcon("eye")
-        menu.addItem(eyeCareToggleItem)
 
         virtualDisplayMenuItem = NSMenuItem(title: "合盖远控虚拟屏", action: nil, keyEquivalent: "")
         virtualDisplayMenuItem.image = menuIcon("display.2")
@@ -907,7 +881,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             launchAtLoginItem.state = launchAtLogin ? .on : .off
         }
         inputSourceGuardController.refresh()
-        eyeCareController.refresh()
         refreshMenuBarToolsUI()
         if powerMonitorState.isEnabled {
             powerCardView.update(state: powerMonitorState)
@@ -933,7 +906,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         latestState = state
         lastLaunchAtLoginState = launchAtLogin
-        eyeCareController.handlePowerSourceChanged(state.snapshot.powerSource)
         updateStatusButton(state)
         updateMenuItems(state, launchAtLogin: launchAtLogin)
     }
@@ -1481,7 +1453,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         workspaceObservers.append(
             nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.powerMonitorController.setDisplayAsleep(false)
-                self?.eyeCareController.handleSystemOrScreenWake()
             }
         )
         workspaceObservers.append(
@@ -1493,7 +1464,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.powerMonitorController.setSystemAsleep(false)
                 self?.wpsCleanerController.handleSystemDidWake()
-                self?.eyeCareController.handleSystemOrScreenWake()
             }
         )
         workspaceObservers.append(
@@ -1534,59 +1504,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func cleanWPSNow() {
         wpsCleanerController.cleanNow()
-    }
-
-    // MARK: - AC Anti-PWM Floor Brightness Actions
-
-    @objc private func toggleEyeCareBrightness() {
-        let targetEnabled = !eyeCareState.isEnabled
-        eyeCareController.setEnabled(targetEnabled) { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .success:
-                break
-            case .failure(.accessibilityPermissionDenied):
-                self.presentAntiPWMAccessibilityAlert()
-            case .failure(let err):
-                self.showAlert(
-                    title: targetEnabled ? "开启插电防频闪调光失败" : "关闭插电防频闪调光失败",
-                    message: err.localizedDescription
-                )
-            }
-        }
-    }
-
-    private func presentAntiPWMAccessibilityAlert() {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "授予「辅助功能」权限以接管插电 F1/F2 调光"
-        alert.informativeText = "插电防频闪调光已开启（硬件托底已生效）。\n\n在「隐私与安全性 → 辅助功能」中勾选 LidAwake 后，插电且鼠标位于内置屏时按 F1/F2 即可在 65% 以下无缝软件降亮、65% 以上纯硬件调光；鼠标移到外接屏照常放行给 BetterDisplay，拔电切电池自动停用监听。"
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "打开系统设置")
-        alert.addButton(withTitle: "稍后再说")
-        if alert.runModal() == .alertFirstButtonReturn {
-            _ = keyboardCleaningController.isAccessibilityTrusted(prompt: true)
-            LiveKeyboardBlockerBackend.openAccessibilitySettings()
-        }
-    }
-
-    private func applyEyeCareBrightnessState(_ newState: EyeCareBrightnessUIState) {
-        eyeCareState = newState
-        eyeCareToggleItem.state = newState.isEnabled ? .on : .off
-        let floorPct = Int(round(newState.hardwareFloor * 100.0))
-        if !newState.isEnabled {
-            eyeCareToggleItem.title = "插电防频闪调光（\(floorPct)% 硬件托底）"
-        } else if !newState.isOnAC {
-            eyeCareToggleItem.title = "插电防频闪调光（电池中 · 纯硬件省电）"
-        } else if newState.needsAccessibilityPermission {
-            eyeCareToggleItem.title = "插电防频闪调光（⚠️ 待授权辅助功能接管 F1/F2）"
-        } else if newState.isSoftwareDimmingActive {
-            let pct = Int(round(newState.virtualBrightness * 100.0))
-            eyeCareToggleItem.title = "插电防频闪调光（\(pct)% · 硬件 \(floorPct)% 托底）"
-        } else {
-            let pct = Int(round(newState.virtualBrightness * 100.0))
-            eyeCareToggleItem.title = "插电防频闪调光（\(pct)% · ≥\(floorPct)% 纯硬件）"
-        }
     }
 
     private func applyWPSCleanerState(_ newState: WPSCleanerUIState) {
@@ -1930,7 +1847,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             • 输入法保护：在密码框或锁屏触发系统强制切到 ABC 且未自动切回时，离开后立即自动恢复原输入法；平时手动切 ABC 绝不干预。
             • 功耗监测：显式开启后在菜单栏以双行小字实时拆解「屏幕 + 屏幕外」功耗（或切为「剩余续航 + 整机功耗」），展开菜单展示实时 / 近 1 分钟 / 近 5 分钟均耗、电池剩余能量与续航/充电时长估算、双色 5 分钟折线图、多子轨硬件占比与 Top 3 活跃应用；关闭后零后台采样。
             • WPS 后台清理：离开前台满 15 分钟自动优雅退出 WPS 并清光 wpscloudsvr / wpsbackend 等后台云进程（默认保护未保存文档不丢稿）；手动 ⌘Q 退出 WPS 时也会自动一并清光残留后台。
-            • 插电防频闪调光：插电时内置屏低于 65% 自动将硬件背光托底在 65% 避开低占空比强 PWM，并用线性光 1D LUT 平滑降亮（≥65% 纯原厂硬件调光，鼠标移至外接屏放行 BetterDisplay）；拔电切电池瞬间无缝还原纯硬件调光保续航。
             • 合盖远控虚拟屏：默认「远控时自动开启」——平时合盖纯熄屏零开销，当检测到 UU 远程等远控连入时自动挂载 HiDPI 虚拟屏（默认 1440×900 @ 30Hz，可随时切换分辨率与 30/60Hz）并临时下线物理内置屏使背光归零；远控断开（缓冲 20 秒）后自动恢复并重新熄屏，开盖、切回正常模式或保护休眠时立即恢复物理屏并销毁虚拟屏。也可切换为「合盖始终开启」或「关闭」。
 
             【安全底线】

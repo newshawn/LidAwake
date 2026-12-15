@@ -49,7 +49,6 @@ if [[ "$MODE" == "test" ]]; then
     "$SCRIPT_DIR/PowerMonitor.swift" \
     "$SCRIPT_DIR/PowerDashboardView.swift" \
     "$SCRIPT_DIR/IdleAppReaper.swift" \
-    "$SCRIPT_DIR/EyeCareBrightness.swift" \
     "$SCRIPT_DIR/AppUninstaller.swift" \
     "$SCRIPT_DIR/AppUninstallerWindow.swift" \
     "$SCRIPT_DIR/Tests/LidAwakeTests.swift" \
@@ -78,7 +77,6 @@ if [[ "$MODE" == "test-tsan" ]]; then
     "$SCRIPT_DIR/PowerMonitor.swift" \
     "$SCRIPT_DIR/PowerDashboardView.swift" \
     "$SCRIPT_DIR/IdleAppReaper.swift" \
-    "$SCRIPT_DIR/EyeCareBrightness.swift" \
     "$SCRIPT_DIR/AppUninstaller.swift" \
     "$SCRIPT_DIR/AppUninstallerWindow.swift" \
     "$SCRIPT_DIR/Tests/LidAwakeTests.swift" \
@@ -108,7 +106,6 @@ swiftc \
   "$SCRIPT_DIR/PowerMonitor.swift" \
   "$SCRIPT_DIR/PowerDashboardView.swift" \
   "$SCRIPT_DIR/IdleAppReaper.swift" \
-  "$SCRIPT_DIR/EyeCareBrightness.swift" \
   "$SCRIPT_DIR/AppUninstaller.swift" \
   "$SCRIPT_DIR/AppUninstallerWindow.swift" \
   "$SCRIPT_DIR/LidAwake.swift" \

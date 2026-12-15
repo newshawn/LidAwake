@@ -357,7 +357,6 @@ final class SessionController {
 
     var onStateChanged: ((SessionUIState) -> Void)?
     var onVirtualDisplayUnexpectedlyTerminated: (() -> Void)?
-    var onBuiltInDisplaySuppressionChanged: ((Bool) -> Void)?
 
     static let cooldownRestoreDelay: TimeInterval = 5 * 60
     static let maxHealsPerMinute = 3
@@ -366,13 +365,11 @@ final class SessionController {
     init(
         backend: SessionBackend,
         storage: LedgerStorage,
-        onVirtualDisplayUnexpectedlyTerminated: (() -> Void)? = nil,
-        onBuiltInDisplaySuppressionChanged: ((Bool) -> Void)? = nil
+        onVirtualDisplayUnexpectedlyTerminated: (() -> Void)? = nil
     ) {
         self.backend = backend
         self.storage = storage
         self.onVirtualDisplayUnexpectedlyTerminated = onVirtualDisplayUnexpectedlyTerminated
-        self.onBuiltInDisplaySuppressionChanged = onBuiltInDisplaySuppressionChanged
         self.preferences = storage.loadPreferences() ?? LidAwakePreferences()
         self.ledger = storage.loadLedger() ?? SessionLedger()
         self.snapshot = backend.readSnapshot(includeCustomPmset: true)
@@ -435,7 +432,6 @@ final class SessionController {
             if backend.virtualDisplayDriver.restoreBuiltInDisplayIfNeeded(record: staleSuppression) {
                 ledger.builtInSuppression = nil
                 storage.saveLedger(ledger)
-                onBuiltInDisplaySuppressionChanged?(false)
             }
         }
 
@@ -1017,7 +1013,6 @@ final class SessionController {
                 ledger.builtInSuppression = nil
                 storage.saveLedger(ledger)
             }
-            onBuiltInDisplaySuppressionChanged?(false)
         }
         // Guard against stale async callbacks arriving after lid open, mode switch, disable, protection lock, external screen attach, or fresh remount.
         guard preferences.clamshellVirtualDisplayMode.isEnabled,
@@ -1234,7 +1229,6 @@ final class SessionController {
             if backend.virtualDisplayDriver.restoreBuiltInDisplayIfNeeded(record: pendingSuppression) {
                 ledger.builtInSuppression = nil
                 storage.saveLedger(ledger)
-                onBuiltInDisplaySuppressionChanged?(false)
             }
         }
 
@@ -1759,7 +1753,6 @@ final class SessionController {
                 ledger.builtInSuppression = nil
                 storage.saveLedger(ledger)
             }
-            onBuiltInDisplaySuppressionChanged?(false)
         }
 
         if requestSleepAfterIfClosed,
@@ -1856,7 +1849,6 @@ final class SessionController {
             suppressBuiltIn: true,
             onBeforeBuiltInSuppress: { [weak self] record in
                 guard let self else { return }
-                self.onBuiltInDisplaySuppressionChanged?(true)
                 self.ledger.builtInSuppression = record
                 self.storage.saveLedger(self.ledger)
             },
@@ -1871,7 +1863,6 @@ final class SessionController {
                     ledger.builtInSuppression = nil
                     storage.saveLedger(ledger)
                 }
-                onBuiltInDisplaySuppressionChanged?(false)
             }
             virtualDisplayStatus = .active(
                 displayID: displayID,
@@ -1885,7 +1876,6 @@ final class SessionController {
                     ledger.builtInSuppression = nil
                     storage.saveLedger(ledger)
                 }
-                onBuiltInDisplaySuppressionChanged?(false)
             }
             suppressVirtualDisplayRetryUntilReset = true
             virtualDisplayStatus = .failed(err.localizedDescription)
