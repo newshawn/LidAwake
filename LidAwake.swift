@@ -426,7 +426,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(normalModeItem)
 
         caffeineModeItem = NSMenuItem(
-            title: "咖啡因模式（开盖不休眠 · 合盖低功耗熄屏）",
+            title: "咖啡因模式（开盖不休眠 · 离电合盖省电）",
             action: #selector(selectCaffeineMode),
             keyEquivalent: "t"
         )
@@ -557,7 +557,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let settingsSubmenu = NSMenu()
 
         autoLowPowerItem = NSMenuItem(
-            title: "合盖时自动开启低功耗（开盖自动恢复）",
+            title: "离电合盖时自动开启低功耗（开盖或插电恢复）",
             action: #selector(toggleAutoLowPower),
             keyEquivalent: ""
         )
@@ -918,7 +918,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if state.mode == .caffeine {
             symbolName = "cup.and.saucer.fill"
             pointSize = 15
-            tooltip = "LidAwake：咖啡因模式（开盖满血 · 合盖低功耗熄屏）"
+            tooltip = "LidAwake：咖啡因模式（开盖与插电满血 · 离电合盖低功耗）"
         } else if state.externalSleepDisabledDetected {
             symbolName = "exclamationmark.circle.fill"
             pointSize = 14
@@ -1030,7 +1030,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if state.externalSleepDisabledDetected {
             caffeineModeItem.title = "接管为咖啡因模式（开启温控与低电保护）"
         } else {
-            caffeineModeItem.title = "咖啡因模式（开盖不休眠 · 合盖低功耗熄屏）"
+            caffeineModeItem.title = "咖啡因模式（开盖不休眠 · 离电合盖省电）"
         }
 
         let powerLabel: String
@@ -1876,7 +1876,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             • 月亮（正常模式）：系统默认，合盖就睡。
             • 咖啡杯（咖啡因模式）：
               - 开盖时：不休眠、保持满血正常用（放桌面想黑屏可点「立即熄屏」，摸触控板即亮）。
-              - 合盖时：无论插电还是用电池，自动进入「不亮屏 + 不休眠 + 低功耗」跑任意后台；重新开盖瞬间自动恢复满血。
+              - 合盖时：自动保持不休眠与熄屏（挂载外接/虚拟屏时跳过熄屏）；使用电池合盖自动开启低功耗，插电合盖保持正常满血；重新开盖或插电瞬间自动恢复。
 
             【快捷按钮】
             • 定时咖啡因：保持 1/2/4/8 小时，到点自动切回正常模式。
@@ -1887,7 +1887,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             • 功耗监测：显式开启后在菜单栏以双行小字实时拆解「屏幕 + 屏幕外」功耗（或切为「剩余续航 + 整机功耗」），展开菜单展示实时 / 近 1 分钟 / 近 5 分钟均耗、电池剩余能量与续航/充电时长估算、双色 5 分钟折线图、多子轨硬件占比与 Top 3 活跃应用；关闭后零后台采样。
             • WPS 后台清理：离开前台满 15 分钟自动优雅退出 WPS 并清光 wpscloudsvr / wpsbackend 等后台云进程（默认保护未保存文档不丢稿）；手动 ⌘Q 退出 WPS 时也会自动一并清光残留后台。
             • 插电防频闪调光：插电时内置屏低于 65% 自动将硬件背光托底在 65% 避开低占空比强 PWM，并用线性光 1D LUT 平滑降亮（≥65% 纯原厂硬件调光，鼠标移至外接屏放行 BetterDisplay）；拔电切电池瞬间无缝还原纯硬件调光保续航。
-            • 合盖远控虚拟屏：开启后仅在咖啡因模式合盖且无其他外接屏时自动挂载 HiDPI 虚拟屏（默认 1440×900 @ 60Hz，可随时切换分辨率与 30/60Hz）并跳过合盖强制熄屏，方便手机/平板通过 UU 远程免费版直接查看并操作桌面窗口；开盖、切回正常模式或保护休眠时自动销毁。
+            • 合盖远控虚拟屏：开启后仅在咖啡因模式合盖且无其他外接屏时自动挂载 HiDPI 虚拟屏（默认 1440×900 @ 30Hz，可随时切换分辨率与 30/60Hz）并跳过合盖强制熄屏，方便手机/平板通过 UU 远程免费版直接查看并操作桌面窗口；开盖、切回正常模式或保护休眠时自动销毁。
 
             【安全底线】
             拔电不会中断咖啡因模式；仅在危急过热或电池 ≤ 20% 时才会自动保护休眠。

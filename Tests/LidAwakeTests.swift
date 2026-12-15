@@ -445,7 +445,7 @@ runTest("SafeProcessRunner: nonexistent executable fails cleanly without crash")
 
 // MARK: - 4. SessionController 2-Mode State Machine Tests
 
-runTest("SessionController: open lid stays full speed; lid close enables LPM + display sleep; lid open restores full speed") {
+runTest("SessionController: open lid & AC closed lid stay full speed; battery closed lid enables LPM; AC plug-in or lid open restores full speed") {
     let backend = MockPowerBackend()
     let storage = InMemoryLedgerStorage()
     let ctrl = SessionController(backend: backend, storage: storage)
@@ -456,11 +456,12 @@ runTest("SessionController: open lid stays full speed; lid close enables LPM + d
     check(backend.snapshot.customConfig?.acLowPowerMode == false, "Open lid MUST stay full speed (AC LPM=false)")
     check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "Open lid MUST stay full speed (Battery LPM=false)")
 
-    // Close lid on AC -> display sleep + AC LPM on
+    // Close lid on AC -> display sleep, AC stays full speed (no auto LPM on AC)
     backend.snapshot.clamshellClosed = .yes
     ctrl.handleRootDomainChanged()
     check(backend.displaySleepCount == 1, "Lid close must trigger displaysleepnow once")
-    check(backend.snapshot.customConfig?.acLowPowerMode == true, "Lid close must enable AC LPM")
+    check(backend.snapshot.customConfig?.acLowPowerMode == false, "Closed lid on AC MUST stay full speed (AC LPM=false)")
+    check(!ctrl.ledger.acLowPower.ownedByApp, "Closed lid on AC must NOT own AC LPM")
 
     // Duplicate rootDomain event within 3s debounced
     backend.currentUptime += 1.0
@@ -474,13 +475,38 @@ runTest("SessionController: open lid stays full speed; lid close enables LPM + d
     check(ctrl.ledger.mode == .caffeine, "Unplugging MUST NOT disable caffeine mode")
     check(backend.snapshot.sleepDisabled == .yes, "SleepDisabled must stay 1 on battery")
     check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "Closed lid unplug must enable Battery LPM")
+    check(ctrl.ledger.batteryLowPower.ownedByApp, "Battery LPM owned by app while closed on battery")
 
-    // Open lid -> immediately restores BOTH AC & Battery LPM to full speed while caffeine stays on!
+    // Plug back into AC while lid stays closed -> immediately restores Battery LPM & keeps AC full speed
+    backend.snapshot.powerSource = .ac
+    backend.snapshot.isCharging = true
+    ctrl.handlePowerSourceChanged()
+    check(ctrl.ledger.mode == .caffeine, "Plugging into AC keeps caffeine mode active")
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "Plugging into AC while closed restores Battery LPM")
+    check(!ctrl.ledger.batteryLowPower.ownedByApp, "Battery LPM ledger cleared on AC plug-in")
+    check(backend.snapshot.customConfig?.acLowPowerMode == false, "AC remains full speed after plug-in")
+
+    // Unplug again while closed -> Battery LPM re-enables; then open lid -> restores Battery LPM while caffeine stays on
+    backend.snapshot.powerSource = .battery
+    backend.snapshot.isCharging = false
+    ctrl.handlePowerSourceChanged()
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "Closed lid unplug re-enables Battery LPM")
+
     backend.snapshot.clamshellClosed = .no
     ctrl.handleRootDomainChanged()
     check(ctrl.ledger.mode == .caffeine, "Opening lid keeps caffeine mode active")
-    check(backend.snapshot.customConfig?.acLowPowerMode == false, "Opening lid restores AC LPM to full speed")
+    check(backend.snapshot.customConfig?.acLowPowerMode == false, "AC LPM remains false")
     check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "Opening lid restores Battery LPM to full speed")
+
+    // Plug -> unplug while lid OPEN -> must NEVER enable Battery or AC LPM
+    backend.snapshot.powerSource = .ac
+    backend.snapshot.isCharging = true
+    ctrl.handlePowerSourceChanged()
+    check(backend.snapshot.customConfig?.acLowPowerMode == false, "Open lid plug-in MUST NOT enable AC LPM")
+    backend.snapshot.powerSource = .battery
+    backend.snapshot.isCharging = false
+    ctrl.handlePowerSourceChanged()
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "Open lid unplug onto battery MUST NOT enable Battery LPM")
 
     // Stop to normal
     _ = ctrl.stopToNormal()
@@ -573,19 +599,20 @@ runTest("SessionController: cancelling stop preserves existing timer") {
 
 runTest("SessionController: crash recovery reconciles expired deadline on relaunch") {
     let backend = MockPowerBackend()
+    backend.snapshot.powerSource = .battery
     backend.snapshot.clamshellClosed = .yes
     let storage = InMemoryLedgerStorage()
     let ctrl1 = SessionController(backend: backend, storage: storage)
     _ = ctrl1.startCaffeine(durationSeconds: 1800)
     check(backend.snapshot.sleepDisabled == .yes, "Initially active")
-    check(backend.snapshot.customConfig?.acLowPowerMode == true, "AC LPM enabled while closed")
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "Battery LPM enabled while closed on battery")
 
     backend.currentDate = backend.currentDate.addingTimeInterval(3600)
     backend.currentUptime += 3600
     let ctrl2 = SessionController(backend: backend, storage: storage)
     check(ctrl2.ledger.mode == .normal, "Relaunch must reconcile expired session to normal")
     check(backend.snapshot.sleepDisabled == .no, "Relaunch must clear SleepDisabled")
-    check(backend.snapshot.customConfig?.acLowPowerMode == false, "Relaunch must restore AC LPM")
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "Relaunch must restore Battery LPM")
 }
 
 runTest("SessionController: sleepNow switches to normal and calls IOPMSleepSystem") {
@@ -930,31 +957,113 @@ runTest("P1: startCaffeine preserves protectionLocked & cooldown on cancel/failu
 
 runTest("P1: tick() retries batteryLowPower/acLowPower pendingRestore when not holding LPM") {
     let backend = MockPowerBackend()
-    backend.snapshot.powerSource = .ac
+    backend.snapshot.powerSource = .battery
     backend.snapshot.clamshellClosed = .yes
     let storage = InMemoryLedgerStorage()
     let ctrl = SessionController(backend: backend, storage: storage)
     _ = ctrl.startCaffeine(durationSeconds: nil)
-    check(backend.snapshot.customConfig?.acLowPowerMode == true, "AC LPM enabled while closed")
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "Battery LPM enabled while closed on battery")
 
-    // Lid opens, but restoring AC LPM fails transiently
-    backend.failingCommands[.acLowPowerOff] = .permissionMissing("transient")
+    // Lid opens, but restoring Battery LPM fails transiently
+    backend.failingCommands[.batteryLowPowerOff] = .permissionMissing("transient")
     backend.snapshot.clamshellClosed = .no
     ctrl.handleRootDomainChanged()
-    check(ctrl.ledger.acLowPower.pendingRestore, "acLowPower.pendingRestore should be true")
-    check(backend.snapshot.customConfig?.acLowPowerMode == true, "Still true until retry succeeds")
+    check(ctrl.ledger.batteryLowPower.pendingRestore, "batteryLowPower.pendingRestore should be true")
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "Still true until retry succeeds")
 
-    // If lid closes again in caffeine autoLowPower, tick() must NOT restore LPM
+    // If lid closes again on battery in caffeine autoLowPower, tick() must NOT restore LPM
     backend.failingCommands.removeAll()
     backend.snapshot.clamshellClosed = .yes
     ctrl.tick()
-    check(backend.snapshot.customConfig?.acLowPowerMode == true, "Must NOT restore LPM while closed-lid caffeine autoLowPower is active")
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "Must NOT restore LPM while closed-lid battery caffeine autoLowPower is active")
 
-    // Open lid (or normal mode) -> tick() retries and succeeds!
-    backend.snapshot.clamshellClosed = .no
+    // Plugging into AC while closed -> tick() retries and restores batteryLowPower!
+    backend.snapshot.powerSource = .ac
     ctrl.tick()
-    check(backend.snapshot.customConfig?.acLowPowerMode == false, "tick() must retry and restore acLowPower")
-    check(!ctrl.ledger.acLowPower.pendingRestore, "pendingRestore cleared")
+    check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "tick() must retry and restore batteryLowPower on AC")
+    check(!ctrl.ledger.batteryLowPower.pendingRestore, "pendingRestore cleared")
+
+    // Legacy upgrade safety: cold-start failure sets pendingRestore and tick() retries cleanup even while battery closed-lid LPM stays active
+    let legacyBackend = MockPowerBackend()
+    legacyBackend.snapshot.powerSource = .battery
+    legacyBackend.snapshot.clamshellClosed = .yes
+    legacyBackend.snapshot.sleepDisabled = .yes
+    legacyBackend.snapshot.customConfig = PmsetCustomConfig(batteryLowPowerMode: true, acLowPowerMode: true)
+    legacyBackend.failingCommands[.acLowPowerOff] = .permissionMissing("transient")
+    let legacyStorage = JSONRoundTripLedgerStorage()
+    var legacyLedger = SessionLedger()
+    legacyLedger.mode = .caffeine
+    legacyLedger.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: false)
+    legacyLedger.batteryLowPower = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: false)
+    legacyLedger.acLowPower = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: false)
+    legacyStorage.saveLedger(legacyLedger)
+
+    let upgradedCtrl = SessionController(backend: legacyBackend, storage: legacyStorage)
+    check(upgradedCtrl.ledger.acLowPower.pendingRestore, "Failed upgrade AC LPM restore marks pendingRestore")
+    check(legacyBackend.snapshot.customConfig?.batteryLowPowerMode == true, "Battery closed-lid LPM remains active during upgrade")
+    legacyBackend.failingCommands.removeAll()
+    upgradedCtrl.tick()
+    check(legacyBackend.snapshot.customConfig?.acLowPowerMode == false, "tick() must retry and restore legacy app-owned AC LPM")
+    check(!upgradedCtrl.ledger.acLowPower.ownedByApp && !upgradedCtrl.ledger.acLowPower.pendingRestore, "Legacy AC LPM ledger cleared after tick()")
+    check(legacyBackend.snapshot.customConfig?.batteryLowPowerMode == true, "Battery closed-lid LPM stays active after legacy AC cleanup")
+}
+
+runTest("Review Fix: battery-only auto LPM edge cases (manual LPM preserved on spec change, AC zero-pmset, refresh race, AC critical banner)") {
+    // 1. Changing virtual display refresh rate while battery closed-lid must NOT override manual LPM OFF
+    do {
+        let backend = MockPowerBackend()
+        backend.snapshot.powerSource = .battery
+        backend.snapshot.clamshellClosed = .yes
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "Auto battery LPM enabled")
+        check(ctrl.snapshot.activeLowPowerMode == true, "activeLowPowerMode synced immediately on enable")
+
+        _ = ctrl.setSystemLowPowerMode(false, allowInteractivePrompt: false)
+        check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "User manually turned battery LPM OFF")
+        ctrl.updatePreferences { $0.virtualDisplayRefreshRate = .hz60 }
+        check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "Changing virtual display refresh rate must NOT re-enable manually disabled LPM")
+    }
+
+    // 2. AC closed-lid caffeine: start already closed, power updates, .serious thermal -> zero AC LPM & zero pmset -g custom churn; .critical omits cooldown phrasing
+    do {
+        let backend = MockPowerBackend()
+        backend.snapshot.powerSource = .ac
+        backend.snapshot.clamshellClosed = .yes
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        check(backend.snapshot.customConfig?.acLowPowerMode == false, "Starting caffeine already closed on AC keeps AC LPM off")
+
+        let readsAfterStart = backend.customPmsetReadCount
+        backend.snapshot.batteryPercent = 85
+        ctrl.handlePowerSourceChanged()
+        ctrl.handleThermalChanged(.serious)
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+        check(backend.customPmsetReadCount == readsAfterStart, "AC closed-lid power/thermal/spec updates spawn 0 pmset -g custom calls")
+        check(backend.snapshot.customConfig?.acLowPowerMode == false, "AC closed-lid .serious thermal keeps AC LPM off")
+
+        backend.snapshot.thermalPressure = .critical
+        ctrl.handleThermalChanged(.critical)
+        check(!ctrl.ledger.pendingCooldownLowPowerRestore, "AC .critical thermal without managed LPM does not set cooldown restore")
+        check(ctrl.ledger.protectionReason?.contains("保留低功耗待冷却") == false, "AC .critical thermal banner does not falsely claim cooldown LPM")
+    }
+
+    // 3. refresh() updating lastClamshellClosed before handleRootDomainChanged() still immediately restores battery LPM on lid open
+    do {
+        let backend = MockPowerBackend()
+        backend.snapshot.powerSource = .battery
+        backend.snapshot.clamshellClosed = .yes
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "Battery LPM enabled while closed")
+
+        backend.snapshot.clamshellClosed = .no
+        ctrl.refresh(includeCustomPmset: false) // Simulates menuWillOpen racing ahead of IOPMrootDomain callback
+        ctrl.handleRootDomainChanged()
+        check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "handleRootDomainChanged restores battery LPM immediately even after refresh() race")
+        check(ctrl.snapshot.activeLowPowerMode == false, "activeLowPowerMode synced immediately on restore")
+    }
 }
 
 runTest("P0-3: beginSudoersRemoval atomically prevents TOCTOU race with startCaffeine") {
@@ -1300,19 +1409,19 @@ runTest("Review Fix 4: tick() dedups expired clear, open-lid thermal omits false
 
     // 4D: updatePreferences refreshes customConfig before ensureLowPowerForCurrentSource so manual LPM=true isn't clobbered
     let backend4 = MockPowerBackend()
-    backend4.snapshot.powerSource = .ac
+    backend4.snapshot.powerSource = .battery
     backend4.snapshot.clamshellClosed = .yes
     let storage4 = InMemoryLedgerStorage()
     let ctrl4 = SessionController(backend: backend4, storage: storage4)
     ctrl4.updatePreferences { $0.autoLowPower = false }
     _ = ctrl4.startCaffeine(durationSeconds: nil)
-    // User manually turns AC LPM ON externally while autoLowPower is off
-    backend4.snapshot.customConfig?.acLowPowerMode = true
+    // User manually turns Battery LPM ON externally while autoLowPower is off
+    backend4.snapshot.customConfig?.batteryLowPowerMode = true
     // Now user enables autoLowPower -> must read fresh customConfig=true and NOT claim ownership
     ctrl4.updatePreferences { $0.autoLowPower = true }
-    check(!ctrl4.ledger.acLowPower.ownedByApp, "Must NOT claim ownership when user already enabled AC LPM manually")
+    check(!ctrl4.ledger.batteryLowPower.ownedByApp, "Must NOT claim ownership when user already enabled Battery LPM manually")
     _ = ctrl4.stopToNormal()
-    check(backend4.snapshot.customConfig?.acLowPowerMode == true, "Must NOT clobber user's manual AC LPM on stopToNormal")
+    check(backend4.snapshot.customConfig?.batteryLowPowerMode == true, "Must NOT clobber user's manual Battery LPM on stopToNormal")
 }
 
 runTest("Review Fix 5: MenuBarSpacingWindowController layout fits 2-line error feedback without clipping") {
@@ -1891,6 +2000,16 @@ runTest("Fuzz: 10,000-step fixed-seed SessionController/PowerEngine state-machin
             )
         }
 
+        // 2b. Auto low power must NEVER claim ownership of AC LPM or mutate AC LPM away from user's baseline
+        fuzzCheck(
+            !ctrl.ledger.acLowPower.ownedByApp && !ctrl.ledger.acLowPower.pendingRestore,
+            "step \(step) (\(action)): auto low power must NEVER claim AC LPM ownership"
+        )
+        fuzzCheck(
+            backend.snapshot.customConfig?.acLowPowerMode == expectedUserACLPM,
+            "step \(step) (\(action)): AC LPM must ALWAYS remain at user baseline \(expectedUserACLPM) (actual=\(String(describing: backend.snapshot.customConfig?.acLowPowerMode)))"
+        )
+
         // 3. Active unexpired caffeine mode must NEVER carry a stale sleepDisabled.pendingRestore=true
         if ctrl.ledger.mode == .caffeine {
             let expiredByWall = ctrl.ledger.deadlineEpoch.map { backend.nowDate().timeIntervalSince1970 >= $0 } ?? false
@@ -1913,14 +2032,17 @@ runTest("Fuzz: 10,000-step fixed-seed SessionController/PowerEngine state-machin
             )
         }
 
-        // 5. In Normal mode with no app-owned/pending LPM and no cooldown hold, hardware LPM MUST match user's baseline
-        if ctrl.ledger.mode == .normal
+        // 5. Whenever no app-owned/pending LPM and no cooldown hold (normal OR open/AC caffeine), hardware LPM MUST match user's baseline
+        let notHoldingBatteryLPM = (ctrl.ledger.mode == .normal
+            || backend.snapshot.clamshellClosed != .yes
+            || backend.snapshot.powerSource != .battery)
+        if notHoldingBatteryLPM
             && !ctrl.ledger.pendingCooldownLowPowerRestore
             && !ctrl.ledger.batteryLowPower.ownedByApp
             && !ctrl.ledger.batteryLowPower.pendingRestore {
             fuzzCheck(
                 backend.snapshot.customConfig?.batteryLowPowerMode == expectedUserBatteryLPM,
-                "step \(step) (\(action)): Battery LPM mismatch in clean normal mode (actual=\(String(describing: backend.snapshot.customConfig?.batteryLowPowerMode)), expected=\(expectedUserBatteryLPM))"
+                "step \(step) (\(action)): Battery LPM mismatch outside battery closed-lid hold (actual=\(String(describing: backend.snapshot.customConfig?.batteryLowPowerMode)), expected=\(expectedUserBatteryLPM))"
             )
         }
         if ctrl.ledger.mode == .normal
@@ -2437,19 +2559,19 @@ runTest("Fuzz Counterexample 2: cold-start in Normal mode cleans closed-lid LPM 
     check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "Cold-start in Normal mode must restore leftover LPM even when lid is closed")
     check(!ctrl.ledger.batteryLowPower.ownedByApp && !ctrl.ledger.batteryLowPower.pendingRestore, "batteryLowPower ledger cleared on cold-start")
 
-    // Case B: Missed lid-open event in Caffeine mode -> tick() restores app-owned LPM
+    // Case B: Missed lid-open event in Caffeine mode -> tick() restores app-owned Battery LPM
     let backend2 = MockPowerBackend()
     backend2.snapshot.clamshellClosed = .yes
-    backend2.snapshot.powerSource = .ac
+    backend2.snapshot.powerSource = .battery
     let storage2 = InMemoryLedgerStorage()
     let ctrl2 = SessionController(backend: backend2, storage: storage2)
     _ = ctrl2.startCaffeine(durationSeconds: nil)
-    check(backend2.snapshot.customConfig?.acLowPowerMode == true && ctrl2.ledger.acLowPower.ownedByApp, "Closed-lid caffeine owns AC LPM")
+    check(backend2.snapshot.customConfig?.batteryLowPowerMode == true && ctrl2.ledger.batteryLowPower.ownedByApp, "Closed-lid battery caffeine owns Battery LPM")
     // Lid opens without handleRootDomainChanged() firing; tick() must heal LPM
     backend2.snapshot.clamshellClosed = .no
     ctrl2.tick()
-    check(backend2.snapshot.customConfig?.acLowPowerMode == false, "tick() must restore app-owned LPM when lid opened silently")
-    check(!ctrl2.ledger.acLowPower.ownedByApp && !ctrl2.ledger.acLowPower.pendingRestore, "acLowPower ledger cleared after tick() heal")
+    check(backend2.snapshot.customConfig?.batteryLowPowerMode == false, "tick() must restore app-owned LPM when lid opened silently")
+    check(!ctrl2.ledger.batteryLowPower.ownedByApp && !ctrl2.ledger.batteryLowPower.pendingRestore, "batteryLowPower ledger cleared after tick() heal")
 }
 
 runTest("Fuzz Counterexample 3: InputSourceGuard restores non-ASCII source when screen locks mid-password-field and unlocks with Secure Input released") {
@@ -3909,7 +4031,7 @@ runTest("LidAwakePreferences legacy JSON decodes virtual display defaults safely
     check(decoded.lowBatteryThreshold == 15, "Preserves lowBatteryThreshold")
     check(decoded.clamshellVirtualDisplayEnabled == false, "Defaults clamshellVirtualDisplayEnabled to false")
     check(decoded.virtualDisplayResolution == .balanced1440x900, "Defaults resolution to 1440x900 HiDPI")
-    check(decoded.virtualDisplayRefreshRate == .hz60, "Defaults refresh rate to 60Hz")
+    check(decoded.virtualDisplayRefreshRate == .hz30, "Defaults refresh rate to 30Hz")
 }
 
 runTest("Clamshell virtual display mounts on lid close, skips display sleep, and destroys on lid open") {
@@ -3925,20 +4047,20 @@ runTest("Clamshell virtual display mounts on lid close, skips display sleep, and
     check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Never mounts while lid is open")
     check(ctrl.currentUIState().virtualDisplayStatus == .standbyOpenLid, "Reports standbyOpenLid")
 
-    // Close lid -> mounts 1440x900 @ 60Hz and skips pmset displaysleepnow
+    // Close lid -> mounts 1440x900 @ 30Hz and skips pmset displaysleepnow
     backend.snapshot.clamshellClosed = .yes
     ctrl.handleRootDomainChanged()
     check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Mounts virtual display on lid close")
-    check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .balanced1440x900, refreshRate: .hz60), "Uses default 1440x900@60Hz spec")
+    check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .balanced1440x900, refreshRate: .hz30), "Uses default 1440x900@30Hz spec")
     check(backend.displaySleepCount == 0, "Skips pmset displaysleepnow when virtual display is active")
     check(ctrl.currentUIState().virtualDisplayStatus.isActive, "UI state reports active virtual display")
 
     // Hot-switch resolution & refresh rate while lid remains closed
     ctrl.updatePreferences {
         $0.virtualDisplayResolution = .compact1280x800
-        $0.virtualDisplayRefreshRate = .hz30
+        $0.virtualDisplayRefreshRate = .hz60
     }
-    check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .compact1280x800, refreshRate: .hz30), "Updates spec in place while active")
+    check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .compact1280x800, refreshRate: .hz60), "Updates spec in place while active")
     check(backend.mockVirtualDisplayDriver.destroyCount == 0, "Hot switch does not unnecessarily destroy")
 
     // Open lid -> immediately destroys virtual display
@@ -4088,7 +4210,7 @@ runTest("Virtual display failure and unexpected termination do not cause retry s
 
     // Re-enabling / changing spec clears failure latch and succeeds once error resolves
     backend.mockVirtualDisplayDriver.forcedError = nil
-    ctrl.updatePreferences { $0.virtualDisplayRefreshRate = .hz30 }
+    ctrl.updatePreferences { $0.virtualDisplayRefreshRate = .hz60 }
     check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Retries and succeeds after user changes spec")
 
     // Unexpected system termination sets failed status without immediate retry loop

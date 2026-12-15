@@ -61,8 +61,8 @@ enum VirtualDisplayResolutionPreset: String, CaseIterable, Codable, Equatable {
 }
 
 enum VirtualDisplayRefreshRate: Int, CaseIterable, Codable, Equatable {
-    case hz60 = 60
     case hz30 = 30
+    case hz60 = 60
 
     var hertz: Double { Double(rawValue) }
 
@@ -70,15 +70,15 @@ enum VirtualDisplayRefreshRate: Int, CaseIterable, Codable, Equatable {
 
     var menuTitle: String {
         switch self {
-        case .hz60: return "60 Hz（推荐 · 流畅）"
-        case .hz30: return "30 Hz（极省电 · 匹配免费版上限）"
+        case .hz30: return "30 Hz（推荐 · 省电 · 匹配免费版上限）"
+        case .hz60: return "60 Hz（流畅）"
         }
     }
 }
 
 struct VirtualDisplaySpec: Codable, Equatable {
     var resolution: VirtualDisplayResolutionPreset = .balanced1440x900
-    var refreshRate: VirtualDisplayRefreshRate = .hz60
+    var refreshRate: VirtualDisplayRefreshRate = .hz30
 
     var shortDescription: String {
         "\(resolution.shortLabel) HiDPI @ \(refreshRate.shortLabel)"

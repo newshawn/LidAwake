@@ -4,7 +4,7 @@ import Foundation
 
 enum AwakeMode: String, Codable, Equatable {
     case normal   // System default (lid close sleeps natively)
-    case caffeine // Open lid: full speed & no idle sleep; Closed lid: display off + no sleep + auto low power
+    case caffeine // Open lid or AC: full speed & no idle sleep; Closed lid on battery: display off + no sleep + auto low power
 
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -74,14 +74,14 @@ struct SessionLedger: Codable, Equatable {
 }
 
 struct LidAwakePreferences: Codable, Equatable {
-    var autoLowPower: Bool = true // Auto enable low power when lid closes in caffeine mode, restore on lid open
+    var autoLowPower: Bool = true // Auto enable low power when lid closes on battery in caffeine mode, restore on lid open or AC plug-in
     var protectOnCriticalThermal: Bool = true
     var protectOnLowBattery: Bool = true
     var lowBatteryThreshold: Int = 20
     var lowBatteryWarningThreshold: Int = 25
     var clamshellVirtualDisplayEnabled: Bool = false
     var virtualDisplayResolution: VirtualDisplayResolutionPreset = .balanced1440x900
-    var virtualDisplayRefreshRate: VirtualDisplayRefreshRate = .hz60
+    var virtualDisplayRefreshRate: VirtualDisplayRefreshRate = .hz30
 
     var virtualDisplaySpec: VirtualDisplaySpec {
         VirtualDisplaySpec(resolution: virtualDisplayResolution, refreshRate: virtualDisplayRefreshRate)
@@ -95,7 +95,7 @@ struct LidAwakePreferences: Codable, Equatable {
         lowBatteryWarningThreshold: Int = 25,
         clamshellVirtualDisplayEnabled: Bool = false,
         virtualDisplayResolution: VirtualDisplayResolutionPreset = .balanced1440x900,
-        virtualDisplayRefreshRate: VirtualDisplayRefreshRate = .hz60
+        virtualDisplayRefreshRate: VirtualDisplayRefreshRate = .hz30
     ) {
         self.autoLowPower = autoLowPower
         self.protectOnCriticalThermal = protectOnCriticalThermal
@@ -116,7 +116,7 @@ struct LidAwakePreferences: Codable, Equatable {
         lowBatteryWarningThreshold = (try? c.decodeIfPresent(Int.self, forKey: .lowBatteryWarningThreshold)) ?? 25
         clamshellVirtualDisplayEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .clamshellVirtualDisplayEnabled)) ?? false
         virtualDisplayResolution = (try? c.decodeIfPresent(VirtualDisplayResolutionPreset.self, forKey: .virtualDisplayResolution)) ?? .balanced1440x900
-        virtualDisplayRefreshRate = (try? c.decodeIfPresent(VirtualDisplayRefreshRate.self, forKey: .virtualDisplayRefreshRate)) ?? .hz60
+        virtualDisplayRefreshRate = (try? c.decodeIfPresent(VirtualDisplayRefreshRate.self, forKey: .virtualDisplayRefreshRate)) ?? .hz30
     }
 }
 
@@ -293,16 +293,17 @@ final class SessionController {
             storage.saveLedger(ledger)
         }
 
-        // If we are not supposed to hold LPM (normal mode, open lid, or autoLowPower off) and not waiting for cooldown,
+        // If we are not supposed to hold LPM (normal mode, open lid, AC power, or autoLowPower off) and not waiting for cooldown,
         // restore any leftover app-owned or pending-restore LPM immediately on cold start.
-        let shouldHoldLowPower = ledger.pendingCooldownLowPowerRestore
-            || (ledger.mode == .caffeine && snapshot.clamshellClosed == .yes && preferences.autoLowPower)
-        if !shouldHoldLowPower {
-            if ledger.batteryLowPower.ownedByApp || ledger.batteryLowPower.pendingRestore
-                || ledger.acLowPower.ownedByApp || ledger.acLowPower.pendingRestore {
+        if !shouldHoldManagedLowPower {
+            if hasManagedOrPendingLowPower {
                 _ = restoreManagedLowPowerModes(allowInteractivePrompt: false)
                 storage.saveLedger(ledger)
             }
+        } else if !ledger.pendingCooldownLowPowerRestore && hasManagedOrPendingACLowPower {
+            // Upgrade safety: clear any legacy app-owned AC LPM record even while battery closed-lid LPM stays held.
+            _ = restoreManagedLowPowerModes(allowInteractivePrompt: false, includeBattery: false)
+            storage.saveLedger(ledger)
         }
 
         if ledger.protectionLocked {
@@ -397,8 +398,10 @@ final class SessionController {
                 ledger.sleepDisabled.pendingRestore = false
                 ledger.pendingEmergencySleep = false
             }
-            if snapshot.clamshellClosed == .yes && preferences.autoLowPower {
+            if shouldApplyAutoLowPowerNow {
                 _ = ensureLowPowerForCurrentSource(allowInteractivePrompt: allowInteractivePrompt)
+            } else if !ledger.pendingCooldownLowPowerRestore && hasManagedOrPendingLowPower {
+                _ = restoreManagedLowPowerModes(allowInteractivePrompt: allowInteractivePrompt)
             }
             suppressVirtualDisplayRetryUntilReset = false
             syncVirtualDisplayIfNeeded()
@@ -470,16 +473,20 @@ final class SessionController {
         externalResetHealUptimes.removeAll()
         suppressVirtualDisplayRetryUntilReset = false
 
-        // Key design: while lid is OPEN, keep full speed (do NOT enable low power).
-        // Only if lid is ALREADY closed when enabled, engage low power + virtual display (or display sleep if no external/virtual screen).
+        // Key design: while lid is OPEN or on AC, keep full speed (do NOT enable low power).
+        // Only if lid is ALREADY closed on battery when enabled, engage battery low power.
         syncVirtualDisplayIfNeeded()
         if snapshot.clamshellClosed == .yes {
-            if preferences.autoLowPower {
+            if shouldApplyAutoLowPowerNow {
                 _ = ensureLowPowerForCurrentSource(allowInteractivePrompt: allowInteractivePrompt)
+            } else if hasManagedOrPendingLowPower {
+                _ = restoreManagedLowPowerModes(allowInteractivePrompt: allowInteractivePrompt)
             }
             if !backend.virtualDisplayDriver.hasAnyNonBuiltInOnlineDisplay() {
                 _ = backend.requestDisplaySleep()
             }
+        } else if hasManagedOrPendingLowPower {
+            _ = restoreManagedLowPowerModes(allowInteractivePrompt: allowInteractivePrompt)
         }
 
         refreshSnapshot(includeCustomPmset: true)
@@ -855,16 +862,17 @@ final class SessionController {
     func updatePreferences(_ mutate: (inout LidAwakePreferences) -> Void) {
         let oldEnabled = preferences.clamshellVirtualDisplayEnabled
         let oldSpec = preferences.virtualDisplaySpec
+        let oldAutoLowPower = preferences.autoLowPower
         mutate(&preferences)
         storage.savePreferences(preferences)
         if oldEnabled != preferences.clamshellVirtualDisplayEnabled || oldSpec != preferences.virtualDisplaySpec {
             suppressVirtualDisplayRetryUntilReset = false
         }
-        if ledger.mode == .caffeine && snapshot.clamshellClosed == .yes {
-            if preferences.autoLowPower {
+        if oldAutoLowPower != preferences.autoLowPower {
+            if shouldApplyAutoLowPowerNow {
                 refreshSnapshot(includeCustomPmset: true)
                 _ = ensureLowPowerForCurrentSource(allowInteractivePrompt: false)
-            } else {
+            } else if !ledger.pendingCooldownLowPowerRestore && hasManagedOrPendingLowPower {
                 _ = restoreManagedLowPowerModes(allowInteractivePrompt: false)
             }
         }
@@ -941,16 +949,16 @@ final class SessionController {
                         _ = backend.requestDisplaySleep()
                     }
                 }
-                if preferences.autoLowPower {
+                if shouldApplyAutoLowPowerNow {
                     refreshSnapshot(includeCustomPmset: true)
                     _ = ensureLowPowerForCurrentSource(allowInteractivePrompt: false)
                 }
             }
-            // Lid OPENED transition: immediately destroy virtual display & restore full speed (unless waiting for thermal cooldown)
-            else if prevClosed == .yes && snapshot.clamshellClosed == .no {
+            // Lid OPEN state: destroy virtual display & restore full speed even if refresh() or transient .unknown updated lastClamshellClosed first
+            else if snapshot.clamshellClosed == .no {
                 suppressVirtualDisplayRetryUntilReset = false
                 syncVirtualDisplayIfNeeded()
-                if !ledger.pendingCooldownLowPowerRestore {
+                if !ledger.pendingCooldownLowPowerRestore && hasManagedOrPendingLowPower {
                     _ = restoreManagedLowPowerModes(allowInteractivePrompt: false)
                     refreshSnapshot(includeCustomPmset: true)
                 }
@@ -968,10 +976,12 @@ final class SessionController {
         refreshSnapshot(includeCustomPmset: false)
 
         // Never disable caffeine on unplug.
-        // Only spawn `pmset -g custom` when lid is closed in caffeine mode with autoLowPower enabled.
-        if ledger.mode == .caffeine && snapshot.clamshellClosed == .yes && preferences.autoLowPower {
+        // Auto low power applies only when lid is closed on battery in caffeine mode; plugging into AC restores it immediately.
+        if shouldApplyAutoLowPowerNow {
             refreshSnapshot(includeCustomPmset: true)
             _ = ensureLowPowerForCurrentSource(allowInteractivePrompt: false)
+        } else if !ledger.pendingCooldownLowPowerRestore && hasManagedOrPendingLowPower {
+            _ = restoreManagedLowPowerModes(allowInteractivePrompt: false)
         }
 
         evaluateThermalAndBatteryHazards()
@@ -1056,11 +1066,10 @@ final class SessionController {
             }
         }
 
-        let shouldHoldLowPower = ledger.pendingCooldownLowPowerRestore
-            || (ledger.mode == .caffeine && snapshot.clamshellClosed == .yes && preferences.autoLowPower)
-        if !shouldHoldLowPower && (ledger.batteryLowPower.ownedByApp || ledger.batteryLowPower.pendingRestore
-            || ledger.acLowPower.ownedByApp || ledger.acLowPower.pendingRestore) {
+        if !shouldHoldManagedLowPower && hasManagedOrPendingLowPower {
             _ = restoreManagedLowPowerModes(allowInteractivePrompt: false)
+        } else if !ledger.pendingCooldownLowPowerRestore && hasManagedOrPendingACLowPower {
+            _ = restoreManagedLowPowerModes(allowInteractivePrompt: false, includeBattery: false)
         }
 
         evaluateThermalAndBatteryHazards()
@@ -1186,7 +1195,7 @@ final class SessionController {
     private func evaluateThermalAndBatteryHazards() {
         if snapshot.thermalPressure == .serious {
             thermalWarningBanner = "系统热压力偏高（严重），继续运行中；若升至危急将自动保护休眠。"
-            if ledger.mode == .caffeine && snapshot.clamshellClosed == .yes && preferences.autoLowPower {
+            if shouldApplyAutoLowPowerNow {
                 if let freshCustom = backend.readSnapshot(includeCustomPmset: true).customConfig {
                     snapshot.customConfig = freshCustom
                 }
@@ -1198,8 +1207,11 @@ final class SessionController {
 
         if preferences.protectOnCriticalThermal && snapshot.thermalPressure == .critical {
             if !ledger.protectionLocked && (ledger.mode == .caffeine || ledger.sleepDisabled.ownedByApp) {
+                let reason = hasManagedOrPendingLowPower
+                    ? "检测到系统危急过热，已自动切回正常模式并休眠（保留低功耗待冷却）。"
+                    : "检测到系统危急过热，已自动切回正常模式并休眠。"
                 triggerEmergencyProtection(
-                    reason: "检测到系统危急过热，已自动切回正常模式并休眠（保留低功耗待冷却）。",
+                    reason: reason,
                     preserveLowPowerForCooldown: true
                 )
             }
@@ -1269,7 +1281,32 @@ final class SessionController {
         }
     }
 
+    private var shouldApplyAutoLowPowerNow: Bool {
+        ledger.mode == .caffeine
+            && snapshot.clamshellClosed == .yes
+            && snapshot.powerSource == .battery
+            && preferences.autoLowPower
+    }
+
+    private var shouldHoldManagedLowPower: Bool {
+        ledger.pendingCooldownLowPowerRestore || shouldApplyAutoLowPowerNow
+    }
+
+    private var hasManagedOrPendingACLowPower: Bool {
+        ledger.acLowPower.ownedByApp || ledger.acLowPower.pendingRestore
+    }
+
+    private var hasManagedOrPendingLowPower: Bool {
+        ledger.batteryLowPower.ownedByApp || ledger.batteryLowPower.pendingRestore
+            || hasManagedOrPendingACLowPower
+    }
+
     private func ensureLowPowerForCurrentSource(allowInteractivePrompt: Bool) -> Result<Void, PowerEngineError> {
+        // Auto low power applies only on battery power; AC power stays at full speed.
+        guard snapshot.powerSource == .battery else {
+            return .success(())
+        }
+
         let custom: PmsetCustomConfig?
         if let cached = snapshot.customConfig {
             custom = cached
@@ -1279,126 +1316,82 @@ final class SessionController {
             custom = fetched
         }
 
-        switch snapshot.powerSource {
-        case .battery:
-            let orig = custom?.batteryLowPowerMode
-            if orig == true && !ledger.batteryLowPower.ownedByApp {
-                return .success(())
-            }
-            if ledger.batteryLowPower.ownedByApp && ledger.batteryLowPower.lastVerifiedValue == true && orig == true {
-                if ledger.batteryLowPower.pendingRestore {
-                    ledger.batteryLowPower.pendingRestore = false
-                    storage.saveLedger(ledger)
-                }
-                return .success(())
-            }
-            if !ledger.batteryLowPower.ownedByApp {
-                ledger.batteryLowPower = ManagedResourceRecord(
-                    ownedByApp: true,
-                    originalValue: orig ?? false,
-                    appliedValue: true,
-                    lastVerifiedValue: nil,
-                    pendingRestore: false
-                )
-                storage.saveLedger(ledger)
-            }
-            let res = backend.executePowerCommand(.batteryLowPowerOn, allowInteractivePrompt: allowInteractivePrompt)
-            switch res {
-            case .success:
-                ledger.batteryLowPower.lastVerifiedValue = true
+        let orig = custom?.batteryLowPowerMode
+        if orig == true && !ledger.batteryLowPower.ownedByApp {
+            return .success(())
+        }
+        if ledger.batteryLowPower.ownedByApp && ledger.batteryLowPower.lastVerifiedValue == true && orig == true {
+            if ledger.batteryLowPower.pendingRestore {
                 ledger.batteryLowPower.pendingRestore = false
-                var cfg = snapshot.customConfig ?? PmsetCustomConfig()
-                cfg.batteryLowPowerMode = true
-                snapshot.customConfig = cfg
                 storage.saveLedger(ledger)
-            case .failure(let err):
-                if case .verificationMismatch = err {
-                    refreshSnapshot(includeCustomPmset: true)
-                    let actual = snapshot.customConfig?.batteryLowPowerMode
-                    if actual == true {
-                        ledger.batteryLowPower.lastVerifiedValue = true
-                        ledger.batteryLowPower.pendingRestore = false
-                        storage.saveLedger(ledger)
-                    } else if actual == nil {
-                        ledger.batteryLowPower.pendingRestore = true
-                        storage.saveLedger(ledger)
-                    } else if !ledger.batteryLowPower.pendingRestore && ledger.batteryLowPower.lastVerifiedValue == nil {
-                        ledger.batteryLowPower = ManagedResourceRecord()
-                        storage.saveLedger(ledger)
+            }
+            return .success(())
+        }
+        if !ledger.batteryLowPower.ownedByApp {
+            ledger.batteryLowPower = ManagedResourceRecord(
+                ownedByApp: true,
+                originalValue: orig ?? false,
+                appliedValue: true,
+                lastVerifiedValue: nil,
+                pendingRestore: false
+            )
+            storage.saveLedger(ledger)
+        }
+        let res = backend.executePowerCommand(.batteryLowPowerOn, allowInteractivePrompt: allowInteractivePrompt)
+        switch res {
+        case .success:
+            ledger.batteryLowPower.lastVerifiedValue = true
+            ledger.batteryLowPower.pendingRestore = false
+            var cfg = snapshot.customConfig ?? PmsetCustomConfig()
+            cfg.batteryLowPowerMode = true
+            snapshot.customConfig = cfg
+            if snapshot.powerSource == .battery {
+                snapshot.activeLowPowerMode = true
+            }
+            storage.saveLedger(ledger)
+        case .failure(let err):
+            if case .verificationMismatch = err {
+                refreshSnapshot(includeCustomPmset: true)
+                let actual = snapshot.customConfig?.batteryLowPowerMode
+                if actual == true {
+                    ledger.batteryLowPower.lastVerifiedValue = true
+                    ledger.batteryLowPower.pendingRestore = false
+                    if snapshot.powerSource == .battery {
+                        snapshot.activeLowPowerMode = true
                     }
+                    storage.saveLedger(ledger)
+                } else if actual == nil {
+                    ledger.batteryLowPower.pendingRestore = true
+                    storage.saveLedger(ledger)
                 } else if !ledger.batteryLowPower.pendingRestore && ledger.batteryLowPower.lastVerifiedValue == nil {
                     ledger.batteryLowPower = ManagedResourceRecord()
                     storage.saveLedger(ledger)
                 }
-            }
-            return res
-
-        case .ac:
-            let orig = custom?.acLowPowerMode
-            if orig == true && !ledger.acLowPower.ownedByApp {
-                return .success(())
-            }
-            if ledger.acLowPower.ownedByApp && ledger.acLowPower.lastVerifiedValue == true && orig == true {
-                if ledger.acLowPower.pendingRestore {
-                    ledger.acLowPower.pendingRestore = false
-                    storage.saveLedger(ledger)
-                }
-                return .success(())
-            }
-            if !ledger.acLowPower.ownedByApp {
-                ledger.acLowPower = ManagedResourceRecord(
-                    ownedByApp: true,
-                    originalValue: orig ?? false,
-                    appliedValue: true,
-                    lastVerifiedValue: nil,
-                    pendingRestore: false
-                )
+            } else if !ledger.batteryLowPower.pendingRestore && ledger.batteryLowPower.lastVerifiedValue == nil {
+                ledger.batteryLowPower = ManagedResourceRecord()
                 storage.saveLedger(ledger)
             }
-            let res = backend.executePowerCommand(.acLowPowerOn, allowInteractivePrompt: allowInteractivePrompt)
-            switch res {
-            case .success:
-                ledger.acLowPower.lastVerifiedValue = true
-                ledger.acLowPower.pendingRestore = false
-                var cfg = snapshot.customConfig ?? PmsetCustomConfig()
-                cfg.acLowPowerMode = true
-                snapshot.customConfig = cfg
-                storage.saveLedger(ledger)
-            case .failure(let err):
-                if case .verificationMismatch = err {
-                    refreshSnapshot(includeCustomPmset: true)
-                    let actual = snapshot.customConfig?.acLowPowerMode
-                    if actual == true {
-                        ledger.acLowPower.lastVerifiedValue = true
-                        ledger.acLowPower.pendingRestore = false
-                        storage.saveLedger(ledger)
-                    } else if actual == nil {
-                        ledger.acLowPower.pendingRestore = true
-                        storage.saveLedger(ledger)
-                    } else if !ledger.acLowPower.pendingRestore && ledger.acLowPower.lastVerifiedValue == nil {
-                        ledger.acLowPower = ManagedResourceRecord()
-                        storage.saveLedger(ledger)
-                    }
-                } else if !ledger.acLowPower.pendingRestore && ledger.acLowPower.lastVerifiedValue == nil {
-                    ledger.acLowPower = ManagedResourceRecord()
-                    storage.saveLedger(ledger)
-                }
-            }
-            return res
-
-        case .ups, .unknown:
-            return .success(())
         }
+        return res
     }
 
-    private func restoreManagedLowPowerModes(allowInteractivePrompt: Bool) -> [PowerEngineError] {
+    private func restoreManagedLowPowerModes(
+        allowInteractivePrompt: Bool,
+        includeBattery: Bool = true
+    ) -> [PowerEngineError] {
+        let shouldRestoreBattery = includeBattery && (ledger.batteryLowPower.ownedByApp || ledger.batteryLowPower.pendingRestore)
+        let shouldRestoreAC = ledger.acLowPower.ownedByApp || ledger.acLowPower.pendingRestore
+        guard shouldRestoreBattery || shouldRestoreAC else {
+            return []
+        }
+
         var errors: [PowerEngineError] = []
         let custom = backend.readSnapshot(includeCustomPmset: true).customConfig
         if let custom {
             snapshot.customConfig = custom
         }
 
-        if ledger.batteryLowPower.ownedByApp || ledger.batteryLowPower.pendingRestore {
+        if shouldRestoreBattery {
             let current = custom?.batteryLowPowerMode
             if ledger.batteryLowPower.pendingRestore, let orig = ledger.batteryLowPower.originalValue, current == orig {
                 ledger.batteryLowPower = ManagedResourceRecord()
@@ -1413,11 +1406,17 @@ final class SessionController {
                     var cfg = snapshot.customConfig ?? PmsetCustomConfig()
                     cfg.batteryLowPowerMode = false
                     snapshot.customConfig = cfg
+                    if snapshot.powerSource == .battery {
+                        snapshot.activeLowPowerMode = false
+                    }
                 case .failure(let err):
                     if case .verificationMismatch = err {
                         refreshSnapshot(includeCustomPmset: true)
                         if snapshot.customConfig?.batteryLowPowerMode == false {
                             ledger.batteryLowPower = ManagedResourceRecord()
+                            if snapshot.powerSource == .battery {
+                                snapshot.activeLowPowerMode = false
+                            }
                         } else {
                             ledger.batteryLowPower.pendingRestore = true
                             errors.append(err)
@@ -1432,7 +1431,7 @@ final class SessionController {
             }
         }
 
-        if ledger.acLowPower.ownedByApp || ledger.acLowPower.pendingRestore {
+        if shouldRestoreAC {
             let current = custom?.acLowPowerMode
             if ledger.acLowPower.pendingRestore, let orig = ledger.acLowPower.originalValue, current == orig {
                 ledger.acLowPower = ManagedResourceRecord()
@@ -1447,11 +1446,17 @@ final class SessionController {
                     var cfg = snapshot.customConfig ?? PmsetCustomConfig()
                     cfg.acLowPowerMode = false
                     snapshot.customConfig = cfg
+                    if snapshot.powerSource == .ac {
+                        snapshot.activeLowPowerMode = false
+                    }
                 case .failure(let err):
                     if case .verificationMismatch = err {
                         refreshSnapshot(includeCustomPmset: true)
                         if snapshot.customConfig?.acLowPowerMode == false {
                             ledger.acLowPower = ManagedResourceRecord()
+                            if snapshot.powerSource == .ac {
+                                snapshot.activeLowPowerMode = false
+                            }
                         } else {
                             ledger.acLowPower.pendingRestore = true
                             errors.append(err)
