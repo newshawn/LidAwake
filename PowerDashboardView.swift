@@ -4,6 +4,49 @@ import Foundation
 // MARK: - Menu Bar Two-Line Compact Renderer
 
 enum PowerStatusBarRenderer {
+    private struct SymbolCacheKey: Hashable {
+        let name: String
+        let pointSizeTenths: Int
+    }
+
+    private static let readoutFont = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
+    private static let readoutAttributes: [NSAttributedString.Key: Any] = [
+        .font: readoutFont,
+        .foregroundColor: NSColor.black
+    ]
+    private static let cacheLock = NSLock()
+    private static var symbolConfigCache: [Int: NSImage.SymbolConfiguration] = [:]
+    private static var symbolImageCache: [SymbolCacheKey: NSImage] = [:]
+
+    private static func cachedSymbolImage(named symbolName: String, pointSize: CGFloat) -> NSImage? {
+        let tenths = Int((pointSize * 10.0).rounded())
+        let key = SymbolCacheKey(name: symbolName, pointSizeTenths: tenths)
+        cacheLock.lock()
+        if let cached = symbolImageCache[key] {
+            cacheLock.unlock()
+            return cached
+        }
+        let config: NSImage.SymbolConfiguration
+        if let existing = symbolConfigCache[tenths] {
+            config = existing
+        } else {
+            config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
+            symbolConfigCache[tenths] = config
+        }
+        cacheLock.unlock()
+
+        guard let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) else {
+            return nil
+        }
+        image.isTemplate = true
+
+        cacheLock.lock()
+        symbolImageCache[key] = image
+        cacheLock.unlock()
+        return image
+    }
+
     static func twoLineTexts(for state: PowerMonitorUIState) -> (top: String, bottom: String) {
         if state.preferences.barMetric == .runtimeAndTotal {
             let totalStr = state.activeBarValues.map { "总 \(PowerFormatters.watts($0.total))" } ?? "总 --"
@@ -49,22 +92,15 @@ enum PowerStatusBarRenderer {
         topLine: String,
         bottomLine: String
     ) -> NSImage {
-        let iconConfig = NSImage.SymbolConfiguration(pointSize: symbolPointSize, weight: .medium)
-        let iconImage = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
-            .withSymbolConfiguration(iconConfig)
-        iconImage?.isTemplate = true
-
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: NSColor.black
-        ]
-        let topAttr = NSAttributedString(string: topLine, attributes: attrs)
-        let bottomAttr = NSAttributedString(string: bottomLine, attributes: attrs)
+        let iconImage = cachedSymbolImage(named: symbolName, pointSize: symbolPointSize)
+        let topAttr = NSAttributedString(string: topLine, attributes: Self.readoutAttributes)
+        let bottomAttr = NSAttributedString(string: bottomLine, attributes: Self.readoutAttributes)
 
         let iconSize = iconImage?.size ?? NSSize(width: 14, height: 14)
         let gap: CGFloat = 4.0
-        let textWidth = max(44.0, ceil(max(topAttr.size().width, bottomAttr.size().width)))
+        let topSize = topAttr.size()
+        let bottomSize = bottomAttr.size()
+        let textWidth = max(44.0, ceil(max(topSize.width, bottomSize.width)))
         let totalWidth = ceil(iconSize.width + gap + textWidth + 1.0)
         let height: CGFloat = 22.0
 
@@ -80,7 +116,6 @@ enum PowerStatusBarRenderer {
             }
 
             let textX = ceil(iconSize.width + gap)
-            let topSize = topAttr.size()
             // Top line sits cleanly in upper half, bottom line in lower half of 22pt menu bar
             topAttr.draw(at: NSPoint(x: textX, y: height - topSize.height - 0.5))
             bottomAttr.draw(at: NSPoint(x: textX, y: 0.5))

@@ -221,10 +221,6 @@ final class AppUninstallerWindowController: NSWindowController,
 
     // MARK: - Window Lifecycle & Frame Persistence
 
-    func windowDidMove(_ notification: Notification) {
-        saveWindowFrame()
-    }
-
     func windowDidEndLiveResize(_ notification: Notification) {
         saveWindowFrame()
     }

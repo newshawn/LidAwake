@@ -249,43 +249,28 @@ final class LiveKeyboardBlockerBackend: KeyboardBlockerBackend {
 
 final class KeyboardCleaningController {
     private let backend: KeyboardBlockerBackend
+    private let observeWorkspaceNotifications: Bool
     private var workspaceObservers: [NSObjectProtocol] = []
     private var secureInputTimer: Timer?
 
     private(set) var state = KeyboardCleaningUIState()
     var onStateChanged: ((KeyboardCleaningUIState) -> Void)?
 
+    var activeWorkspaceObserverCountForTesting: Int { workspaceObservers.count }
+
     init(
         backend: KeyboardBlockerBackend = LiveKeyboardBlockerBackend(),
         observeWorkspaceNotifications: Bool = true
     ) {
         self.backend = backend
+        self.observeWorkspaceNotifications = observeWorkspaceNotifications
         self.backend.onBlockedKeyPress = { [weak self] in
             self?.recordBlockedKeyPress()
-        }
-
-        if observeWorkspaceNotifications {
-            let nc = NSWorkspace.shared.notificationCenter
-            let names: [NSNotification.Name] = [
-                NSWorkspace.sessionDidResignActiveNotification,
-                NSWorkspace.willSleepNotification
-            ]
-            for name in names {
-                let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    self?.handleSystemAutoStop()
-                }
-                workspaceObservers.append(token)
-            }
         }
     }
 
     deinit {
         stop()
-        let nc = NSWorkspace.shared.notificationCenter
-        for token in workspaceObservers {
-            nc.removeObserver(token)
-        }
-        workspaceObservers.removeAll()
     }
 
     func isAccessibilityTrusted(prompt: Bool = false) -> Bool {
@@ -308,6 +293,7 @@ final class KeyboardCleaningController {
                 blockedKeyCount: 0,
                 secureInputDetected: backend.isSecureEventInputEnabled()
             )
+            startObservingWorkspaceNotifications()
             startSecureInputPolling()
             onStateChanged?(state)
             return .success(())
@@ -317,6 +303,7 @@ final class KeyboardCleaningController {
     }
 
     func stop() {
+        stopObservingWorkspaceNotifications()
         stopSecureInputPolling()
         backend.stopBlocking()
         guard state.isActive || state.blockedKeyCount != 0 || state.secureInputDetected else {
@@ -348,6 +335,30 @@ final class KeyboardCleaningController {
         guard state.isActive else { return }
         state.blockedKeyCount += 1
         onStateChanged?(state)
+    }
+
+    private func startObservingWorkspaceNotifications() {
+        guard observeWorkspaceNotifications, workspaceObservers.isEmpty else { return }
+        let nc = NSWorkspace.shared.notificationCenter
+        let names: [NSNotification.Name] = [
+            NSWorkspace.sessionDidResignActiveNotification,
+            NSWorkspace.willSleepNotification
+        ]
+        for name in names {
+            let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.handleSystemAutoStop()
+            }
+            workspaceObservers.append(token)
+        }
+    }
+
+    private func stopObservingWorkspaceNotifications() {
+        guard !workspaceObservers.isEmpty else { return }
+        let nc = NSWorkspace.shared.notificationCenter
+        for token in workspaceObservers {
+            nc.removeObserver(token)
+        }
+        workspaceObservers.removeAll()
     }
 
     private func startSecureInputPolling() {

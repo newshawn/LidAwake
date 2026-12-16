@@ -384,20 +384,6 @@ enum AppRemnantMatcher {
         return nil
     }
 
-    static func matchReason(
-        entryName: String,
-        profile: MatchProfile,
-        isGroupContainer: Bool = false,
-        allowExactNameMatch: Bool = true
-    ) -> String? {
-        match(
-            entryName: entryName,
-            profile: profile,
-            isGroupContainer: isGroupContainer,
-            allowExactNameMatch: allowExactNameMatch
-        )?.reason
-    }
-
     private static func matchesBundleID(
         entryLower: String,
         baseLower: String,
@@ -445,68 +431,112 @@ enum AppRemnantMatcher {
         return rest
     }
 
-    /// Case-insensitive + symlink-aware protected path check.
-    static func isProtectedPath(_ url: URL, env: UninstallerEnvironment) -> Bool {
-        let stdPath = url.standardizedFileURL.path.lowercased()
-        let realPath = url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
-        let home = env.homeDirectory.standardizedFileURL.path.lowercased()
-        let realHome = env.homeDirectory.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+    private static let protectedAbsolutePaths: Set<String> = [
+        "/", "/system", "/applications", "/library", "/users", "/usr", "/bin", "/sbin", "/private",
+        "/library/application support",
+        "/library/caches",
+        "/library/preferences",
+        "/library/logs",
+        "/library/launchagents",
+        "/library/launchdaemons",
+        "/library/privilegedhelpertools"
+    ]
 
-        func buildForbiddenSet(for h: String) -> Set<String> {
-            [
-                "/", "/system", "/applications", "/library", "/users", "/usr", "/bin", "/sbin", "/private",
-                h,
-                h + "/applications",
-                h + "/library",
-                h + "/documents",
-                h + "/desktop",
-                h + "/downloads",
-                h + "/pictures",
-                h + "/movies",
-                h + "/music",
-                h + "/library/keychains",
-                h + "/library/mail",
-                h + "/library/messages",
-                h + "/library/safari",
-                h + "/library/application support",
-                h + "/library/application support/mobilesync",
-                h + "/library/application support/clouddocs",
-                h + "/library/application support/addressbook",
-                h + "/library/application support/crashreporter",
-                h + "/library/application support/callhistorydb",
-                h + "/library/caches",
-                h + "/library/logs",
-                h + "/library/logs/diagnosticreports",
-                h + "/library/preferences",
-                h + "/library/preferences/byhost",
-                h + "/library/containers",
-                h + "/library/group containers",
-                h + "/library/launchagents",
-                "/library/application support",
-                "/library/caches",
-                "/library/preferences",
-                "/library/logs",
-                "/library/launchagents",
-                "/library/launchdaemons",
-                "/library/privilegedhelpertools"
-            ]
-        }
+    private static let protectedHomeRelativePaths: Set<String> = [
+        "",
+        "/applications",
+        "/library",
+        "/documents",
+        "/desktop",
+        "/downloads",
+        "/pictures",
+        "/movies",
+        "/music",
+        "/library/keychains",
+        "/library/mail",
+        "/library/messages",
+        "/library/safari",
+        "/library/application support",
+        "/library/application support/mobilesync",
+        "/library/application support/clouddocs",
+        "/library/application support/addressbook",
+        "/library/application support/crashreporter",
+        "/library/application support/callhistorydb",
+        "/library/caches",
+        "/library/logs",
+        "/library/logs/diagnosticreports",
+        "/library/preferences",
+        "/library/preferences/byhost",
+        "/library/containers",
+        "/library/group containers",
+        "/library/launchagents"
+    ]
 
-        let forbidden = buildForbiddenSet(for: home).union(buildForbiddenSet(for: realHome))
-        if forbidden.contains(stdPath) || forbidden.contains(realPath) {
-            return true
-        }
-        if stdPath.hasPrefix("/system/") || realPath.hasPrefix("/system/") {
-            return true
-        }
-        if let selfPath = env.selfBundlePath {
-            let selfStd = URL(fileURLWithPath: selfPath).standardizedFileURL.path.lowercased()
-            let selfReal = URL(fileURLWithPath: selfPath).resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
-            if stdPath == selfStd || realPath == selfReal {
-                return true
+    struct ProtectedPathContext {
+        let home: String
+        let realHome: String?
+        let selfStd: String?
+        let selfReal: String?
+
+        init(env: UninstallerEnvironment) {
+            let stdHome = env.homeDirectory.standardizedFileURL.path.lowercased()
+            let resolvedHome = env.homeDirectory.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+            self.home = stdHome
+            self.realHome = (resolvedHome != stdHome) ? resolvedHome : nil
+            if let selfPath = env.selfBundlePath {
+                let selfURL = URL(fileURLWithPath: selfPath)
+                let stdSelf = selfURL.standardizedFileURL.path.lowercased()
+                let resolvedSelf = selfURL.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+                self.selfStd = stdSelf
+                self.selfReal = (resolvedSelf != stdSelf) ? resolvedSelf : nil
+            } else {
+                self.selfStd = nil
+                self.selfReal = nil
             }
         }
+    }
+
+    private static func isProtectedRelativeToHome(_ path: String, home: String) -> Bool {
+        guard path.hasPrefix(home) else { return false }
+        let suffix = String(path.dropFirst(home.count))
+        return protectedHomeRelativePaths.contains(suffix)
+    }
+
+    private static func matchesProtectedPath(_ path: String, context: ProtectedPathContext) -> Bool {
+        if protectedAbsolutePaths.contains(path) || path.hasPrefix("/system/") {
+            return true
+        }
+        if isProtectedRelativeToHome(path, home: context.home) {
+            return true
+        }
+        if let realHome = context.realHome, isProtectedRelativeToHome(path, home: realHome) {
+            return true
+        }
+        if let selfStd = context.selfStd, path == selfStd {
+            return true
+        }
+        if let selfReal = context.selfReal, path == selfReal {
+            return true
+        }
         return false
+    }
+
+    /// Case-insensitive + symlink-aware protected path check (using precomputed environment context).
+    static func isProtectedPath(_ url: URL, context: ProtectedPathContext) -> Bool {
+        let stdPath = url.standardizedFileURL.path.lowercased()
+        if matchesProtectedPath(stdPath, context: context) {
+            return true
+        }
+        let realPath = url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+        if realPath == stdPath {
+            return false
+        }
+        return matchesProtectedPath(realPath, context: context)
+    }
+
+    /// Case-insensitive + symlink-aware protected path check.
+    static func isProtectedPath(_ url: URL, env: UninstallerEnvironment) -> Bool {
+        isProtectedPath(url, context: ProtectedPathContext(env: env))
     }
 
     /// Validates that a path (and its resolved parent directory) is strictly inside allowed admin prefixes.
@@ -710,6 +740,7 @@ final class AppUninstallerScanner {
     ) -> UninstallerScanResult {
         let peers = otherInstalledApps ?? listInstalledApps()
         let profile = AppRemnantMatcher.buildProfile(for: app, otherInstalledApps: peers)
+        let protectedContext = AppRemnantMatcher.ProtectedPathContext(env: env)
         var found: [UninstallerItem] = []
         var seenPaths = Set<String>()
         var skippedProtected: [String] = []
@@ -722,7 +753,7 @@ final class AppUninstallerScanner {
             forceUnchecked: Bool = false
         ) {
             let std = url.standardizedFileURL
-            guard !AppRemnantMatcher.isProtectedPath(std, env: env) else { return }
+            guard !AppRemnantMatcher.isProtectedPath(std, context: protectedContext) else { return }
             guard seenPaths.insert(std.path.lowercased()).inserted else { return }
             let isSym = isSymbolicLink(std)
             let size = isSym ? 0 : calculateSizeBytes(at: std, isCancelled: isCancelled)
@@ -974,7 +1005,8 @@ final class AppUninstallerExecutor {
             throw UninstallerError.symlinkAppUnsupported(app.displayName)
         }
 
-        let safeItems = selectedItems.filter { !AppRemnantMatcher.isProtectedPath($0.url, env: env) }
+        let protectedContext = AppRemnantMatcher.ProtectedPathContext(env: env)
+        let safeItems = selectedItems.filter { !AppRemnantMatcher.isProtectedPath($0.url, context: protectedContext) }
         let userItems = safeItems.filter { !$0.requiresAdmin }
         let adminItems = safeItems.filter { $0.requiresAdmin }
 
@@ -1160,22 +1192,16 @@ final class LiveUninstallerSystemActions: UninstallerSystemActions {
         }
 
         let shellCmd = commands.joined(separator: "; ")
-        let appleScriptSource = "do shell script \"\(appleScriptEscape(shellCmd))\" with administrator privileges"
-
-        let result = SafeProcessRunner.run(
-            "/usr/bin/osascript",
-            arguments: ["-e", appleScriptSource],
-            timeout: 180.0
-        )
+        let result = SafeProcessRunner.runAdminShellScript(shellCmd, timeout: 180.0)
 
         if result.timedOut {
             throw UninstallerError.adminExecutionFailed("管理员授权或清理超时")
         }
         if result.exitCode != 0 {
-            let errText = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            if errText.contains("-128") || errText.localizedCaseInsensitiveContains("User canceled") {
+            if SafeProcessRunner.isUserCancelled(result) {
                 throw UninstallerError.adminCancelled
             }
+            let errText = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             throw UninstallerError.adminExecutionFailed(errText.isEmpty ? "exit \(result.exitCode)" : errText)
         }
 
@@ -1200,11 +1226,5 @@ final class LiveUninstallerSystemActions: UninstallerSystemActions {
 
     private func shellSingleQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    private func appleScriptEscape(_ value: String) -> String {
-        value
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
     }
 }

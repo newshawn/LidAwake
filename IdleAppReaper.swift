@@ -34,9 +34,7 @@ struct WPSCleanerUIState: Equatable {
     var preferences: WPSCleanerPreferences = WPSCleanerPreferences()
     var phase: WPSCleanerPhase = .notRunning
     var cleanedCount: Int = 0
-    var lastCleanedProcessCount: Int = 0
     var lastCleanedAt: Date? = nil
-    var lastNote: String? = nil
     var isTimerScheduled: Bool = false
 
     func statusLine(now: Date = Date()) -> String {
@@ -125,6 +123,7 @@ protocol WPSProcessBackend: AnyObject {
     var currentUID: uid_t { get }
     var selfPID: Int32 { get }
     func resolvedBundlePath() -> String?
+    func isAppInstalled() -> Bool
     func isMainAppRunning() -> Bool
     func isMainAppActive() -> Bool
     func requestMainAppGracefulTerminate() -> Bool
@@ -132,79 +131,93 @@ protocol WPSProcessBackend: AnyObject {
     func sendSignal(_ signal: Int32, to pid: Int32) -> Bool
 }
 
+extension WPSProcessBackend {
+    func isAppInstalled() -> Bool {
+        resolvedBundlePath() != nil
+    }
+}
+
 final class LiveWPSProcessBackend: WPSProcessBackend {
     var currentUID: uid_t { getuid() }
     var selfPID: Int32 { getpid() }
 
+    private func runOnMainSync<T>(_ block: () -> T) -> T {
+        if Thread.isMainThread {
+            return block()
+        }
+        return DispatchQueue.main.sync(execute: block)
+    }
+
     func resolvedBundlePath() -> String? {
-        if let running = NSRunningApplication.runningApplications(
-            withBundleIdentifier: WPSProcessMatcher.bundleIdentifier
-        ).first, let url = running.bundleURL {
-            return url.path
+        runOnMainSync {
+            if let running = NSRunningApplication.runningApplications(
+                withBundleIdentifier: WPSProcessMatcher.bundleIdentifier
+            ).first, let url = running.bundleURL {
+                return url.path
+            }
+            if let url = NSWorkspace.shared.urlForApplication(
+                withBundleIdentifier: WPSProcessMatcher.bundleIdentifier
+            ) {
+                return url.path
+            }
+            return nil
         }
-        if let url = NSWorkspace.shared.urlForApplication(
-            withBundleIdentifier: WPSProcessMatcher.bundleIdentifier
-        ) {
-            return url.path
+    }
+
+    func isAppInstalled() -> Bool {
+        runOnMainSync {
+            NSWorkspace.shared.urlForApplication(
+                withBundleIdentifier: WPSProcessMatcher.bundleIdentifier
+            ) != nil
         }
-        return nil
     }
 
     func isMainAppRunning() -> Bool {
-        !NSRunningApplication.runningApplications(
-            withBundleIdentifier: WPSProcessMatcher.bundleIdentifier
-        ).filter { !$0.isTerminated }.isEmpty
+        runOnMainSync {
+            !NSRunningApplication.runningApplications(
+                withBundleIdentifier: WPSProcessMatcher.bundleIdentifier
+            ).filter { !$0.isTerminated }.isEmpty
+        }
     }
 
     func isMainAppActive() -> Bool {
-        if let front = NSWorkspace.shared.frontmostApplication,
-           front.bundleIdentifier == WPSProcessMatcher.bundleIdentifier {
-            return true
+        runOnMainSync {
+            if let front = NSWorkspace.shared.frontmostApplication,
+               front.bundleIdentifier == WPSProcessMatcher.bundleIdentifier {
+                return true
+            }
+            return NSRunningApplication.runningApplications(
+                withBundleIdentifier: WPSProcessMatcher.bundleIdentifier
+            ).contains { $0.isActive && !$0.isTerminated }
         }
-        return NSRunningApplication.runningApplications(
-            withBundleIdentifier: WPSProcessMatcher.bundleIdentifier
-        ).contains { $0.isActive && !$0.isTerminated }
     }
 
     func requestMainAppGracefulTerminate() -> Bool {
-        let apps = NSRunningApplication.runningApplications(
-            withBundleIdentifier: WPSProcessMatcher.bundleIdentifier
-        ).filter { !$0.isTerminated }
-        guard !apps.isEmpty else { return false }
-        var requested = false
-        for app in apps {
-            if app.terminate() {
-                requested = true
+        runOnMainSync {
+            let apps = NSRunningApplication.runningApplications(
+                withBundleIdentifier: WPSProcessMatcher.bundleIdentifier
+            ).filter { !$0.isTerminated }
+            guard !apps.isEmpty else { return false }
+            var requested = false
+            for app in apps {
+                if app.terminate() {
+                    requested = true
+                }
             }
+            return requested
         }
-        return requested
     }
 
     func listOwnedProcessesMatching(prefixes: [String]) -> [ManagedProcessInfo] {
-        let pidCount = proc_listallpids(nil, 0)
-        guard pidCount > 0 else { return [] }
-        var capacity = Int(pidCount) + 64
-        var pids = [pid_t](repeating: 0, count: capacity)
-        var count = pids.withUnsafeMutableBufferPointer { buf in
-            proc_listallpids(buf.baseAddress, Int32(buf.count * MemoryLayout<pid_t>.size))
-        }
-        if count >= capacity {
-            capacity *= 2
-            pids = [pid_t](repeating: 0, count: capacity)
-            count = pids.withUnsafeMutableBufferPointer { buf in
-                proc_listallpids(buf.baseAddress, Int32(buf.count * MemoryLayout<pid_t>.size))
-            }
-        }
-        guard count > 0 else { return [] }
+        let pids = SystemProcessLister.listAllPIDs()
+        guard !pids.isEmpty else { return [] }
 
-        let validCount = min(Int(count), pids.count)
         let myUID = currentUID
         let myPID = selfPID
         var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         var matched: [ManagedProcessInfo] = []
 
-        for i in 0..<validCount {
-            let pid = pids[i]
+        for pid in pids {
             if pid <= 0 || pid == myPID { continue }
 
             var bsdInfo = proc_bsdinfo()
@@ -282,10 +295,7 @@ final class WPSAutoCleanerController {
     private var phase: WPSCleanerPhase = .notRunning
     private var backgroundSince: Date?
     private var cleanedCount = 0
-    private var lastCleanedProcessCount = 0
     private var lastCleanedAt: Date?
-    private var lastNote: String?
-    private var isStopped = false
 
     private var idleDeadlineTimer: DispatchSourceTimer?
     private var pendingCleanupWork: DispatchWorkItem?
@@ -298,7 +308,14 @@ final class WPSAutoCleanerController {
     private var pendingForceKillActionForTesting: (() -> Void)?
 
     private let stateLock = NSLock()
+    private var _isStopped = false
     private var cachedState: WPSCleanerUIState
+
+    private var isStopped: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isStopped
+    }
 
     var onStateChanged: ((WPSCleanerUIState) -> Void)?
 
@@ -331,7 +348,15 @@ final class WPSAutoCleanerController {
     }
 
     deinit {
-        stop()
+        stateLock.lock()
+        _isStopped = true
+        stateLock.unlock()
+        idleDeadlineTimer?.cancel()
+        idleDeadlineTimer = nil
+        pendingCleanupWork?.cancel()
+        pendingCleanupWork = nil
+        pendingForceKillWork?.cancel()
+        pendingForceKillWork = nil
     }
 
     var state: WPSCleanerUIState {
@@ -347,10 +372,23 @@ final class WPSAutoCleanerController {
     }
 
     func stop() {
-        queue.sync {
-            isStopped = true
-            cancelAllPendingWorkOnQueue()
-            emitStateOnQueue(notify: false)
+        stateLock.lock()
+        _isStopped = true
+        stateLock.unlock()
+
+        // Avoid blocking main thread on queue.sync while LiveWPSProcessBackend may be
+        // hopping to DispatchQueue.main.sync from `queue` (prevents ABBA shutdown deadlock).
+        if Thread.isMainThread {
+            queue.async { [weak self] in
+                guard let self else { return }
+                self.cancelAllPendingWorkOnQueue()
+                self.emitStateOnQueue(notify: false)
+            }
+        } else {
+            queue.sync {
+                self.cancelAllPendingWorkOnQueue()
+                self.emitStateOnQueue(notify: false)
+            }
         }
     }
 
@@ -434,20 +472,6 @@ final class WPSAutoCleanerController {
 
     func reconcileInitialStateSyncForTesting() { reconcileInitialStateOnQueue() }
     func setEnabledSyncForTesting(_ enabled: Bool) { setEnabledOnQueue(enabled) }
-    func setIdleMinutesSyncForTesting(_ minutes: Int) {
-        preferences.idleMinutes = WPSCleanerPreferences.allowedIdleMinutes.contains(minutes) ? minutes : 15
-        store.save(preferences)
-        if preferences.isEnabled, let since = backgroundSince, backend.isMainAppRunning(), !backend.isMainAppActive() {
-            armIdleTimerOnQueue(since: since)
-        } else {
-            emitStateOnQueue()
-        }
-    }
-    func setCleanOnManualQuitSyncForTesting(_ enabled: Bool) {
-        preferences.cleanOnManualQuit = enabled
-        store.save(preferences)
-        emitStateOnQueue()
-    }
     func setProtectUnsavedSyncForTesting(_ enabled: Bool) {
         preferences.protectUnsavedDocuments = enabled
         store.save(preferences)
@@ -501,6 +525,11 @@ final class WPSAutoCleanerController {
                 backgroundSince = now
                 armIdleTimerOnQueue(since: now)
             }
+        } else if !backend.isAppInstalled() {
+            // Skip cold-launch full-PID scan completely when WPS is not installed.
+            backgroundSince = nil
+            phase = .notRunning
+            emitStateOnQueue()
         } else {
             // Check once on startup if orphan WPS background daemons were left running
             let prefixes = currentPrefixesOnQueue()
@@ -539,7 +568,6 @@ final class WPSAutoCleanerController {
         guard bundleIdentifier == WPSProcessMatcher.bundleIdentifier else { return }
         // User intentionally launched WPS: abort any pending manual-quit cleanup immediately
         cancelAllPendingWorkOnQueue()
-        lastNote = nil
         if backend.isMainAppActive() {
             backgroundSince = nil
             phase = .activeInForeground
@@ -558,9 +586,13 @@ final class WPSAutoCleanerController {
             // WPS returned to foreground: cancel idle countdown & any in-flight graceful cleanup!
             cancelAllPendingWorkOnQueue()
             backgroundSince = nil
-            lastNote = nil
             phase = .activeInForeground
             emitStateOnQueue()
+            return
+        }
+
+        // Short-circuit when WPS is not running or disabled (launch events handle .notRunning transitions).
+        if phase == .notRunning || phase == .disabled {
             return
         }
 
@@ -634,7 +666,6 @@ final class WPSAutoCleanerController {
     private func cleanNowOnQueue() {
         guard !isStopped else { return }
         cancelAllPendingWorkOnQueue()
-        lastNote = nil
 
         if backend.isMainAppRunning() {
             beginMainAndBackgroundCleanupOnQueue(allowEvenIfActive: true)
@@ -717,26 +748,18 @@ final class WPSAutoCleanerController {
                 return
             }
 
-            if self.backend.isMainAppRunning() {
-                if self.preferences.protectUnsavedDocuments {
-                    // Main app declined terminate() -> likely unsaved document prompt; do NOT SIGKILL
-                    self.phase = .skippedUnsaved
-                    self.lastNote = "WPS 存在未保存文档，已保留主程序"
-                    self.emitStateOnQueue()
-                    return
-                }
-                // User explicitly opted into force termination
-                self.terminateMatchedBackgroundProcessesOnQueue(countAsCleanupEvent: true)
-                self.backgroundSince = nil
-                self.phase = self.preferences.isEnabled ? .notRunning : .disabled
+            if self.backend.isMainAppRunning() && self.preferences.protectUnsavedDocuments {
+                // Main app declined terminate() -> likely unsaved document prompt; do NOT SIGKILL
+                self.phase = .skippedUnsaved
                 self.emitStateOnQueue()
-            } else {
-                // Main app exited cleanly -> now sweep all residual SharedSupport daemons
-                self.terminateMatchedBackgroundProcessesOnQueue(countAsCleanupEvent: true)
-                self.backgroundSince = nil
-                self.phase = self.preferences.isEnabled ? .notRunning : .disabled
-                self.emitStateOnQueue()
+                return
             }
+
+            // Main app exited cleanly (or user opted into force termination) -> sweep matching processes
+            self.terminateMatchedBackgroundProcessesOnQueue(countAsCleanupEvent: true)
+            self.backgroundSince = nil
+            self.phase = self.preferences.isEnabled ? .notRunning : .disabled
+            self.emitStateOnQueue()
         }
 
         scheduleDelayedStepOnQueue(after: gracefulWaitSeconds, action: verifyBlock)
@@ -789,9 +812,7 @@ final class WPSAutoCleanerController {
 
         if countAsCleanupEvent {
             cleanedCount += 1
-            lastCleanedProcessCount = victims.count
             lastCleanedAt = nowDate()
-            lastNote = "已清理 \(victims.count) 个 WPS 进程"
         }
 
         guard !signaledPIDs.isEmpty else { return }
@@ -860,9 +881,7 @@ final class WPSAutoCleanerController {
             preferences: preferences,
             phase: phase,
             cleanedCount: cleanedCount,
-            lastCleanedProcessCount: lastCleanedProcessCount,
             lastCleanedAt: lastCleanedAt,
-            lastNote: lastNote,
             isTimerScheduled: hasTimer
         )
         stateLock.lock()

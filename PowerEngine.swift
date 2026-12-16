@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 import IOKit
 import IOKit.ps
@@ -139,6 +140,33 @@ struct SystemPowerSnapshot: Equatable {
     var thermalPressure: ThermalPressure
 }
 
+// MARK: - Shared System Process Lister
+
+enum SystemProcessLister {
+    static func listAllPIDs() -> [pid_t] {
+        let pidCount = proc_listallpids(nil, 0)
+        guard pidCount > 0 else { return [] }
+        var capacity = Int(pidCount) + 64
+        var pids = [pid_t](repeating: 0, count: capacity)
+        var count = pids.withUnsafeMutableBufferPointer { buf in
+            proc_listallpids(buf.baseAddress, Int32(buf.count * MemoryLayout<pid_t>.size))
+        }
+        if count >= capacity {
+            capacity *= 2
+            pids = [pid_t](repeating: 0, count: capacity)
+            count = pids.withUnsafeMutableBufferPointer { buf in
+                proc_listallpids(buf.baseAddress, Int32(buf.count * MemoryLayout<pid_t>.size))
+            }
+        }
+        guard count > 0 else { return [] }
+        let validCount = min(Int(count), pids.count)
+        if validCount < pids.count {
+            pids.removeSubrange(validCount..<pids.count)
+        }
+        return pids
+    }
+}
+
 // MARK: - Safe Subprocess Runner
 
 struct ProcessRunResult: Equatable {
@@ -150,6 +178,20 @@ struct ProcessRunResult: Equatable {
 }
 
 enum SafeProcessRunner {
+    static func appleScriptEscape(_ s: String) -> String {
+        s
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    static func isUserCancelled(_ res: ProcessRunResult) -> Bool {
+        res.stderr.contains("-128") || res.stderr.localizedCaseInsensitiveContains("User canceled")
+    }
+
+    static func runAdminShellScript(_ shellScript: String, timeout: TimeInterval = 180.0) -> ProcessRunResult {
+        let script = "do shell script \"\(appleScriptEscape(shellScript))\" with administrator privileges"
+        return run("/usr/bin/osascript", arguments: ["-e", script], timeout: timeout)
+    }
     static func run(
         _ executablePath: String,
         arguments: [String],
@@ -302,6 +344,9 @@ enum SafeProcessRunner {
             }
         }
 
+        let backoffStepsMs: [Double] = [10.0, 25.0, 50.0, 100.0]
+        var backoffIndex = 0
+
         while true {
             var pollFds: [pollfd] = []
             if outReadFd >= 0 {
@@ -357,12 +402,15 @@ enum SafeProcessRunner {
                 break
             }
 
-            let waitMs = Int32(max(1, min(remainSec * 1000.0, 25.0)))
+            let stepMs = backoffStepsMs[backoffIndex]
+            let waitMs = Int32(max(1, min(remainSec * 1000.0, stepMs)))
+            var hadIO = false
             if !pollFds.isEmpty {
                 let pRet = pollFds.withUnsafeMutableBufferPointer { buf in
                     poll(buf.baseAddress, nfds_t(buf.count), waitMs)
                 }
                 if pRet > 0 {
+                    hadIO = true
                     for pfd in pollFds where pfd.revents != 0 {
                         if pfd.fd == outReadFd {
                             drainFd(&outReadFd, into: &outData)
@@ -372,7 +420,13 @@ enum SafeProcessRunner {
                     }
                 }
             } else {
-                usleep(useconds_t(min(waitMs, 10)) * 1000)
+                usleep(useconds_t(waitMs) * 1000)
+            }
+
+            if hadIO {
+                backoffIndex = 0
+            } else if backoffIndex + 1 < backoffStepsMs.count {
+                backoffIndex += 1
             }
 
             reapNonBlocking()
@@ -468,16 +522,45 @@ struct SudoersInspection: Equatable {
     let state: SudoersState
     let allowedNoPasswd: Set<PowerCommand>
     let managedEntryPresent: Bool
-    let matchedSources: [PowerCommand: String]
-
-    func canRunWithoutPassword(_ command: PowerCommand) -> Bool {
-        allowedNoPasswd.contains(command)
-    }
 }
 
 enum SudoersInspector {
     static let managedPath = "/etc/sudoers.d/lidawake"
     static let canonicalManagedPath = "/private/etc/sudoers.d/lidawake"
+
+    struct ManagedFileFingerprint: Equatable {
+        let exists: Bool
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let ino: UInt64
+        let size: Int64
+    }
+
+    private static let cacheLock = NSLock()
+    private static var cachedEntry: (fingerprint: ManagedFileFingerprint, inspection: SudoersInspection)?
+
+    static func invalidateCache() {
+        cacheLock.lock()
+        cachedEntry = nil
+        cacheLock.unlock()
+    }
+
+    static func statFingerprint(atPath path: String = managedPath) -> ManagedFileFingerprint? {
+        var st = stat()
+        if stat(path, &st) == 0 {
+            return ManagedFileFingerprint(
+                exists: true,
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec,
+                ino: st.st_ino,
+                size: st.st_size
+            )
+        }
+        if errno == ENOENT {
+            return ManagedFileFingerprint(exists: false, mtimeSec: 0, mtimeNsec: 0, ino: 0, size: 0)
+        }
+        return nil
+    }
 
     static func isValidUsername(_ username: String) -> Bool {
         guard !username.isEmpty, username.count <= 64 else { return false }
@@ -490,18 +573,39 @@ enum SudoersInspector {
         return "\(username) ALL=(root) NOPASSWD: \(cmds)"
     }
 
-    /// Inspect live system using `sudo -n -ll` (immune to `sudo -n -l <cmd>` admin false positive).
-    static func inspect() -> SudoersInspection {
+    /// Inspect live system using `sudo -n -ll` (immune to `sudo -n -l <cmd>` admin false positive),
+    /// cached by `/etc/sudoers.d/lidawake` stat metadata `(exists, mtime, ino, size)`.
+    static func inspect(bypassCache: Bool = false) -> SudoersInspection {
+        let preFingerprint = statFingerprint(atPath: managedPath)
+        if !bypassCache, let fp = preFingerprint {
+            cacheLock.lock()
+            let cached = cachedEntry
+            cacheLock.unlock()
+            if let cached, cached.fingerprint == fp {
+                return cached.inspection
+            }
+        }
+
         let res = SafeProcessRunner.run("/usr/bin/sudo", arguments: ["-n", "-ll"], timeout: 5.0)
-        guard res.exitCode == 0 else {
-            return SudoersInspection(
+        let result: SudoersInspection
+        if res.exitCode == 0 {
+            result = parse(sudoLLOutput: res.stdout)
+        } else {
+            result = SudoersInspection(
                 state: .notConfigured,
                 allowedNoPasswd: [],
-                managedEntryPresent: false,
-                matchedSources: [:]
+                managedEntryPresent: false
             )
         }
-        return parse(sudoLLOutput: res.stdout)
+
+        // Do not cache transient timeout / launch failures
+        if !res.timedOut && res.launchError == nil,
+           let postFingerprint = statFingerprint(atPath: managedPath) {
+            cacheLock.lock()
+            cachedEntry = (postFingerprint, result)
+            cacheLock.unlock()
+        }
+        return result
     }
 
     /// Pure parser for `sudo -n -ll` output following sudo's last-match-wins semantics.
@@ -632,8 +736,7 @@ enum SudoersInspector {
         return SudoersInspection(
             state: state,
             allowedNoPasswd: allowed,
-            managedEntryPresent: managedEntryPresent,
-            matchedSources: matchedSources
+            managedEntryPresent: managedEntryPresent
         )
     }
 
@@ -654,15 +757,12 @@ enum SudoersInspector {
         /usr/sbin/visudo -cf "$TMP" >/dev/null
         /usr/bin/install -o root -g wheel -m 0440 "$TMP" '\(managedPath)'
         """
-        let escaped = shellCmd
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "do shell script \"\(escaped)\" with administrator privileges"
-        let res = SafeProcessRunner.run("/usr/bin/osascript", arguments: ["-e", script], timeout: 120.0)
+        let res = SafeProcessRunner.runAdminShellScript(shellCmd, timeout: 120.0)
         if res.exitCode != 0 {
-            if res.stderr.contains("-128") || res.stderr.localizedCaseInsensitiveContains("User canceled") {
+            if SafeProcessRunner.isUserCancelled(res) {
                 return .failure(.cancelled)
             }
+            invalidateCache()
             return .failure(.commandFailed(
                 command: "安装 sudoers",
                 exitCode: res.exitCode,
@@ -670,7 +770,8 @@ enum SudoersInspector {
             ))
         }
 
-        let verified = inspect()
+        invalidateCache()
+        let verified = inspect(bypassCache: true)
         if verified.state != .configured && verified.state != .externallyManaged {
             return .failure(.verificationMismatch(
                 field: "免密规则",
@@ -682,19 +783,20 @@ enum SudoersInspector {
     }
 
     static func removeManagedRule() -> Result<SudoersInspection, PowerEngineError> {
-        let script = "do shell script \"/bin/rm -f '\(managedPath)'\" with administrator privileges"
-        let res = SafeProcessRunner.run("/usr/bin/osascript", arguments: ["-e", script], timeout: 120.0)
+        let res = SafeProcessRunner.runAdminShellScript("/bin/rm -f '\(managedPath)'", timeout: 120.0)
         if res.exitCode != 0 {
-            if res.stderr.contains("-128") || res.stderr.localizedCaseInsensitiveContains("User canceled") {
+            if SafeProcessRunner.isUserCancelled(res) {
                 return .failure(.cancelled)
             }
+            invalidateCache()
             return .failure(.commandFailed(
                 command: "移除 sudoers",
                 exitCode: res.exitCode,
                 detail: res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             ))
         }
-        return .success(inspect())
+        invalidateCache()
+        return .success(inspect(bypassCache: true))
     }
 
     private static func isManagedSource(_ source: String) -> Bool {
@@ -727,11 +829,7 @@ enum SudoersInspector {
 // MARK: - Hardware Power Reader & Native IOKit Controls
 
 enum HardwarePowerReader {
-    static func readRootDomainBoolProperty(_ key: String) -> TriStateBool {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
-        guard service != IO_OBJECT_NULL else { return .unknown }
-        defer { IOObjectRelease(service) }
-
+    private static func readBoolProperty(_ key: String, from service: io_service_t) -> TriStateBool {
         guard let prop = IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else {
             return .unknown
         }
@@ -742,6 +840,13 @@ enum HardwarePowerReader {
             return numVal.intValue != 0 ? .yes : .no
         }
         return .unknown
+    }
+
+    static func readRootDomainBoolProperty(_ key: String) -> TriStateBool {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard service != IO_OBJECT_NULL else { return .unknown }
+        defer { IOObjectRelease(service) }
+        return readBoolProperty(key, from: service)
     }
 
     static func readPowerSourceInfo() -> (source: PowerSourceKind, percent: Int?, isCharging: Bool?) {
@@ -792,10 +897,27 @@ enum HardwarePowerReader {
         return PmsetCustomParser.parse(res.stdout)
     }
 
+    /// Zero-subprocess IOKit lookup of processes holding active display-sleep-preventing assertions.
     static func readDisplaySleepPreventers() -> [String] {
-        let res = SafeProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "assertions"], timeout: 5.0)
-        guard res.exitCode == 0 else { return [] }
-        return parseDisplaySleepPreventers(res.stdout)
+        var unmanaged: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&unmanaged) == kIOReturnSuccess,
+              let cfDict = unmanaged?.takeRetainedValue() else {
+            return []
+        }
+        return extractDisplaySleepPreventers(cfAssertionsByProcess: cfDict)
+    }
+
+    /// In-place CFDictionary/NSDictionary traversal extracting deduplicated display-sleep preventer process names.
+    static func extractDisplaySleepPreventers(cfAssertionsByProcess cfDict: CFDictionary) -> [String] {
+        var owners: [String] = []
+        var seen = Set<String>()
+        forEachActiveDisplaySleepAssertion(in: cfDict) { procName, _ in
+            if !procName.isEmpty && seen.insert(procName).inserted {
+                owners.append(procName)
+            }
+            return true
+        }
+        return owners
     }
 
     /// Zero-subprocess in-process check for whether the macOS session is currently on the Lock Screen.
@@ -856,8 +978,12 @@ enum HardwarePowerReader {
         return detectActiveRemoteControlClient(cfAssertionsByProcess: cfDict)
     }
 
-    /// In-place CFDictionary/NSDictionary traversal avoiding full Swift dictionary/array bridging on periodic polls.
-    static func detectActiveRemoteControlClient(cfAssertionsByProcess cfDict: CFDictionary) -> String? {
+    /// Shared in-place CFDictionary/NSDictionary traversal over active display-sleep-preventing assertions
+    /// avoiding full Swift dictionary/array bridging on periodic polls. Return `false` from `body` to stop early.
+    private static func forEachActiveDisplaySleepAssertion(
+        in cfDict: CFDictionary,
+        _ body: (_ procName: String, _ assertName: String) -> Bool
+    ) {
         let nsDict: NSDictionary = cfDict
         let assertLevelKey: NSString = "AssertLevel"
         let assertTypeKey: NSString = "AssertType"
@@ -883,34 +1009,24 @@ enum HardwarePowerReader {
                 }
                 let procName = (item.object(forKey: processNameKey) as? String) ?? ""
                 let assertName = (item.object(forKey: assertNameKey) as? String) ?? ""
-                if let label = matchRemoteControlClient(procName: procName, assertName: assertName) {
-                    return label
+                if !body(procName, assertName) {
+                    return
                 }
             }
         }
-        return nil
     }
 
-    /// Pure detector for remote-control sessions holding a display-sleep-preventing assertion.
-    /// Explicitly ignores system-sleep-only background daemons (such as idle `UURemote`).
-    static func detectActiveRemoteControlClient(assertionsByProcess: [NSNumber: [[String: Any]]]) -> String? {
-        for (_, assertions) in assertionsByProcess {
-            for item in assertions {
-                if let level = item["AssertLevel"] as? Int, level == 0 {
-                    continue
-                }
-                let assertType = item["AssertType"] as? String ?? ""
-                guard assertType == "PreventUserIdleDisplaySleep" || assertType == "NoDisplaySleepAssertion" else {
-                    continue
-                }
-                let procName = item["Process Name"] as? String ?? ""
-                let assertName = item["AssertName"] as? String ?? ""
-                if let label = matchRemoteControlClient(procName: procName, assertName: assertName) {
-                    return label
-                }
+    /// In-place CFDictionary/NSDictionary traversal avoiding full Swift dictionary/array bridging on periodic polls.
+    static func detectActiveRemoteControlClient(cfAssertionsByProcess cfDict: CFDictionary) -> String? {
+        var matched: String?
+        forEachActiveDisplaySleepAssertion(in: cfDict) { procName, assertName in
+            if let label = matchRemoteControlClient(procName: procName, assertName: assertName) {
+                matched = label
+                return false
             }
+            return true
         }
-        return nil
+        return matched
     }
 
     static func parseDisplaySleepPreventers(_ output: String) -> [String] {
@@ -943,8 +1059,17 @@ enum HardwarePowerReader {
     }
 
     static func readSnapshot(includeCustomPmset: Bool) -> SystemPowerSnapshot {
-        let sleepDisabled = readRootDomainBoolProperty("SleepDisabled")
-        let clamshellClosed = readRootDomainBoolProperty("AppleClamshellState")
+        let sleepDisabled: TriStateBool
+        let clamshellClosed: TriStateBool
+        let rootDomain = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        if rootDomain != IO_OBJECT_NULL {
+            defer { IOObjectRelease(rootDomain) }
+            sleepDisabled = readBoolProperty("SleepDisabled", from: rootDomain)
+            clamshellClosed = readBoolProperty("AppleClamshellState", from: rootDomain)
+        } else {
+            sleepDisabled = .unknown
+            clamshellClosed = .unknown
+        }
         let powerInfo = readPowerSourceInfo()
         let activeLPM = ProcessInfo.processInfo.isLowPowerModeEnabled
         let thermal = ThermalPressure(processInfoState: ProcessInfo.processInfo.thermalState)
@@ -1011,10 +1136,9 @@ enum NativeSystemActions {
             ))
         }
 
-        let script = "do shell script \"\(command.canonicalCommandLine)\" with administrator privileges"
-        let osaRes = SafeProcessRunner.run("/usr/bin/osascript", arguments: ["-e", script], timeout: 120.0)
+        let osaRes = SafeProcessRunner.runAdminShellScript(command.canonicalCommandLine, timeout: 120.0)
         if osaRes.exitCode != 0 {
-            if osaRes.stderr.contains("-128") || osaRes.stderr.localizedCaseInsensitiveContains("User canceled") {
+            if SafeProcessRunner.isUserCancelled(osaRes) {
                 return .failure(.cancelled)
             }
             return .failure(.commandFailed(
@@ -1063,43 +1187,42 @@ enum NativeSystemActions {
             return .success(())
 
         case .batteryLowPowerOn, .batteryLowPowerOff:
-            let expected = (command == .batteryLowPowerOn)
-            guard let custom = HardwarePowerReader.readPmsetCustom(),
-                  let actual = custom.batteryLowPowerMode else {
-                return .failure(.verificationMismatch(
-                    field: "电池低功耗（-b lowpowermode）",
-                    expected: expected ? "1" : "0",
-                    actual: "无法读取"
-                ))
-            }
-            guard actual == expected else {
-                return .failure(.verificationMismatch(
-                    field: "电池低功耗（-b lowpowermode）",
-                    expected: expected ? "1" : "0",
-                    actual: actual ? "1" : "0"
-                ))
-            }
-            return .success(())
+            return verifyLowPowerMode(
+                expected: command == .batteryLowPowerOn,
+                field: "电池低功耗（-b lowpowermode）",
+                keyPath: \.batteryLowPowerMode
+            )
 
         case .acLowPowerOn, .acLowPowerOff:
-            let expected = (command == .acLowPowerOn)
-            guard let custom = HardwarePowerReader.readPmsetCustom(),
-                  let actual = custom.acLowPowerMode else {
-                return .failure(.verificationMismatch(
-                    field: "插电低功耗（-c lowpowermode）",
-                    expected: expected ? "1" : "0",
-                    actual: "无法读取"
-                ))
-            }
-            guard actual == expected else {
-                return .failure(.verificationMismatch(
-                    field: "插电低功耗（-c lowpowermode）",
-                    expected: expected ? "1" : "0",
-                    actual: actual ? "1" : "0"
-                ))
-            }
-            return .success(())
+            return verifyLowPowerMode(
+                expected: command == .acLowPowerOn,
+                field: "插电低功耗（-c lowpowermode）",
+                keyPath: \.acLowPowerMode
+            )
         }
+    }
+
+    private static func verifyLowPowerMode(
+        expected: Bool,
+        field: String,
+        keyPath: KeyPath<PmsetCustomConfig, Bool?>
+    ) -> Result<Void, PowerEngineError> {
+        guard let custom = HardwarePowerReader.readPmsetCustom(),
+              let actual = custom[keyPath: keyPath] else {
+            return .failure(.verificationMismatch(
+                field: field,
+                expected: expected ? "1" : "0",
+                actual: "无法读取"
+            ))
+        }
+        guard actual == expected else {
+            return .failure(.verificationMismatch(
+                field: field,
+                expected: expected ? "1" : "0",
+                actual: actual ? "1" : "0"
+            ))
+        }
+        return .success(())
     }
 }
 

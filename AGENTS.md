@@ -9,5 +9,5 @@
 
 ## 构建、测试与安装
 
-- 仅依赖 macOS Command Line Tools（Apple Silicon），运行 `./build.sh` 编译并执行 `Tests/` 单元测试。
+- 仅依赖 macOS Command Line Tools（Apple Silicon）：运行 `./build.sh --test` 执行 `Tests/` 单元测试，`./build.sh --test-tsan` 运行 ThreadSanitizer 并发检测，`./build.sh` 编译、签名并安装到 `/Applications/LidAwake.app`（`--build-only` 仅构建不安装）。
 - 产物安装至 `/Applications/LidAwake.app`，自启配置位于 `~/Library/LaunchAgents/com.local.lidawake.plist`；替换前先退出运行中实例并备份旧包。

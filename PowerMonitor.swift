@@ -1,4 +1,3 @@
-import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
@@ -190,8 +189,6 @@ struct PowerSample: Equatable {
     var totalWatts: Double
     var displayWatts: Double?
     var otherWatts: Double?
-    var socWatts: Double?
-    var boardWatts: Double?
     var adapterWatts: Double?
     var subComponents: [PowerSubComponent]
     var source: PowerSampleSource
@@ -229,8 +226,6 @@ struct PowerSample: Equatable {
             cleanAdapter = nil
         }
 
-        let cleanSoc: Double?
-        let cleanBoard: Double?
         var components: [PowerSubComponent] = []
 
         if let o = other {
@@ -243,18 +238,6 @@ struct PowerSample: Equatable {
                 raw.ssdWatts,
                 raw.mainRailWatts
             ].contains { $0 != nil && $0!.isFinite }
-
-            if let rawSoc = raw.socWatts, rawSoc.isFinite {
-                let clamped = min(o, max(0.0, rawSoc))
-                let socVal = (clamped < 0.03) ? 0.0 : clamped
-                let boardRaw = max(0.0, o - socVal)
-                let boardVal = (boardRaw < 0.03) ? 0.0 : boardRaw
-                cleanSoc = socVal
-                cleanBoard = boardVal
-            } else {
-                cleanSoc = nil
-                cleanBoard = nil
-            }
 
             if hasAnySubRail {
                 var remaining = o
@@ -314,9 +297,6 @@ struct PowerSample: Equatable {
                         return lhs.kind.rawValue < rhs.kind.rawValue
                     }
             }
-        } else {
-            cleanSoc = nil
-            cleanBoard = nil
         }
 
         return PowerSample(
@@ -324,8 +304,6 @@ struct PowerSample: Equatable {
             totalWatts: effectiveTotal,
             displayWatts: cleanDisplay,
             otherWatts: other,
-            socWatts: cleanSoc,
-            boardWatts: cleanBoard,
             adapterWatts: cleanAdapter,
             subComponents: components,
             source: raw.source
@@ -380,8 +358,6 @@ struct PowerWindowAverage: Equatable {
     var totalWatts: Double
     var displayWatts: Double?
     var otherWatts: Double?
-    var socWatts: Double?
-    var boardWatts: Double?
     var subComponents: [PowerSubComponent] = []
     var coveredSeconds: TimeInterval
     var sampleCount: Int
@@ -458,7 +434,6 @@ enum BatteryRuntimeEstimator {
 
     static func estimate(
         snapshot: BatteryEnergySnapshot,
-        latest: PowerSample?,
         avg1m: PowerWindowAverage?,
         avg5m: PowerWindowAverage?
     ) -> BatteryRuntimeEstimate {
@@ -509,6 +484,15 @@ enum BatteryRuntimeEstimator {
             return (rawMins, false, false)
         }
 
+        func computeUnpluggedEstimate() -> (mins: Int?, label: String, low: Bool, high: Bool) {
+            guard let c = chosen else {
+                return (nil, "计算中", false, false)
+            }
+            let eqDrain = max(minEffectiveDrainWatts, c.watts - c.chargingLoss)
+            let res = minutesFrom(energyWh: remainingWh, drainWatts: eqDrain)
+            return (res.mins, c.label, res.low, res.high)
+        }
+
         switch mode {
         case .discharging:
             let primaryMins: Int?
@@ -554,38 +538,27 @@ enum BatteryRuntimeEstimator {
                 isCappedHigh: cappedHigh
             )
 
-        case .charging:
+        case .charging, .pluggedHold:
             // Prefer Apple BMS AvgTimeToFull when valid (accounts for >80% constant-voltage taper);
             // fall back to linear Wh / netChargeWatts when BMS reports 65535 (unconverged).
             let chargeMins: Int?
-            if let bmsFull = snapshot.bmsTimeToFullMinutes, bmsFull > 0 {
-                chargeMins = min(1440, bmsFull)
-            } else if let netW = cleanNetWatts, netW >= 2.0 {
-                let missingWh = max(0.0, fullWh - remainingWh)
-                let est = Int((missingWh / netW * 60.0).rounded())
-                chargeMins = max(1, min(1440, est))
+            if mode == .charging {
+                if let bmsFull = snapshot.bmsTimeToFullMinutes, bmsFull > 0 {
+                    chargeMins = min(1440, bmsFull)
+                } else if let netW = cleanNetWatts, netW >= 2.0 {
+                    let missingWh = max(0.0, fullWh - remainingWh)
+                    let est = Int((missingWh / netW * 60.0).rounded())
+                    chargeMins = max(1, min(1440, est))
+                } else {
+                    chargeMins = nil
+                }
             } else {
                 chargeMins = nil
             }
 
-            let unpluggedMins: Int?
-            let basisLabel: String
-            var cappedLow = false
-            var cappedHigh = false
-            if let c = chosen {
-                let eqDrain = max(minEffectiveDrainWatts, c.watts - c.chargingLoss)
-                let res = minutesFrom(energyWh: remainingWh, drainWatts: eqDrain)
-                unpluggedMins = res.mins
-                cappedLow = res.low
-                cappedHigh = res.high
-                basisLabel = c.label
-            } else {
-                unpluggedMins = nil
-                basisLabel = "计算中"
-            }
-
+            let unplugged = computeUnpluggedEstimate()
             return BatteryRuntimeEstimate(
-                mode: .charging,
+                mode: mode,
                 percent: snapshot.percent,
                 remainingWh: remainingWh,
                 fullWh: fullWh,
@@ -593,42 +566,10 @@ enum BatteryRuntimeEstimator {
                 primaryRuntimeMinutes: nil,
                 avg1mReferenceMinutes: nil,
                 chargeToFullMinutes: chargeMins,
-                unpluggedRuntimeMinutes: unpluggedMins,
-                basisShortLabel: basisLabel,
-                isCappedLow: cappedLow,
-                isCappedHigh: cappedHigh
-            )
-
-        case .pluggedHold:
-            let unpluggedMins: Int?
-            let basisLabel: String
-            var cappedLow = false
-            var cappedHigh = false
-            if let c = chosen {
-                let eqDrain = max(minEffectiveDrainWatts, c.watts - c.chargingLoss)
-                let res = minutesFrom(energyWh: remainingWh, drainWatts: eqDrain)
-                unpluggedMins = res.mins
-                cappedLow = res.low
-                cappedHigh = res.high
-                basisLabel = c.label
-            } else {
-                unpluggedMins = nil
-                basisLabel = "计算中"
-            }
-
-            return BatteryRuntimeEstimate(
-                mode: .pluggedHold,
-                percent: snapshot.percent,
-                remainingWh: remainingWh,
-                fullWh: fullWh,
-                netBatteryWatts: cleanNetWatts,
-                primaryRuntimeMinutes: nil,
-                avg1mReferenceMinutes: nil,
-                chargeToFullMinutes: nil,
-                unpluggedRuntimeMinutes: unpluggedMins,
-                basisShortLabel: basisLabel,
-                isCappedLow: cappedLow,
-                isCappedHigh: cappedHigh
+                unpluggedRuntimeMinutes: unplugged.mins,
+                basisShortLabel: unplugged.label,
+                isCappedLow: unplugged.low,
+                isCappedHigh: unplugged.high
             )
         }
     }
@@ -841,7 +782,6 @@ enum SMCPacketCodec {
     static let offsetDataType = 32
     static let offsetResult = 40
     static let offsetData8 = 42
-    static let offsetData32 = 44
     static let offsetBytes = 48
 
     static func fourCC(_ s: String) -> UInt32 {
@@ -866,18 +806,36 @@ enum SMCPacketCodec {
             | (UInt32(buffer[offset + 3]) << 24)
     }
 
-    static func makeKeyInfoPacket(key: UInt32) -> [UInt8] {
-        var buf = [UInt8](repeating: 0, count: packetSize)
+    static func fillKeyInfoPacket(_ buf: inout [UInt8], key: UInt32) {
+        buf.withUnsafeMutableBytes { ptr in
+            if let base = ptr.baseAddress {
+                memset(base, 0, min(ptr.count, packetSize))
+            }
+        }
         writeUInt32LE(&buf, offset: offsetKey, value: key)
         buf[offsetData8] = cmdGetKeyInfo
+    }
+
+    static func fillReadKeyPacket(_ buf: inout [UInt8], key: UInt32, dataSize: UInt32) {
+        buf.withUnsafeMutableBytes { ptr in
+            if let base = ptr.baseAddress {
+                memset(base, 0, min(ptr.count, packetSize))
+            }
+        }
+        writeUInt32LE(&buf, offset: offsetKey, value: key)
+        writeUInt32LE(&buf, offset: offsetDataSize, value: dataSize)
+        buf[offsetData8] = cmdReadKey
+    }
+
+    static func makeKeyInfoPacket(key: UInt32) -> [UInt8] {
+        var buf = [UInt8](repeating: 0, count: packetSize)
+        fillKeyInfoPacket(&buf, key: key)
         return buf
     }
 
     static func makeReadKeyPacket(key: UInt32, dataSize: UInt32) -> [UInt8] {
         var buf = [UInt8](repeating: 0, count: packetSize)
-        writeUInt32LE(&buf, offset: offsetKey, value: key)
-        writeUInt32LE(&buf, offset: offsetDataSize, value: dataSize)
-        buf[offsetData8] = cmdReadKey
+        fillReadKeyPacket(&buf, key: key, dataSize: dataSize)
         return buf
     }
 
@@ -947,6 +905,8 @@ final class LiveSMCPowerReader: PowerTelemetryReading {
 
     private var conn: io_connect_t = IO_OBJECT_NULL
     private var didProbeKeys = false
+    private var inputBuf = [UInt8](repeating: 0, count: SMCPacketCodec.packetSize)
+    private var outputBuf = [UInt8](repeating: 0, count: SMCPacketCodec.packetSize)
     private var totalKey: CachedKey?
     private var displayKey: CachedKey?
     private var socKey: CachedKey?
@@ -1078,12 +1038,16 @@ final class LiveSMCPowerReader: PowerTelemetryReading {
         return true
     }
 
-    private func callSMC(_ input: [UInt8]) -> [UInt8]? {
-        guard conn != IO_OBJECT_NULL else { return nil }
-        var output = [UInt8](repeating: 0, count: SMCPacketCodec.packetSize)
+    private func callSMCInPlace() -> Bool {
+        guard conn != IO_OBJECT_NULL else { return false }
+        outputBuf.withUnsafeMutableBytes { ptr in
+            if let base = ptr.baseAddress {
+                memset(base, 0, min(ptr.count, SMCPacketCodec.packetSize))
+            }
+        }
         var outSize = SMCPacketCodec.packetSize
-        let kr = input.withUnsafeBytes { inPtr in
-            output.withUnsafeMutableBytes { outPtr in
+        let kr = inputBuf.withUnsafeBytes { inPtr in
+            outputBuf.withUnsafeMutableBytes { outPtr in
                 IOConnectCallStructMethod(
                     conn,
                     SMCPacketCodec.selectorHandleYPCEvent,
@@ -1094,15 +1058,15 @@ final class LiveSMCPowerReader: PowerTelemetryReading {
                 )
             }
         }
-        guard kr == KERN_SUCCESS, output[SMCPacketCodec.offsetResult] == 0 else { return nil }
-        return output
+        return kr == KERN_SUCCESS && outputBuf[SMCPacketCodec.offsetResult] == 0
     }
 
     private func probeFirstKey(in candidates: [String]) -> CachedKey? {
         for name in candidates {
             let code = SMCPacketCodec.fourCC(name)
-            guard let infoResp = callSMC(SMCPacketCodec.makeKeyInfoPacket(key: code)),
-                  let info = SMCPacketCodec.parseKeyInfo(from: infoResp) else {
+            SMCPacketCodec.fillKeyInfoPacket(&inputBuf, key: code)
+            guard callSMCInPlace(),
+                  let info = SMCPacketCodec.parseKeyInfo(from: outputBuf) else {
                 continue
             }
             let cached = CachedKey(name: name, code: code, dataSize: info.dataSize, dataType: info.dataType)
@@ -1128,15 +1092,16 @@ final class LiveSMCPowerReader: PowerTelemetryReading {
     }
 
     private func readPowerKey(_ key: CachedKey) -> Double? {
-        guard let resp = callSMC(SMCPacketCodec.makeReadKeyPacket(key: key.code, dataSize: key.dataSize)) else {
+        SMCPacketCodec.fillReadKeyPacket(&inputBuf, key: key.code, dataSize: key.dataSize)
+        guard callSMCInPlace() else {
             return nil
         }
         let end = SMCPacketCodec.offsetBytes + Int(key.dataSize)
-        guard end <= resp.count else { return nil }
+        guard end <= outputBuf.count else { return nil }
         return SMCPacketCodec.decodePowerValue(
             dataType: key.dataType,
             dataSize: key.dataSize,
-            bytes: resp[SMCPacketCodec.offsetBytes..<end]
+            bytes: outputBuf[SMCPacketCodec.offsetBytes..<end]
         )
     }
 
@@ -1165,32 +1130,87 @@ struct PowerRollingWindow {
     static let shortWindowSeconds: TimeInterval = 60.0
     static let maxGapSeconds: TimeInterval = 15.0
 
-    private(set) var samples: [PowerSample] = []
+    private var buffer: [PowerSample?] = []
+    private var head: Int = 0
+    private(set) var count: Int = 0
+
+    var isEmpty: Bool { count == 0 }
+
+    /// Ordered snapshot of samples in the rolling window (materialized on demand).
+    var samples: [PowerSample] {
+        guard count > 0 else { return [] }
+        let cap = buffer.count
+        var result: [PowerSample] = []
+        result.reserveCapacity(count)
+        for offset in 0..<count {
+            if let sample = buffer[(head + offset) % cap] {
+                result.append(sample)
+            }
+        }
+        return result
+    }
+
+    private var lastSample: PowerSample? {
+        guard count > 0 else { return nil }
+        return buffer[(head + count - 1) % buffer.count]
+    }
 
     mutating func reset() {
-        samples.removeAll(keepingCapacity: false)
+        buffer.removeAll(keepingCapacity: false)
+        head = 0
+        count = 0
+    }
+
+    private mutating func clearKeepingCapacity() {
+        let cap = buffer.count
+        for offset in 0..<count {
+            buffer[(head + offset) % cap] = nil
+        }
+        head = 0
+        count = 0
+    }
+
+    private mutating func growIfNeeded() {
+        guard count == buffer.count else { return }
+        let oldCap = buffer.count
+        let newCap = max(64, oldCap * 2)
+        var newBuf = [PowerSample?](repeating: nil, count: newCap)
+        for offset in 0..<count {
+            newBuf[offset] = buffer[(head + offset) % oldCap]
+        }
+        buffer = newBuf
+        head = 0
     }
 
     mutating func append(_ sample: PowerSample) {
-        if let last = samples.last {
+        if let last = lastSample {
             let delta = sample.monotonicTime - last.monotonicTime
             if delta < 0 || delta > Self.maxGapSeconds {
                 // Sleep/wake gap or clock discontinuity: start fresh window cleanly
-                samples.removeAll(keepingCapacity: true)
+                clearKeepingCapacity()
             }
         }
-        samples.append(sample)
         prune(now: sample.monotonicTime)
+        growIfNeeded()
+        let tail = (head + count) % buffer.count
+        buffer[tail] = sample
+        count += 1
     }
 
     mutating func prune(now: TimeInterval) {
+        guard count > 0 else { return }
         let cutoff = now - Self.maxWindowSeconds
-        if let firstValidIdx = samples.firstIndex(where: { $0.monotonicTime >= cutoff }) {
-            if firstValidIdx > 0 {
-                samples.removeFirst(firstValidIdx)
+        let cap = buffer.count
+        while count > 0 {
+            if let oldest = buffer[head], oldest.monotonicTime >= cutoff {
+                break
             }
-        } else {
-            samples.removeAll(keepingCapacity: true)
+            buffer[head] = nil
+            head = (head + 1) % cap
+            count -= 1
+        }
+        if count == 0 {
+            head = 0
         }
     }
 
@@ -1199,18 +1219,45 @@ struct PowerRollingWindow {
         now: TimeInterval,
         assumedSampleInterval: TimeInterval
     ) -> PowerWindowAverage? {
+        guard count > 0 else { return nil }
         let cutoff = now - windowSeconds
-        let subset = samples.filter { $0.monotonicTime >= cutoff }
-        guard let first = subset.first else { return nil }
+        let cap = buffer.count
 
-        let count = Double(subset.count)
-        let avgTotal = subset.reduce(0.0) { $0 + $1.totalWatts } / count
+        var subsetCount = 0
+        var firstTime: TimeInterval?
+        var totalSum = 0.0
+        var displaySum = 0.0
+        var displayCount = 0
+        var sumsByKind: [PowerSubComponentKind: Double] = [:]
+        var samplesWithSubs = 0
 
-        let displayValues = subset.compactMap(\.displayWatts)
+        for offset in 0..<count {
+            guard let s = buffer[(head + offset) % cap], s.monotonicTime >= cutoff else { continue }
+            if firstTime == nil {
+                firstTime = s.monotonicTime
+            }
+            subsetCount += 1
+            totalSum += s.totalWatts
+            if let d = s.displayWatts {
+                displaySum += d
+                displayCount += 1
+            }
+            if !s.subComponents.isEmpty {
+                samplesWithSubs += 1
+                for comp in s.subComponents {
+                    sumsByKind[comp.kind, default: 0.0] += comp.watts
+                }
+            }
+        }
+
+        guard subsetCount > 0, let first = firstTime else { return nil }
+        let denomCount = Double(subsetCount)
+        let avgTotal = totalSum / denomCount
+
         let avgDisplay: Double?
         let avgOther: Double?
-        if displayValues.count == subset.count {
-            let d = displayValues.reduce(0.0, +) / count
+        if displayCount == subsetCount {
+            let d = displaySum / denomCount
             avgDisplay = d
             avgOther = max(0.0, avgTotal - d)
         } else {
@@ -1218,65 +1265,41 @@ struct PowerRollingWindow {
             avgOther = nil
         }
 
-        let socValues = subset.compactMap(\.socWatts)
-        let avgSoc: Double?
-        let avgBoard: Double?
-        if let o = avgOther, socValues.count == subset.count {
-            let s = min(o, max(0.0, socValues.reduce(0.0, +) / count))
-            avgSoc = s
-            avgBoard = max(0.0, o - s)
-        } else {
-            avgSoc = nil
-            avgBoard = nil
-        }
-
-        let span = max(0.0, now - first.monotonicTime)
+        let span = max(0.0, now - first)
         let step = max(1.0, assumedSampleInterval)
         let covered = min(windowSeconds, max(step, span + step))
-        let isFull = subset.count >= 2 && span >= (windowSeconds - max(2.0, step))
+        let isFull = subsetCount >= 2 && span >= (windowSeconds - max(2.0, step))
 
         // Linear average of per-sample hardware sub-components over the window (eliminates 1s SMC phase lag)
         var avgSubComponents: [PowerSubComponent] = []
-        if let o = avgOther {
-            var sumsByKind: [PowerSubComponentKind: Double] = [:]
-            var samplesWithSubs = 0
-            for s in subset where !s.subComponents.isEmpty {
-                samplesWithSubs += 1
-                for comp in s.subComponents {
-                    sumsByKind[comp.kind, default: 0.0] += comp.watts
+        if let o = avgOther, samplesWithSubs > 0 {
+            let subDenom = Double(samplesWithSubs)
+            let denomW = o > 0.05 ? o : 1.0
+            avgSubComponents = sumsByKind
+                .map { (kind, sumW) -> PowerSubComponent in
+                    let avgW = sumW / subDenom
+                    return PowerSubComponent(
+                        kind: kind,
+                        label: kind.displayLabel,
+                        watts: avgW,
+                        ratio: o > 0.05 ? max(0.0, min(1.0, avgW / denomW)) : 0.0
+                    )
                 }
-            }
-            if samplesWithSubs > 0 {
-                let subDenom = Double(samplesWithSubs)
-                let denomW = o > 0.05 ? o : 1.0
-                avgSubComponents = sumsByKind
-                    .map { (kind, sumW) -> PowerSubComponent in
-                        let avgW = sumW / subDenom
-                        return PowerSubComponent(
-                            kind: kind,
-                            label: kind.displayLabel,
-                            watts: avgW,
-                            ratio: o > 0.05 ? max(0.0, min(1.0, avgW / denomW)) : 0.0
-                        )
+                .sorted { lhs, rhs in
+                    if abs(lhs.watts - rhs.watts) > 0.001 {
+                        return lhs.watts > rhs.watts
                     }
-                    .sorted { lhs, rhs in
-                        if abs(lhs.watts - rhs.watts) > 0.001 {
-                            return lhs.watts > rhs.watts
-                        }
-                        return lhs.kind.rawValue < rhs.kind.rawValue
-                    }
-            }
+                    return lhs.kind.rawValue < rhs.kind.rawValue
+                }
         }
 
         return PowerWindowAverage(
             totalWatts: avgTotal,
             displayWatts: avgDisplay,
             otherWatts: avgOther,
-            socWatts: avgSoc,
-            boardWatts: avgBoard,
             subComponents: avgSubComponents,
             coveredSeconds: covered,
-            sampleCount: subset.count,
+            sampleCount: subsetCount,
             isFullWindow: isFull
         )
     }
@@ -1299,6 +1322,11 @@ struct ProcessRawSnapshot: Equatable {
 
 protocol ProcessSnapshotReading: AnyObject {
     func captureSnapshot(monotonicTime: TimeInterval) -> ProcessRawSnapshot
+    func clearCache()
+}
+
+extension ProcessSnapshotReading {
+    func clearCache() {}
 }
 
 enum ProcessActivityAggregator {
@@ -1394,40 +1422,26 @@ final class LiveProcessSnapshotReader: ProcessSnapshotReading {
         self.timebaseDenom = UInt64(max(1, tb.denom))
     }
 
+    func clearCache() {
+        metaCache.removeAll(keepingCapacity: false)
+    }
+
     func captureSnapshot(monotonicTime: TimeInterval) -> ProcessRawSnapshot {
-        let pidCount = proc_listallpids(nil, 0)
-        guard pidCount > 0 else {
-            metaCache.removeAll()
-            return ProcessRawSnapshot(monotonicTime: monotonicTime, entries: [:])
-        }
-        var capacity = Int(pidCount) + 64
-        var pids = [pid_t](repeating: 0, count: capacity)
-        var count = pids.withUnsafeMutableBufferPointer { buf in
-            proc_listallpids(buf.baseAddress, Int32(buf.count * MemoryLayout<pid_t>.size))
-        }
-        if count >= capacity {
-            capacity *= 2
-            pids = [pid_t](repeating: 0, count: capacity)
-            count = pids.withUnsafeMutableBufferPointer { buf in
-                proc_listallpids(buf.baseAddress, Int32(buf.count * MemoryLayout<pid_t>.size))
-            }
-        }
-        guard count > 0 else {
+        let pids = SystemProcessLister.listAllPIDs()
+        guard !pids.isEmpty else {
             metaCache.removeAll()
             return ProcessRawSnapshot(monotonicTime: monotonicTime, entries: [:])
         }
 
-        let validCount = min(Int(count), pids.count)
         var entries: [Int32: ProcessRawSnapshotEntry] = [:]
-        entries.reserveCapacity(validCount)
+        entries.reserveCapacity(pids.count)
         var nextCache: [pid_t: CachedProcessMeta] = [:]
-        nextCache.reserveCapacity(validCount)
+        nextCache.reserveCapacity(pids.count)
 
         var nameBuf: [CChar] = []
         var pathBuf: [CChar] = []
 
-        for i in 0..<validCount {
-            let pid = pids[i]
+        for pid in pids {
             if pid <= 0 { continue }
 
             var ru = rusage_info_v6()
@@ -1534,6 +1548,7 @@ final class PowerMonitorController {
     private var lastProcessSnapshot: ProcessRawSnapshot?
     private var topAppsStatus: TopAppsStatus = .idle
     private var isDisplayAsleep = false
+    private var isScreenLocked = false
     private var isSystemAsleep = false
     private var isMenuOpen = false
     private var isStopped = false
@@ -1601,6 +1616,7 @@ final class PowerMonitorController {
             isStopped = true
             cancelTimersOnQueue()
             lastProcessSnapshot = nil
+            processReader.clearCache()
             topAppsStatus = .idle
             window.reset()
             latestSample = nil
@@ -1623,7 +1639,8 @@ final class PowerMonitorController {
             guard self.preferences.barMetric != metric else { return }
             self.preferences.barMetric = metric
             self.store.save(self.preferences)
-            if self.preferences.isEnabled && !self.isDisplayAsleep && metric == .runtimeAndTotal {
+            self.reconcileTimerOnQueue()
+            if self.preferences.isEnabled && !self.isDisplayAsleep && !self.isScreenLocked && metric == .runtimeAndTotal {
                 let now = self.monotonicNow()
                 if (now - self.lastBatteryReadTime) >= 4.0 || self.latestBatterySnapshot == nil {
                     self.latestBatterySnapshot = self.batteryReader.readBatterySnapshot()
@@ -1687,19 +1704,13 @@ final class PowerMonitorController {
 
     func setDisplayAsleep(_ asleep: Bool) {
         queue.async { [weak self] in
-            guard let self, !self.isStopped else { return }
-            guard self.isDisplayAsleep != asleep else { return }
-            self.isDisplayAsleep = asleep
-            if !asleep && self.preferences.isEnabled && self.preferences.barMetric == .runtimeAndTotal {
-                let now = self.monotonicNow()
-                if (now - self.lastBatteryReadTime) >= 4.0 || self.latestBatterySnapshot == nil {
-                    self.latestBatterySnapshot = self.batteryReader.readBatterySnapshot()
-                    self.lastBatteryReadTime = now
-                }
-            }
-            // Keep background SMC sampling running while enabled so closed-lid averages remain accurate;
-            // UI layer checks `isDisplayAsleep` to skip menu bar redraws while screen is off.
-            self.emitStateOnQueue()
+            self?.setDisplayAsleepOnQueue(asleep)
+        }
+    }
+
+    func setScreenLocked(_ locked: Bool) {
+        queue.async { [weak self] in
+            self?.setScreenLockedOnQueue(locked)
         }
     }
 
@@ -1737,8 +1748,19 @@ final class PowerMonitorController {
     }
 
     func setDisplayAsleepSyncForTesting(_ asleep: Bool) {
-        isDisplayAsleep = asleep
-        emitStateOnQueue()
+        setDisplayAsleepOnQueue(asleep)
+    }
+
+    func setScreenLockedSyncForTesting(_ locked: Bool) {
+        setScreenLockedOnQueue(locked)
+    }
+
+    func windowSampleCountSyncForTesting() -> Int {
+        window.count
+    }
+
+    func activeTimerIntervalSyncForTesting() -> TimeInterval? {
+        activeTimerInterval
     }
 
     func setSystemAsleepSyncForTesting(_ asleep: Bool) {
@@ -1752,6 +1774,56 @@ final class PowerMonitorController {
     }
 
     // MARK: - Internal Queue Logic
+
+    private var isSilentCollectionOnQueue: Bool {
+        !isMenuOpen && (!preferences.showsInMenuBar || isDisplayAsleep || isScreenLocked)
+    }
+
+    private func currentSensorDescriptionOnQueue() -> String {
+        if !preferences.isEnabled {
+            return "未开启（关闭时不采样，零后台开销）"
+        } else if let latest = latestSample {
+            return latest.source.descriptionText
+        } else {
+            return "正在读取传感器…"
+        }
+    }
+
+    private func setDisplayAsleepOnQueue(_ asleep: Bool) {
+        guard !isStopped else { return }
+        guard isDisplayAsleep != asleep else { return }
+        isDisplayAsleep = asleep
+        reconcileTimerOnQueue()
+        if !asleep && preferences.isEnabled && !isScreenLocked && preferences.barMetric == .runtimeAndTotal {
+            let now = monotonicNow()
+            if (now - lastBatteryReadTime) >= 4.0 || latestBatterySnapshot == nil {
+                latestBatterySnapshot = batteryReader.readBatterySnapshot()
+                lastBatteryReadTime = now
+            }
+        }
+        // Keep background SMC sampling running while enabled so closed-lid averages remain accurate;
+        // UI layer checks `isDisplayAsleep` to skip menu bar redraws while screen is off.
+        emitStateOnQueue()
+    }
+
+    private func setScreenLockedOnQueue(_ locked: Bool) {
+        guard !isStopped else { return }
+        guard isScreenLocked != locked else { return }
+        isScreenLocked = locked
+        reconcileTimerOnQueue()
+        if !locked && preferences.isEnabled && !isSystemAsleep {
+            if !isDisplayAsleep && preferences.barMetric == .runtimeAndTotal {
+                let now = monotonicNow()
+                if (now - lastBatteryReadTime) >= 4.0 || latestBatterySnapshot == nil {
+                    latestBatterySnapshot = batteryReader.readBatterySnapshot()
+                    lastBatteryReadTime = now
+                }
+            }
+            emitStateOnQueue()
+        } else {
+            emitStateOnQueue(notify: !isSilentCollectionOnQueue)
+        }
+    }
 
     private func setEnabledOnQueue(_ enabled: Bool) {
         guard !isStopped else { return }
@@ -1781,6 +1853,7 @@ final class PowerMonitorController {
             latestBatterySnapshot = nil
             lastBatteryReadTime = -1000.0
             lastProcessSnapshot = nil
+            processReader.clearCache()
             topAppsStatus = .idle
             reader.close()
             emitStateOnQueue()
@@ -1806,6 +1879,7 @@ final class PowerMonitorController {
             menuQuickProcWorkItem?.cancel()
             menuQuickProcWorkItem = nil
             lastProcessSnapshot = nil
+            processReader.clearCache()
             topAppsStatus = .idle
             reconcileTimerOnQueue()
             emitStateOnQueue()
@@ -1832,6 +1906,9 @@ final class PowerMonitorController {
         if isMenuOpen {
             return 1.0
         }
+        if isSilentCollectionOnQueue {
+            return max(5.0, TimeInterval(preferences.clampedIntervalSeconds))
+        }
         return TimeInterval(preferences.clampedIntervalSeconds)
     }
 
@@ -1840,7 +1917,14 @@ final class PowerMonitorController {
             cancelTimersOnQueue()
             return
         }
-        let leewayMs = isMenuOpen ? 100 : (desired >= 5 ? 1000 : 500)
+        let leewayMs: Int
+        if isMenuOpen {
+            leewayMs = 100
+        } else if isSilentCollectionOnQueue {
+            leewayMs = 1500
+        } else {
+            leewayMs = desired >= 5 ? 1000 : 500
+        }
         if activeTimerInterval == desired && activeTimerLeewayMs == leewayMs && (sampleTimer != nil || !scheduleTimers) {
             return
         }
@@ -1897,13 +1981,12 @@ final class PowerMonitorController {
             window.prune(now: now)
         }
 
-        let isSilentCollection = !isMenuOpen && (!preferences.showsInMenuBar || isDisplayAsleep)
+        let isSilentCollection = isSilentCollectionOnQueue
 
-        // Skip AppleSmartBattery IORegistry reads during silent background collection
-        // unless runtime-and-total is actively visible on an awake display or the menu is open.
+        // Only read AppleSmartBattery IORegistry tree when the menu dashboard is open or
+        // runtime-and-total is actively visible on an awake, unlocked display.
         let shouldReadBattery = isMenuOpen
-            || !isSilentCollection
-            || (preferences.barMetric == .runtimeAndTotal && !isDisplayAsleep)
+            || (preferences.barMetric == .runtimeAndTotal && !isDisplayAsleep && !isScreenLocked)
         if shouldReadBattery {
             // Throttle AppleSmartBattery IORegistry reads to 4s while menu closed, 1.5s when open
             let batteryStale = (now - lastBatteryReadTime) >= (isMenuOpen ? 1.5 : 4.0) || latestBatterySnapshot == nil
@@ -1921,20 +2004,13 @@ final class PowerMonitorController {
         }
 
         if isSilentCollection {
-            // Keep latest sample & rolling history updated without avg1m/avg5m math or main-thread wakeup.
-            let sensorDesc: String
-            if !preferences.isEnabled {
-                sensorDesc = "未开启（关闭时不采样，零后台开销）"
-            } else if let latest = latestSample {
-                sensorDesc = latest.source.descriptionText
-            } else {
-                sensorDesc = "正在读取传感器…"
-            }
+            // Keep latest sample & rolling window updated without avg1m/avg5m math, history copies, or main-thread wakeup.
+            let sensorDesc = currentSensorDescriptionOnQueue()
             stateLock.lock()
             cachedState.isEnabled = preferences.isEnabled
             cachedState.preferences = preferences
             cachedState.latest = latestSample
-            cachedState.history = preferences.isEnabled ? window.samples : []
+            cachedState.history = []
             cachedState.latestMonotonicTime = latestSample?.monotonicTime ?? now
             cachedState.topAppsStatus = preferences.isEnabled ? topAppsStatus : .idle
             cachedState.sensorDescription = sensorDesc
@@ -1962,21 +2038,11 @@ final class PowerMonitorController {
         if preferences.isEnabled, let batt = latestBatterySnapshot {
             batteryEstimate = BatteryRuntimeEstimator.estimate(
                 snapshot: batt,
-                latest: latestSample,
                 avg1m: avg1m,
                 avg5m: avg5m
             )
         } else {
             batteryEstimate = nil
-        }
-
-        let sensorDesc: String
-        if !preferences.isEnabled {
-            sensorDesc = "未开启（关闭时不采样，零后台开销）"
-        } else if let latest = latestSample {
-            sensorDesc = latest.source.descriptionText
-        } else {
-            sensorDesc = "正在读取传感器…"
         }
 
         return PowerMonitorUIState(
@@ -1986,10 +2052,10 @@ final class PowerMonitorController {
             avg1m: avg1m,
             avg5m: avg5m,
             batteryEstimate: batteryEstimate,
-            history: preferences.isEnabled ? window.samples : [],
+            history: (preferences.isEnabled && isMenuOpen) ? window.samples : [],
             latestMonotonicTime: now,
             topAppsStatus: preferences.isEnabled ? topAppsStatus : .idle,
-            sensorDescription: sensorDesc,
+            sensorDescription: currentSensorDescriptionOnQueue(),
             isDisplayAsleep: isDisplayAsleep,
             isMenuOpen: isMenuOpen,
             isTimerActive: desiredTimerIntervalOnQueue() != nil

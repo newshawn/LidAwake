@@ -95,7 +95,6 @@ final class SingleInstanceGuard {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let engineQueue = DispatchQueue(label: "com.local.lidawake.engine", qos: .userInitiated)
     private let interactiveQueue = DispatchQueue(label: "com.local.lidawake.interactive", qos: .userInitiated)
-    private let toolsQueue = DispatchQueue(label: "com.local.lidawake.tools", qos: .userInitiated)
 
     private let backend = LivePowerBackend()
     private let storage = UserDefaultsLedgerStorage()
@@ -108,15 +107,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastMonitoredVirtualSpec: VirtualDisplaySpec?
     private var backgroundTimer: DispatchSourceTimer?
     private var backgroundTimerIntervalSeconds: TimeInterval = 0
-    private var caffeineGuardTimer: DispatchSourceTimer?
     private var remotePollTimer: DispatchSourceTimer?
     private var signalSources: [DispatchSourceSignal] = []
     private var distributedObservers: [NSObjectProtocol] = []
     private var lastEmittedEngineState: SessionUIState?
 
-    private let spacingService = MenuBarSpacingService()
-    private let trayItemsService = SystemTrayItemsService()
-    private var spacingWindowController: MenuBarSpacingWindowController?
     private let keyboardCleaningController = KeyboardCleaningController()
     private var keyboardCleaningHUDController: KeyboardCleaningHUDController?
     private var keyboardCleaningState = KeyboardCleaningUIState()
@@ -128,7 +123,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var wpsCleanerState = WPSCleanerUIState()
     private let appUninstallerWindowManager = AppUninstallerWindowManager()
     private var workspaceObservers: [NSObjectProtocol] = []
-    private var isTogglingTrayItems = false
     private let interactiveStateLock = NSLock()
     private var isInteractiveActionInFlight = false
 
@@ -141,7 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var wakeHintItem: NSMenuItem!
     private var powerCardSeparatorItem: NSMenuItem!
     private var powerCardMenuItem: NSMenuItem!
-    private var powerCardView: PowerMenuCardView!
+    private var powerCardView: PowerMenuCardView?
 
     // 2 Mutually Exclusive Modes
     private var normalModeItem: NSMenuItem!
@@ -169,11 +163,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var sudoersStatusItem: NSMenuItem!
     private var sudoersActionItem: NSMenuItem!
     private var sudoersRemoveItem: NSMenuItem!
-
-    // Grouped Menu Bar Appearance Submenu
-    private var toggleWifiBatteryItem: NSMenuItem!
-    private var spacingStatusItem: NSMenuItem!
-    private var spacingPresetItems: [SystemMenuBarSpacingPreset: NSMenuItem] = [:]
 
     // Grouped Input Source Guard Submenu
     private var inputSourceGuardStatusItem: NSMenuItem!
@@ -230,6 +219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.applyWPSCleanerState(cleanerState)
         }
         setupWorkspaceObservers()
+        powerMonitorController.setScreenLocked(HardwarePowerReader.isSessionScreenLocked())
         powerMonitorController.start()
         applyPowerMonitorState(powerMonitorController.state)
         wpsCleanerController.start()
@@ -254,7 +244,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ctrl.onStateChanged = { [weak self] state in
                 guard let self else { return }
                 self.updateBackgroundTimerOnEngineQueue(state: state)
-                self.updateCaffeineGuardTimerOnEngineQueue(active: state.mode == .caffeine && !state.protectionLocked)
                 self.updateRemotePollTimerOnEngineQueue(active: state.shouldPollRemoteControlFast)
                 self.updateDisplayReconfigObserverOnEngineQueue(active: state.shouldObserveDisplayReconfiguration)
                 self.updateLocalInputMonitorOnEngineQueue(
@@ -284,7 +273,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let initial = ctrl.currentUIState()
             self.lastEmittedEngineState = initial
             self.updateBackgroundTimerOnEngineQueue(state: initial)
-            self.updateCaffeineGuardTimerOnEngineQueue(active: initial.mode == .caffeine && !initial.protectionLocked)
             self.updateRemotePollTimerOnEngineQueue(active: initial.shouldPollRemoteControlFast)
             self.updateDisplayReconfigObserverOnEngineQueue(active: initial.shouldObserveDisplayReconfiguration)
             self.updateLocalInputMonitorOnEngineQueue(
@@ -294,7 +282,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             DispatchQueue.main.async {
                 self.applyUIState(initial)
-                self.refreshMenuBarToolsUI()
             }
         }
     }
@@ -329,8 +316,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.backgroundTimer?.cancel()
             self.backgroundTimer = nil
             self.backgroundTimerIntervalSeconds = 0
-            self.caffeineGuardTimer?.cancel()
-            self.caffeineGuardTimer = nil
             self.remotePollTimer?.cancel()
             self.remotePollTimer = nil
             self.displayReconfigObserver?.stop()
@@ -348,6 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         inputSourceGuardController.stop()
         keyboardCleaningController.stop()
         keyboardCleaningHUDController?.dismiss()
+        keyboardCleaningHUDController = nil
     }
 
     private func setupTerminationSignalHandlers() {
@@ -363,7 +349,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Runs strictly on engineQueue. Uses a relaxed 30s cadence in idle Normal mode
-    /// and a 10s cadence while caffeine, pending restores, protection lock, or remote virtual display is active.
+    /// and a 10s cadence while caffeine, pending restores, protection lock, or remote virtual display is active
+    /// (also serving as the periodic SleepDisabled drift guard in caffeine mode via `controller?.tick()`).
     private func updateBackgroundTimerOnEngineQueue(state: SessionUIState) {
         let isIdleNormal = (state.mode == .normal
             && !state.sleepDisabledPendingClear
@@ -386,31 +373,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             timer.resume()
             backgroundTimer = timer
-        }
-    }
-
-    /// Runs strictly on engineQueue. Only schedules the 5s guard timer while in active caffeine mode
-    /// so Normal mode incurs zero guard wakeups.
-    private func updateCaffeineGuardTimerOnEngineQueue(active: Bool) {
-        if active {
-            guard caffeineGuardTimer == nil else { return }
-            let guardTimer = DispatchSource.makeTimerSource(queue: engineQueue)
-            guardTimer.schedule(deadline: .now() + 5.0, repeating: 5.0, leeway: .seconds(1))
-            guardTimer.setEventHandler { [weak self] in
-                guard let self, let ctrl = self.controller,
-                      ctrl.ledger.mode == .caffeine,
-                      !ctrl.ledger.protectionLocked else {
-                    return
-                }
-                if HardwarePowerReader.readRootDomainBoolProperty("SleepDisabled") == .no {
-                    ctrl.handleRootDomainChanged()
-                }
-            }
-            guardTimer.resume()
-            caffeineGuardTimer = guardTimer
-        } else {
-            caffeineGuardTimer?.cancel()
-            caffeineGuardTimer = nil
         }
     }
 
@@ -478,12 +440,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Menu Setup
 
+    private static let menuIconConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+
     private func menuIcon(_ symbolName: String) -> NSImage? {
-        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
         let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
-            .withSymbolConfiguration(config)
+            .withSymbolConfiguration(Self.menuIconConfig)
         img?.isTemplate = true
         return img
+    }
+
+    @discardableResult
+    private func ensurePowerCardView() -> PowerMenuCardView? {
+        guard powerMonitorState.isEnabled && isMenuCurrentlyOpen else { return nil }
+        if let existing = powerCardView {
+            if powerCardMenuItem.view !== existing {
+                powerCardMenuItem.view = existing
+            }
+            return existing
+        }
+        let card = PowerMenuCardView(frame: .zero)
+        card.onBreakdownWindowSelected = { [weak self] window in
+            self?.powerMonitorController.setBreakdownWindow(window)
+        }
+        powerCardView = card
+        powerCardMenuItem.view = card
+        return card
     }
 
     private func setupMenu() {
@@ -509,12 +490,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         powerCardSeparatorItem.isHidden = true
         menu.addItem(powerCardSeparatorItem)
 
-        powerCardView = PowerMenuCardView(frame: .zero)
-        powerCardView.onBreakdownWindowSelected = { [weak self] window in
-            self?.powerMonitorController.setBreakdownWindow(window)
-        }
         powerCardMenuItem = NSMenuItem()
-        powerCardMenuItem.view = powerCardView
         powerCardMenuItem.isHidden = true
         menu.addItem(powerCardMenuItem)
 
@@ -714,42 +690,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsMenuItem.submenu = settingsSubmenu
         menu.addItem(settingsMenuItem)
 
-        // 5. Menu Bar Appearance Submenu
-        let appearanceMenuItem = NSMenuItem(title: "菜单栏外观", action: nil, keyEquivalent: "")
-        appearanceMenuItem.image = menuIcon("menubar.rectangle")
-        let appearanceSubmenu = NSMenu()
-
-        toggleWifiBatteryItem = NSMenuItem(
-            title: "隐藏系统 Wi-Fi 与电池",
-            action: #selector(toggleWifiAndBattery),
-            keyEquivalent: ""
-        )
-        toggleWifiBatteryItem.target = self
-        appearanceSubmenu.addItem(toggleWifiBatteryItem)
-
-        appearanceSubmenu.addItem(.separator())
-
-        spacingStatusItem = NSMenuItem(title: "当前间距：读取中…", action: nil, keyEquivalent: "")
-        spacingStatusItem.isEnabled = false
-        appearanceSubmenu.addItem(spacingStatusItem)
-
-        for preset in SystemMenuBarSpacingPreset.allCases {
-            let item = NSMenuItem(title: preset.menuTitle, action: #selector(selectSpacingPreset(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = preset.rawValue
-            spacingPresetItems[preset] = item
-            appearanceSubmenu.addItem(item)
-        }
-
-        appearanceSubmenu.addItem(.separator())
-        let customSpacingItem = NSMenuItem(title: "自定义间距滑块…", action: #selector(openSpacingWindow), keyEquivalent: "")
-        customSpacingItem.target = self
-        appearanceSubmenu.addItem(customSpacingItem)
-
-        appearanceMenuItem.submenu = appearanceSubmenu
-        menu.addItem(appearanceMenuItem)
-
-        // 5b. Input Source Guard Submenu
+        // 5. Input Source Guard Submenu
         let inputGuardMenuItem = NSMenuItem(title: "输入法保护", action: nil, keyEquivalent: "")
         inputGuardMenuItem.image = menuIcon("globe")
         let inputGuardSubmenu = NSMenu()
@@ -976,9 +917,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             launchAtLoginItem.state = launchAtLogin ? .on : .off
         }
         inputSourceGuardController.refresh()
-        refreshMenuBarToolsUI()
         if powerMonitorState.isEnabled {
-            powerCardView.update(state: powerMonitorState)
+            ensurePowerCardView()?.update(state: powerMonitorState)
         }
         wpsCleanerStatusItem.title = "状态：\(wpsCleanerState.statusLine())"
         powerMonitorController.setMenuOpen(true)
@@ -1265,24 +1205,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func refreshMenuBarToolsUI() {
-        let traySvc = trayItemsService
-        let spacingSvc = spacingService
-        toolsQueue.async { [weak self] in
-            let wifiBatteryHidden = traySvc.isWifiAndBatteryHidden()
-            let current = spacingSvc.current()
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.toggleWifiBatteryItem.title = wifiBatteryHidden ? "复原系统 Wi-Fi 与电池" : "隐藏系统 Wi-Fi 与电池"
-                self.spacingStatusItem.title = "当前间距：\(current.summaryText)"
-                let matched = current.matchingPreset
-                for (preset, item) in self.spacingPresetItems {
-                    item.state = (preset == matched) ? .on : .off
-                }
-            }
-        }
-    }
-
     // MARK: - Actions
 
     @objc private func clearBannerAction() {
@@ -1525,6 +1447,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         } else {
             keyboardCleaningHUDController?.dismiss()
+            keyboardCleaningHUDController = nil
         }
     }
 
@@ -1601,15 +1524,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         )
         let dnc = DistributedNotificationCenter.default()
-        for name in [Notification.Name("com.apple.screenIsLocked"), Notification.Name("com.apple.screenIsUnlocked")] {
-            distributedObservers.append(
-                dnc.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
-                    self?.engineQueue.async {
-                        self?.controller?.handleScreenLockStateChanged()
-                    }
+        distributedObservers.append(
+            dnc.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: nil) { [weak self] _ in
+                self?.powerMonitorController.setScreenLocked(true)
+                self?.engineQueue.async {
+                    self?.controller?.handleScreenLockStateChanged()
                 }
-            )
-        }
+            }
+        )
+        distributedObservers.append(
+            dnc.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: nil) { [weak self] _ in
+                self?.powerMonitorController.setScreenLocked(false)
+                self?.engineQueue.async {
+                    self?.controller?.handleScreenLockStateChanged()
+                }
+            }
+        )
     }
 
     @objc private func toggleWPSCleaner() {
@@ -1693,9 +1623,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         powerCardMenuItem.isHidden = !newState.isEnabled
         powerCardSeparatorItem.isHidden = !newState.isEnabled
 
-        // Keep card size pre-synchronized when mode changes while closed so NSMenu never clips on next open
-        if newState.isEnabled && (newState.isMenuOpen || prevBreakdownMode != newState.preferences.breakdownMode) {
-            powerCardView.update(state: newState)
+        if !newState.isEnabled {
+            powerCardMenuItem.view = nil
+            powerCardView = nil
+        } else if isMenuCurrentlyOpen {
+            ensurePowerCardView()?.update(state: newState)
+        } else if prevBreakdownMode != newState.preferences.breakdownMode {
+            // Keep an already-created card's size synchronized when mode changes while closed so NSMenu never clips on next open
+            powerCardView?.update(state: newState)
         }
 
         let submenuKey = "\(newState.isEnabled)|\(newState.preferences.barMetric.rawValue)|\(newState.preferences.breakdownMode.rawValue)|\(newState.preferences.breakdownWindow.rawValue)|\(newState.preferences.clampedIntervalSeconds)|\(newState.sensorDescription)"
@@ -1888,71 +1823,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
-    }
-
-    @objc private func toggleWifiAndBattery() {
-        guard !isTogglingTrayItems else { return }
-        isTogglingTrayItems = true
-        let service = trayItemsService
-        toolsQueue.async { [weak self] in
-            let targetHidden = !service.isWifiAndBatteryHidden()
-            let result: Result<Void, Error>
-            do {
-                try service.setWifiAndBatteryHidden(targetHidden)
-                result = .success(())
-            } catch {
-                result = .failure(error)
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.isTogglingTrayItems = false
-                self.refreshMenuBarToolsUI()
-                if case .failure(let error) = result {
-                    self.showAlert(
-                        title: targetHidden ? "隐藏系统 Wi-Fi 与电池失败" : "复原系统 Wi-Fi 与电池失败",
-                        message: error.localizedDescription
-                    )
-                }
-            }
-        }
-    }
-
-    @objc private func selectSpacingPreset(_ sender: NSMenuItem) {
-        guard let preset = SystemMenuBarSpacingPreset(rawValue: sender.tag) else { return }
-        let service = spacingService
-        toolsQueue.async { [weak self] in
-            let result: Result<SystemMenuBarSpacing, Error>
-            do {
-                result = .success(try service.apply(preset.value))
-            } catch {
-                result = .failure(error)
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.refreshMenuBarToolsUI()
-                if case .failure(let error) = result {
-                    self.showAlert(title: "调整菜单栏间距失败", message: error.localizedDescription)
-                }
-            }
-        }
-    }
-
-    @objc private func openSpacingWindow() {
-        if let controller = spacingWindowController {
-            controller.present()
-            return
-        }
-        let controller = MenuBarSpacingWindowController(
-            service: spacingService,
-            onApplied: { [weak self] in
-                self?.refreshMenuBarToolsUI()
-            },
-            onClosed: { [weak self] in
-                self?.spacingWindowController = nil
-            }
-        )
-        spacingWindowController = controller
-        controller.present()
     }
 
     @objc private func showUsageGuide() {

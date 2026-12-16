@@ -145,26 +145,6 @@ enum BuiltInDisplaySuppressionState: Equatable {
         if case .none = self { return false }
         return true
     }
-
-    var suppressedDisplayID: CGDirectDisplayID? {
-        switch self {
-        case .none:
-            return nil
-        case .disabledByCGS(let id), .dimmedToZero(let id, _):
-            return id
-        }
-    }
-
-    var persistedRecord: BuiltInDisplaySuppressionRecord? {
-        switch self {
-        case .none:
-            return nil
-        case .disabledByCGS(let id):
-            return BuiltInDisplaySuppressionRecord(displayID: id, kind: .cgsDisabled, previousBrightness: nil)
-        case .dimmedToZero(let id, let prev):
-            return BuiltInDisplaySuppressionRecord(displayID: id, kind: .dimmedToZero, previousBrightness: prev)
-        }
-    }
 }
 
 enum VirtualDisplayRuntimeStatus: Equatable {
@@ -187,10 +167,6 @@ enum VirtualDisplayRuntimeStatus: Equatable {
     var activeSpec: VirtualDisplaySpec? {
         if case .active(_, let spec, _, _) = self { return spec }
         return nil
-    }
-
-    var menuStatusText: String {
-        menuStatusText(openLidTakeoverActive: false, keyboardTakeoverRequiresAccessibility: false)
     }
 
     func menuStatusText(
@@ -240,7 +216,6 @@ enum VirtualDisplayRuntimeStatus: Equatable {
 protocol VirtualDisplayDriver: AnyObject {
     var activeDisplayID: CGDirectDisplayID? { get }
     var activeSpec: VirtualDisplaySpec? { get }
-    var suppressedBuiltInDisplayID: CGDirectDisplayID? { get }
     var isBuiltInDisplaySuppressed: Bool { get }
     var isAvailable: Bool { get }
 
@@ -262,21 +237,6 @@ protocol VirtualDisplayDriver: AnyObject {
     func hasAnyNonBuiltInOnlineDisplay() -> Bool
 }
 
-extension VirtualDisplayDriver {
-    @discardableResult
-    func createOrUpdate(
-        spec: VirtualDisplaySpec,
-        onUnexpectedTermination: @escaping () -> Void
-    ) -> Result<CGDirectDisplayID, VirtualDisplayError> {
-        createOrUpdate(
-            spec: spec,
-            suppressBuiltIn: true,
-            onBeforeBuiltInSuppress: nil,
-            onUnexpectedTermination: onUnexpectedTermination
-        )
-    }
-}
-
 // MARK: - Live CoreGraphics Private API Driver
 
 final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
@@ -293,37 +253,42 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
     private var builtInSuppression: BuiltInDisplaySuppressionState = .none
     private var generation: UInt64 = 0
 
-    // Objective-C runtime message-send wrappers for arm64 ABI safety (zero bridging header required)
-    private let msgSendPtr: UnsafeMutableRawPointer? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "objc_msgSend")
-
     // CoreGraphics / SkyLight private built-in display enable/disable & DisplayServices brightness fallback
     private typealias ConfigureDisplayEnabledFn = @convention(c) (CGDisplayConfigRef?, CGDirectDisplayID, Bool) -> CGError
     private typealias DSGetBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
     private typealias DSSetBrightnessFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
 
-    private let configureDisplayEnabledFn: ConfigureDisplayEnabledFn? = {
-        let cgHandle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY)
-        if let sym = cgHandle.flatMap({ dlsym($0, "CGSConfigureDisplayEnabled") }) {
-            return unsafeBitCast(sym, to: ConfigureDisplayEnabledFn.self)
-        }
-        let slHandle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
-        if let sym = slHandle.flatMap({ dlsym($0, "SLSConfigureDisplayEnabled") }) {
-            return unsafeBitCast(sym, to: ConfigureDisplayEnabledFn.self)
-        }
-        return nil
-    }()
+    // Lazily resolved once on first real use (thread-safe via Swift static let / swift_once; zero dlopen work in init).
+    private enum DynamicSymbols {
+        // Objective-C runtime message-send wrapper for arm64 ABI safety (zero bridging header required)
+        static let msgSendPtr: UnsafeMutableRawPointer? =
+            dlsym(UnsafeMutableRawPointer(bitPattern: -2), "objc_msgSend")
 
-    private let dsGetBrightnessFn: DSGetBrightnessFn? = {
-        guard let h = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY),
-              let sym = dlsym(h, "DisplayServicesGetBrightness") else { return nil }
-        return unsafeBitCast(sym, to: DSGetBrightnessFn.self)
-    }()
+        static let configureDisplayEnabled: ConfigureDisplayEnabledFn? = {
+            if let cgHandle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY),
+               let sym = dlsym(cgHandle, "CGSConfigureDisplayEnabled") {
+                return unsafeBitCast(sym, to: ConfigureDisplayEnabledFn.self)
+            }
+            if let slHandle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+               let sym = dlsym(slHandle, "SLSConfigureDisplayEnabled") {
+                return unsafeBitCast(sym, to: ConfigureDisplayEnabledFn.self)
+            }
+            return nil
+        }()
 
-    private let dsSetBrightnessFn: DSSetBrightnessFn? = {
-        guard let h = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY),
-              let sym = dlsym(h, "DisplayServicesSetBrightness") else { return nil }
-        return unsafeBitCast(sym, to: DSSetBrightnessFn.self)
-    }()
+        static let displayServicesBrightness: (get: DSGetBrightnessFn?, set: DSSetBrightnessFn?) = {
+            guard let handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY) else {
+                return (nil, nil)
+            }
+            let getFn = dlsym(handle, "DisplayServicesGetBrightness").map {
+                unsafeBitCast($0, to: DSGetBrightnessFn.self)
+            }
+            let setFn = dlsym(handle, "DisplayServicesSetBrightness").map {
+                unsafeBitCast($0, to: DSSetBrightnessFn.self)
+            }
+            return (getFn, setFn)
+        }()
+    }
 
     private typealias AllocFn = @convention(c) (UnsafeMutableRawPointer, Selector) -> UnsafeMutableRawPointer?
     private typealias InitFn = @convention(c) (UnsafeMutableRawPointer, Selector) -> UnsafeMutableRawPointer?
@@ -352,12 +317,6 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
         return currentSpec
     }
 
-    var suppressedBuiltInDisplayID: CGDirectDisplayID? {
-        lock.lock()
-        defer { lock.unlock() }
-        return builtInSuppression.suppressedDisplayID
-    }
-
     var isBuiltInDisplaySuppressed: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -365,7 +324,7 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
     }
 
     var isAvailable: Bool {
-        msgSendPtr != nil
+        DynamicSymbols.msgSendPtr != nil
             && NSClassFromString("CGVirtualDisplay") != nil
             && NSClassFromString("CGVirtualDisplayDescriptor") != nil
             && NSClassFromString("CGVirtualDisplaySettings") != nil
@@ -466,7 +425,7 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
             }
             return Self.onlineBuiltInDisplayID().map { CGDisplayIsActive($0) != 0 } ?? false
         case .dimmedToZero:
-            guard let setBr = dsSetBrightnessFn else { return false }
+            guard let setBr = DynamicSymbols.displayServicesBrightness.set else { return false }
             let target = min(1.0, max(0.05, record.previousBrightness ?? 0.5))
             return setBr(record.displayID, target) == 0
         }
@@ -541,7 +500,8 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
         }
 
         // Safe fallback: persist brightness recovery record BEFORE zeroing hardware backlight
-        if let getBr = dsGetBrightnessFn, let setBr = dsSetBrightnessFn {
+        if let getBr = DynamicSymbols.displayServicesBrightness.get,
+           let setBr = DynamicSymbols.displayServicesBrightness.set {
             var prev: Float = 0.5
             let gotPrev = (getBr(builtInID, &prev) == 0)
             let savedPrev = (gotPrev && prev > 0.01) ? prev : 0.5
@@ -574,7 +534,7 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
             }
             return false
         case .dimmedToZero(let builtInID, let previousBrightness):
-            guard let setBr = dsSetBrightnessFn else { return false }
+            guard let setBr = DynamicSymbols.displayServicesBrightness.set else { return false }
             let target = min(1.0, max(0.05, previousBrightness))
             if setBr(builtInID, target) == 0 {
                 builtInSuppression = .none
@@ -597,7 +557,7 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
     }
 
     private func setDisplayEnabled(_ displayID: CGDirectDisplayID, enabled: Bool) -> Bool {
-        guard let configureFn = configureDisplayEnabledFn else { return false }
+        guard let configureFn = DynamicSymbols.configureDisplayEnabled else { return false }
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else {
             return false
@@ -654,7 +614,7 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
     }
 
     private func allocObject(className: String) -> UnsafeMutableRawPointer? {
-        guard let msgSend = msgSendPtr,
+        guard let msgSend = DynamicSymbols.msgSendPtr,
               let cls: AnyClass = NSClassFromString(className) else {
             return nil
         }
@@ -668,7 +628,7 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
         generation expectedGen: UInt64,
         onUnexpectedTermination: @escaping () -> Void
     ) -> AnyObject? {
-        guard let msgSend = msgSendPtr,
+        guard let msgSend = DynamicSymbols.msgSendPtr,
               let rawAlloc = allocObject(className: "CGVirtualDisplayDescriptor") else {
             return nil
         }
@@ -735,7 +695,7 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
     }
 
     private func makeSettings(for spec: VirtualDisplaySpec) -> AnyObject? {
-        guard let msgSend = msgSendPtr,
+        guard let msgSend = DynamicSymbols.msgSendPtr,
               let rawModeAlloc = allocObject(className: "CGVirtualDisplayMode") else {
             return nil
         }
@@ -774,7 +734,7 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
     }
 
     private func createDisplay(with descriptor: AnyObject) -> AnyObject? {
-        guard let msgSend = msgSendPtr,
+        guard let msgSend = DynamicSymbols.msgSendPtr,
               let rawAlloc = allocObject(className: "CGVirtualDisplay") else {
             return nil
         }
@@ -793,7 +753,7 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
     }
 
     private func applySettings(_ settings: AnyObject, to display: AnyObject) -> Bool {
-        guard let msgSend = msgSendPtr else { return false }
+        guard let msgSend = DynamicSymbols.msgSendPtr else { return false }
         let applyFn = unsafeBitCast(msgSend, to: ApplySettingsFn.self)
         return withExtendedLifetime((settings, display)) {
             applyFn(
@@ -805,7 +765,7 @@ final class LiveCGVirtualDisplayDriver: VirtualDisplayDriver {
     }
 
     private func readDisplayID(from display: AnyObject) -> CGDirectDisplayID {
-        guard let msgSend = msgSendPtr else { return 0 }
+        guard let msgSend = DynamicSymbols.msgSendPtr else { return 0 }
         let getID = unsafeBitCast(msgSend, to: GetUInt32Fn.self)
         return getID(Unmanaged.passUnretained(display).toOpaque(), sel_registerName("displayID"))
     }
@@ -944,7 +904,6 @@ final class DisplayReconfigurationObserver {
 
 struct LocalInputEventSample: Equatable {
     enum Kind: Equatable {
-        case pointerMove(deltaX: Double, deltaY: Double)
         case pointerButton
         case scroll
         case keyPress
@@ -958,35 +917,21 @@ struct LocalInputEventSample: Equatable {
 
 struct LocalHardwareInputFilter {
     static let defaultArmingDelay: TimeInterval = 0.8
-    static let defaultMoveDistanceThreshold: Double = 12.0
-    static let defaultMoveWindowSeconds: TimeInterval = 1.5
 
     let armingDelay: TimeInterval
-    let moveDistanceThreshold: Double
-    let moveWindowSeconds: TimeInterval
 
     private var armedAfterTimestamp: TimeInterval = 0
-    private var accumulatedMoveDistance: Double = 0
-    private var lastMoveTimestamp: TimeInterval = -100
 
-    init(
-        armingDelay: TimeInterval = defaultArmingDelay,
-        moveDistanceThreshold: Double = defaultMoveDistanceThreshold,
-        moveWindowSeconds: TimeInterval = defaultMoveWindowSeconds
-    ) {
+    init(armingDelay: TimeInterval = defaultArmingDelay) {
         self.armingDelay = armingDelay
-        self.moveDistanceThreshold = moveDistanceThreshold
-        self.moveWindowSeconds = moveWindowSeconds
     }
 
     mutating func reset(startTimestamp: TimeInterval) {
         armedAfterTimestamp = startTimestamp + armingDelay
-        accumulatedMoveDistance = 0
-        lastMoveTimestamp = -100
     }
 
     /// Returns `true` when the sample represents deliberate local physical hardware input.
-    mutating func evaluate(_ sample: LocalInputEventSample) -> Bool {
+    func evaluate(_ sample: LocalInputEventSample) -> Bool {
         // Ignore synthetic/remote events injected by userspace processes (e.g., UURemoteServer).
         guard sample.sourceUnixProcessID == 0 else {
             return false
@@ -997,19 +942,7 @@ struct LocalHardwareInputFilter {
         }
         switch sample.kind {
         case .pointerButton, .scroll, .keyPress:
-            accumulatedMoveDistance = 0
             return true
-        case .pointerMove(let dx, let dy):
-            if sample.timestamp - lastMoveTimestamp > moveWindowSeconds {
-                accumulatedMoveDistance = 0
-            }
-            lastMoveTimestamp = sample.timestamp
-            accumulatedMoveDistance += hypot(dx, dy)
-            if accumulatedMoveDistance >= moveDistanceThreshold {
-                accumulatedMoveDistance = 0
-                return true
-            }
-            return false
         }
     }
 }

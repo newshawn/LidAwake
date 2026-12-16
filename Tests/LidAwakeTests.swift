@@ -35,9 +35,13 @@ func runTest(_ name: String, _ block: () -> Void) {
 final class InMemoryLedgerStorage: LedgerStorage {
     var ledger: SessionLedger?
     var prefs: LidAwakePreferences?
+    var saveLedgerCount = 0
 
     func loadLedger() -> SessionLedger? { ledger }
-    func saveLedger(_ ledger: SessionLedger) { self.ledger = ledger }
+    func saveLedger(_ ledger: SessionLedger) {
+        self.ledger = ledger
+        saveLedgerCount += 1
+    }
     func loadPreferences() -> LidAwakePreferences? { prefs }
     func savePreferences(_ prefs: LidAwakePreferences) { self.prefs = prefs }
 }
@@ -188,8 +192,7 @@ final class MockPowerBackend: SessionBackend {
     var sudoers = SudoersInspection(
         state: .configured,
         allowedNoPasswd: Set(PowerCommand.allCases),
-        managedEntryPresent: true,
-        matchedSources: Dictionary(uniqueKeysWithValues: PowerCommand.allCases.map { ($0, SudoersInspector.managedPath) })
+        managedEntryPresent: true
     )
 
     var executedCommands: [PowerCommand] = []
@@ -278,16 +281,13 @@ final class MockPowerBackend: SessionBackend {
 final class MockKeyboardBlockerBackend: KeyboardBlockerBackend {
     var onBlockedKeyPress: (() -> Void)?
     var accessibilityTrusted = true
-    var promptCallCount = 0
     var secureInputEnabled = false
     var startResult: Result<Void, KeyboardCleaningError> = .success(())
     var startCallCount = 0
-    var stopCallCount = 0
     var isBlocking = false
 
     func isAccessibilityTrusted(prompt: Bool) -> Bool {
-        if prompt { promptCallCount += 1 }
-        return accessibilityTrusted
+        accessibilityTrusted
     }
 
     func isSecureEventInputEnabled() -> Bool {
@@ -307,7 +307,6 @@ final class MockKeyboardBlockerBackend: KeyboardBlockerBackend {
     }
 
     func stopBlocking() {
-        stopCallCount += 1
         isBlocking = false
     }
 
@@ -353,13 +352,17 @@ final class MockInputSourceGuardBackend: InputSourceGuardBackend {
     var nowUptime: TimeInterval = 100.0
     var observing: Bool = false
     var selectCalls: [String] = []
+    var secureInputOwnerCallCount: Int = 0
     /// If > 0, selectInputSource returns true/false without actually changing `current` (simulates macOS TIS lag/drop).
     var dropNextSelectCount: Int = 0
 
     func currentInputSource() -> InputSourceInfo? { current }
     func inputSourceInfo(forID id: String) -> InputSourceInfo? { availableSources[id] }
     func isSecureEventInputEnabled() -> Bool { secureInputEnabled }
-    func secureInputOwner() -> (pid: Int32, name: String?)? { secureOwner }
+    func secureInputOwner() -> (pid: Int32, name: String?)? {
+        secureInputOwnerCallCount += 1
+        return secureOwner
+    }
 
     @discardableResult
     func selectInputSource(id: String) -> Bool {
@@ -412,8 +415,8 @@ runTest("SudoersInspector: legacy 2-command rule detected as legacyNeedsUpgrade"
     """
     let res = SudoersInspector.parse(sudoLLOutput: sample)
     check(res.state == .legacyNeedsUpgrade, "Expected legacyNeedsUpgrade, got \(res.state)")
-    check(res.canRunWithoutPassword(.disableSleepOff), "disablesleep 0 should be allowed")
-    check(!res.canRunWithoutPassword(.batteryLowPowerOn), "batteryLowPowerOn must NOT be allowed")
+    check(res.allowedNoPasswd.contains(.disableSleepOff), "disablesleep 0 should be allowed")
+    check(!res.allowedNoPasswd.contains(.batteryLowPowerOn), "batteryLowPowerOn must NOT be allowed")
 }
 
 runTest("SudoersInspector: full 6-command managed rule detected as configured") {
@@ -687,19 +690,6 @@ runTest("SessionController: crash recovery reconciles expired deadline on relaun
     check(ctrl2.ledger.mode == .normal, "Relaunch must reconcile expired session to normal")
     check(backend.snapshot.sleepDisabled == .no, "Relaunch must clear SleepDisabled")
     check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "Relaunch must restore Battery LPM")
-}
-
-runTest("SessionController: sleepNow switches to normal and calls IOPMSleepSystem") {
-    let backend = MockPowerBackend()
-    let storage = InMemoryLedgerStorage()
-    let ctrl = SessionController(backend: backend, storage: storage)
-    _ = ctrl.startCaffeine(durationSeconds: nil)
-
-    let res = ctrl.sleepNow()
-    check((try? res.get()) != nil, "sleepNow should succeed")
-    check(ctrl.ledger.mode == .normal, "Mode should be normal")
-    check(backend.snapshot.sleepDisabled == .no, "SleepDisabled cleared")
-    check(backend.systemSleepCount == 1, "IOPMSleepSystem invoked")
 }
 
 runTest("SessionController: auto-heals when external daemon resets SleepDisabled (with circuit breaker)") {
@@ -1067,9 +1057,9 @@ runTest("P1: tick() retries batteryLowPower/acLowPower pendingRestore when not h
     let legacyStorage = JSONRoundTripLedgerStorage()
     var legacyLedger = SessionLedger()
     legacyLedger.mode = .caffeine
-    legacyLedger.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: false)
-    legacyLedger.batteryLowPower = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: false)
-    legacyLedger.acLowPower = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: false)
+    legacyLedger.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, lastVerifiedValue: true, pendingRestore: false)
+    legacyLedger.batteryLowPower = ManagedResourceRecord(ownedByApp: true, originalValue: false, lastVerifiedValue: true, pendingRestore: false)
+    legacyLedger.acLowPower = ManagedResourceRecord(ownedByApp: true, originalValue: false, lastVerifiedValue: true, pendingRestore: false)
     legacyStorage.saveLedger(legacyLedger)
 
     let upgradedCtrl = SessionController(backend: legacyBackend, storage: legacyStorage)
@@ -1089,12 +1079,12 @@ runTest("Review Fix: battery-only auto LPM edge cases (manual LPM preserved on s
         backend.snapshot.powerSource = .battery
         backend.snapshot.clamshellClosed = .yes
         let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
-        ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .alwaysOnClosed }
         _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
         check(backend.snapshot.customConfig?.batteryLowPowerMode == true, "Auto battery LPM enabled")
         check(ctrl.snapshot.activeLowPowerMode == true, "activeLowPowerMode synced immediately on enable")
 
-        _ = ctrl.setSystemLowPowerMode(false, allowInteractivePrompt: false)
+        _ = ctrl.toggleSystemLowPowerMode(allowInteractivePrompt: false)
         check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "User manually turned battery LPM OFF")
         ctrl.updatePreferences { $0.virtualDisplayRefreshRate = .hz60 }
         check(backend.snapshot.customConfig?.batteryLowPowerMode == false, "Changing virtual display refresh rate must NOT re-enable manually disabled LPM")
@@ -1113,7 +1103,7 @@ runTest("Review Fix: battery-only auto LPM edge cases (manual LPM preserved on s
         backend.snapshot.batteryPercent = 85
         ctrl.handlePowerSourceChanged()
         ctrl.handleThermalChanged(.serious)
-        ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .alwaysOnClosed }
         check(backend.customPmsetReadCount == readsAfterStart, "AC closed-lid power/thermal/spec updates spawn 0 pmset -g custom calls")
         check(backend.snapshot.customConfig?.acLowPowerMode == false, "AC closed-lid .serious thermal keeps AC LPM off")
 
@@ -1299,52 +1289,6 @@ runTest("P0-2 & P1: SystemEventMonitor idempotent start/stop, concurrent lifecyc
     stressGroup.wait()
 }
 
-runTest("P2: CFMenuBarSpacingStore AnyHost fallback and reset clears both CurrentHost and AnyHost") {
-    let domainName = "com.local.lidawake.test.spacing"
-    let scratchDomain = domainName as CFString
-    let store = CFMenuBarSpacingStore(applicationID: scratchDomain)
-    defer {
-        _ = try? store.write(.systemDefault)
-        let prefsDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Preferences")
-        try? FileManager.default.removeItem(at: prefsDir.appendingPathComponent("\(domainName).plist"))
-        if let byHostFiles = try? FileManager.default.contentsOfDirectory(at: prefsDir.appendingPathComponent("ByHost"), includingPropertiesForKeys: nil) {
-            for url in byHostFiles where url.lastPathComponent.hasPrefix("\(domainName).") {
-                try? FileManager.default.removeItem(at: url)
-            }
-        }
-    }
-
-    // Simulate `defaults write -g NSStatusItemSpacing -int 6` (writes to kCFPreferencesAnyHost)
-    CFPreferencesSetValue(
-        SystemMenuBarSpacing.spacingKey as CFString,
-        NSNumber(value: 6),
-        scratchDomain,
-        kCFPreferencesCurrentUser,
-        kCFPreferencesAnyHost
-    )
-    CFPreferencesSetValue(
-        SystemMenuBarSpacing.selectionPaddingKey as CFString,
-        NSNumber(value: 6),
-        scratchDomain,
-        kCFPreferencesCurrentUser,
-        kCFPreferencesAnyHost
-    )
-    CFPreferencesSynchronize(scratchDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-
-    let fromAnyHost = store.read()
-    check(fromAnyHost == SystemMenuBarSpacing(spacing: 6, selectionPadding: 6), "Must read AnyHost fallback, got \(fromAnyHost)")
-    check(fromAnyHost.matchingPreset == .compact, "Expected .compact preset")
-
-    // Resetting to systemDefault must clear BOTH CurrentHost and AnyHost
-    do {
-        try store.write(.systemDefault)
-        let afterReset = store.read()
-        check(afterReset.isSystemDefault, "After reset, both CurrentHost and AnyHost must be cleared, got \(afterReset)")
-    } catch {
-        check(false, "store.write(.systemDefault) threw: \(error)")
-    }
-}
-
 runTest("Review Fix 1: SafeProcessRunner kills SIGTERM-ignoring grandchildren and caps drainFd on continuous flood") {
     // 1. SIGTERM-ignoring grandchild must be killed by SIGKILL fallback on timeout
     let trapRes = SafeProcessRunner.run(
@@ -1393,8 +1337,8 @@ runTest("Review Fix 2: SudoersInspector handles negated commands, RunAsUsers ord
     \t!/usr/bin/pmset -a disablesleep 1
     """
     let negRes = SudoersInspector.parse(sudoLLOutput: negatedCmdSample)
-    check(!negRes.canRunWithoutPassword(.disableSleepOn), "Negated !disablesleep 1 must revoke disableSleepOn")
-    check(negRes.canRunWithoutPassword(.disableSleepOff), "Other commands remain allowed")
+    check(!negRes.allowedNoPasswd.contains(.disableSleepOn), "Negated !disablesleep 1 must revoke disableSleepOn")
+    check(negRes.allowedNoPasswd.contains(.disableSleepOff), "Other commands remain allowed")
     check(negRes.state == .partial, "Expected .partial when 1 of 6 is negated, got \(negRes.state)")
 
     let runAsOrderSample = """
@@ -1496,23 +1440,6 @@ runTest("Review Fix 4: tick() dedups expired clear, open-lid thermal omits false
     check(!ctrl4.ledger.batteryLowPower.ownedByApp, "Must NOT claim ownership when user already enabled Battery LPM manually")
     _ = ctrl4.stopToNormal()
     check(backend4.snapshot.customConfig?.batteryLowPowerMode == true, "Must NOT clobber user's manual Battery LPM on stopToNormal")
-}
-
-runTest("Review Fix 5: MenuBarSpacingWindowController layout fits 2-line error feedback without clipping") {
-    _ = NSApplication.shared
-    let scratchStore = CFMenuBarSpacingStore(applicationID: "com.local.lidawake.test.layout" as CFString)
-    let wc = MenuBarSpacingWindowController(service: MenuBarSpacingService(store: scratchStore), onApplied: {}, onClosed: {})
-    guard let content = wc.window?.contentView,
-          let stack = content.subviews.first as? NSStackView,
-          let feedback = stack.arrangedSubviews.compactMap({ $0 as? NSTextField }).first(where: { $0.isHidden }) else {
-        check(false, "Could not inspect MenuBarSpacingWindowController view hierarchy")
-        return
-    }
-    feedback.stringValue = "应用失败：刷新控制中心失败（退出码 1）：No matching processes belonging to you were found"
-    feedback.isHidden = false
-    content.layoutSubtreeIfNeeded()
-    let requiredHeight = stack.fittingSize.height + 18 + 16
-    check(requiredHeight <= content.frame.height, "MenuBarSpacingWindowController content (\(requiredHeight)pt) must fit in window (\(content.frame.height)pt)")
 }
 
 // MARK: - Keyboard Cleaning Mode Tests
@@ -1732,7 +1659,7 @@ runTest("System Low Power Mode manual OFF clears app-owned LPM & cooldown restor
     check(ctrl.ledger.pendingCooldownLowPowerRestore == true, "Critical thermal should arm cooldown LPM restore")
 
     // User manually turns OFF Low Power Mode
-    let res = ctrl.setSystemLowPowerMode(false, allowInteractivePrompt: false)
+    let res = ctrl.toggleSystemLowPowerMode(allowInteractivePrompt: false).result
     if case .success = res {
         check(true, "Manual LPM OFF succeeded")
     } else {
@@ -1772,7 +1699,7 @@ runTest("System Low Power Mode handles permissionMissing, unknown power source, 
     backend.failingCommands.removeAll()
     backend.failingCommands[.batteryLowPowerOff] = .verificationMismatch(field: "lowpowermode", expected: "0", actual: "1")
     backend.applyHardwareBeforeFailure.insert(.batteryLowPowerOff)
-    let mismatchRes = ctrl.setSystemLowPowerMode(false, allowInteractivePrompt: false)
+    let mismatchRes = ctrl.toggleSystemLowPowerMode(allowInteractivePrompt: false).result
     if case .success = mismatchRes {
         check(true, "verificationMismatch reconciled to .success when hardware matches target")
     } else {
@@ -1781,7 +1708,7 @@ runTest("System Low Power Mode handles permissionMissing, unknown power source, 
 
     // 4. Unknown power source returns explicit failure instead of silently guessing
     backend.snapshot.powerSource = .unknown
-    let unknownRes = ctrl.setSystemLowPowerMode(true, allowInteractivePrompt: false)
+    let unknownRes = ctrl.toggleSystemLowPowerMode(allowInteractivePrompt: false).result
     if case .failure(.commandFailed) = unknownRes {
         check(true, "Unknown power source returned explicit error")
     } else {
@@ -2229,10 +2156,10 @@ runTest("Fuzz: 10,000-step fixed-seed SessionController/PowerEngine state-machin
         } else if op < 72 {
             // User manual System Low Power Mode toggle via LidAwake
             syncActiveLPMFromCustom()
-            let targetOn = rng.nextBool()
-            actionName = "userSetLPM(\(targetOn),\(backend.snapshot.powerSource))"
-            let res = ctrl.setSystemLowPowerMode(targetOn, allowInteractivePrompt: false)
-            if case .success = res {
+            let attempt = ctrl.toggleSystemLowPowerMode(allowInteractivePrompt: false)
+            let targetOn = attempt.targetEnabled
+            actionName = "userToggleLPM(\(targetOn),\(backend.snapshot.powerSource))"
+            if case .success = attempt.result {
                 if backend.snapshot.powerSource == .battery {
                     expectedUserBatteryLPM = targetOn
                 } else if backend.snapshot.powerSource == .ac {
@@ -2268,9 +2195,15 @@ runTest("Fuzz: 10,000-step fixed-seed SessionController/PowerEngine state-machin
                 let kind = rng.nextInt(4)
                 let err: PowerEngineError
                 switch kind {
-                case 0: err = .permissionMissing("fuzz no sudoers")
-                case 1: err = .cancelled
-                case 2: err = .commandFailed(command: cmd.rawValue, exitCode: 1, detail: "fuzz")
+                case 0:
+                    err = .permissionMissing("fuzz no sudoers")
+                    backend.applyHardwareBeforeFailure.remove(cmd)
+                case 1:
+                    err = .cancelled
+                    backend.applyHardwareBeforeFailure.remove(cmd)
+                case 2:
+                    err = .commandFailed(command: cmd.rawValue, exitCode: 1, detail: "fuzz")
+                    backend.applyHardwareBeforeFailure.remove(cmd)
                 default:
                     err = .verificationMismatch(field: cmd.rawValue, expected: "1", actual: "0")
                     if rng.nextBool() {
@@ -2623,8 +2556,8 @@ runTest("Fuzz Counterexample 2: cold-start in Normal mode cleans closed-lid LPM 
     let storage = JSONRoundTripLedgerStorage()
     var stale = SessionLedger()
     stale.mode = .normal
-    stale.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: true)
-    stale.batteryLowPower = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: true)
+    stale.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, lastVerifiedValue: true, pendingRestore: true)
+    stale.batteryLowPower = ManagedResourceRecord(ownedByApp: true, originalValue: false, lastVerifiedValue: true, pendingRestore: true)
     storage.saveLedger(stale)
 
     let ctrl = SessionController(backend: backend, storage: storage)
@@ -2700,6 +2633,7 @@ final class MockPowerTelemetryReader: PowerTelemetryReading {
 final class MockProcessSnapshotReader: ProcessSnapshotReading {
     var snapshots: [ProcessRawSnapshot] = []
     var captureCount = 0
+    var clearCacheCount = 0
 
     func captureSnapshot(monotonicTime: TimeInterval) -> ProcessRawSnapshot {
         captureCount += 1
@@ -2709,6 +2643,10 @@ final class MockProcessSnapshotReader: ProcessSnapshotReading {
             return snap
         }
         return ProcessRawSnapshot(monotonicTime: monotonicTime, entries: [:])
+    }
+
+    func clearCache() {
+        clearCacheCount += 1
     }
 }
 
@@ -2767,8 +2705,10 @@ runTest("PowerMonitor: PowerSample conservation, lag clamp, noise floor, and deg
     check(abs(s1.totalWatts - 14.1) < 0.001, "Total preserved")
     check(abs((s1.displayWatts ?? -1) - 5.7) < 0.001, "Display preserved")
     check(abs((s1.otherWatts ?? -1) - 8.4) < 0.001, "Other = Total - Display")
-    check(abs((s1.socWatts ?? -1) - 6.8) < 0.001, "SoC preserved")
-    check(abs((s1.boardWatts ?? -1) - 1.6) < 0.001, "Board = Other - SoC")
+    let s1Soc = s1.subComponents.first(where: { $0.kind == .soc })?.watts
+    let s1Board = s1.subComponents.first(where: { $0.kind == .boardAndOther })?.watts
+    check(abs((s1Soc ?? -1) - 6.8) < 0.001, "SoC preserved in subComponents")
+    check(abs((s1Board ?? -1) - 1.6) < 0.001, "Board = Other - SoC in subComponents")
     check(abs((s1.adapterWatts ?? -1) - 45.2) < 0.001, "Adapter preserved when > 0.05W")
 
     // PSTR 1s sliding-window lag (display > rawTotal) must stay strictly conserved
@@ -2778,7 +2718,9 @@ runTest("PowerMonitor: PowerSample conservation, lag clamp, noise floor, and deg
     )
     check(abs(sLag.totalWatts - 5.7) < 0.001, "Effective total clamped up to display on momentary PSTR lag")
     check(sLag.otherWatts == 0.0, "Other clamped to 0.0 on momentary lag")
-    check(sLag.socWatts == 0.0 && sLag.boardWatts == 0.0, "SoC and board clamped to 0.0 when other=0")
+    let sLagSoc = sLag.subComponents.first(where: { $0.kind == .soc })?.watts
+    let sLagBoard = sLag.subComponents.first(where: { $0.kind == .boardAndOther })?.watts ?? 0.0
+    check(sLagSoc == 0.0 && sLagBoard == 0.0, "SoC and board clamped to 0.0 when other=0")
     check(sLag.adapterWatts == nil, "Tiny adapter noise <= 0.05W ignored")
 
     // Display noise floor & SoC overflow clamp
@@ -2788,14 +2730,16 @@ runTest("PowerMonitor: PowerSample conservation, lag clamp, noise floor, and deg
     )
     check(sNoise.displayWatts == 0.0, "Backlight < 0.03W floored to 0.0W")
     check(abs((sNoise.otherWatts ?? -1) - 8.0) < 0.001, "Other equals total when screen off")
-    check(abs((sNoise.socWatts ?? -1) - 8.0) < 0.001 && sNoise.boardWatts == 0.0, "SoC clamped to otherWatts")
+    let sNoiseSoc = sNoise.subComponents.first(where: { $0.kind == .soc })?.watts
+    let sNoiseBoard = sNoise.subComponents.first(where: { $0.kind == .boardAndOther })?.watts ?? 0.0
+    check(abs((sNoiseSoc ?? -1) - 8.0) < 0.001 && sNoiseBoard == 0.0, "SoC clamped to otherWatts")
 
     // Missing display sensor degrades cleanly without fabricating 0
     let sNoDisp = PowerSample.compose(
         monotonicTime: 16,
         raw: RawPowerSample(totalWatts: 12.0, displayWatts: nil, socWatts: 7.0, adapterWatts: nil, source: .batteryTelemetryFallback)
     )
-    check(sNoDisp.displayWatts == nil && sNoDisp.otherWatts == nil && sNoDisp.socWatts == nil, "No display sensor leaves split nil")
+    check(sNoDisp.displayWatts == nil && sNoDisp.otherWatts == nil && sNoDisp.subComponents.isEmpty, "No display sensor leaves split nil")
 }
 
 runTest("PowerMonitor: PowerRollingWindow 1m/5m averages, pruning, and sleep gap reset") {
@@ -2829,7 +2773,10 @@ runTest("PowerMonitor: PowerRollingWindow 1m/5m averages, pruning, and sleep gap
     check(abs((avg1?.otherWatts ?? 0) - 8.0) < 0.01, "1m other average = 8W")
     // In [60, 360]: 120 samples at 20W (60..298) + 31 samples at 10W (300..360) => ~17.95W
     check((avg5?.totalWatts ?? 0) > 17.5 && (avg5?.totalWatts ?? 0) < 18.5, "5m average blends both phases")
-    if let a5 = avg5, let d = a5.displayWatts, let s = a5.socWatts, let b = a5.boardWatts {
+    if let a5 = avg5,
+       let d = a5.displayWatts,
+       let s = a5.subComponents.first(where: { $0.kind == .soc })?.watts,
+       let b = a5.subComponents.first(where: { $0.kind == .boardAndOther })?.watts {
         check(abs((d + s + b) - a5.totalWatts) < 0.01, "5m averages strictly conserve total == disp + soc + board")
     } else {
         check(false, "5m averages must preserve split components")
@@ -2939,7 +2886,9 @@ runTest("PowerMonitor: Controller zero-wakeup lifecycle, closed-lid sampling, an
         $0.tickForTesting()
     }
     check(ctrl.state.isDisplayAsleep && ctrl.state.isTimerActive, "Display asleep keeps background stats active")
-    check(ctrl.state.history.count == 2 && procReader.captureCount == 0, "Closed-lid sample recorded without process scan")
+    var closedWindowCount = 0
+    ctrl.performSynchronouslyForTesting { closedWindowCount = $0.windowSampleCountSyncForTesting() }
+    check(ctrl.state.history.isEmpty && closedWindowCount == 2 && procReader.captureCount == 0, "Closed-lid sample recorded in rolling window without history copy or process scan")
 
     // Menu opens: starts on-demand process scanning; next tick produces Top Apps
     fakeTime += 1.0
@@ -2965,7 +2914,9 @@ runTest("PowerMonitor: Controller zero-wakeup lifecycle, closed-lid sampling, an
     check(!ctrl.state.isTimerActive, "System sleep pauses timer")
     fakeTime += 120.0
     ctrl.performSynchronouslyForTesting { $0.setSystemAsleepSyncForTesting(false) }
-    check(ctrl.state.isTimerActive && ctrl.state.history.count == 1, "Wake resumes timer and resets across sleep gap")
+    var postWakeWindowCount = 0
+    ctrl.performSynchronouslyForTesting { postWakeWindowCount = $0.windowSampleCountSyncForTesting() }
+    check(ctrl.state.isTimerActive && ctrl.state.history.isEmpty && postWakeWindowCount == 1, "Wake resumes timer and resets across sleep gap")
 
     // Disable master switch: closes SMC handle, clears window, timer off
     ctrl.performSynchronouslyForTesting { $0.setEnabledSyncForTesting(false) }
@@ -3019,15 +2970,22 @@ final class MockWPSProcessBackend: WPSProcessBackend {
     var currentUID: uid_t = 501
     var selfPID: Int32 = 9999
     var bundlePath: String? = "/Applications/wpsoffice.app"
+    var appInstalledOverride: Bool? = nil
     var mainRunning = false
     var mainActive = false
     var mainDeclinesTerminate = false
     var processes: [ManagedProcessInfo] = []
     var gracefulTerminateRequests = 0
+    var isMainAppRunningCallCount = 0
+    var listProcessesCallCount = 0
     var signalsSent: [(sig: Int32, pid: Int32)] = []
 
     func resolvedBundlePath() -> String? { bundlePath }
-    func isMainAppRunning() -> Bool { mainRunning }
+    func isAppInstalled() -> Bool { appInstalledOverride ?? (bundlePath != nil) }
+    func isMainAppRunning() -> Bool {
+        isMainAppRunningCallCount += 1
+        return mainRunning
+    }
     func isMainAppActive() -> Bool { mainActive }
 
     func requestMainAppGracefulTerminate() -> Bool {
@@ -3040,7 +2998,8 @@ final class MockWPSProcessBackend: WPSProcessBackend {
     }
 
     func listOwnedProcessesMatching(prefixes: [String]) -> [ManagedProcessInfo] {
-        processes.filter {
+        listProcessesCallCount += 1
+        return processes.filter {
             WPSProcessMatcher.matches(
                 executablePath: $0.executablePath,
                 processUID: $0.uid,
@@ -3444,8 +3403,6 @@ runTest("BatteryRuntimeEstimator Wh math, signed mA, window priority, AC chargin
         totalWatts: 10.0,
         displayWatts: 2.0,
         otherWatts: 8.0,
-        socWatts: 4.0,
-        boardWatts: 4.0,
         subComponents: [],
         coveredSeconds: 60,
         sampleCount: 30,
@@ -3455,14 +3412,12 @@ runTest("BatteryRuntimeEstimator Wh math, signed mA, window priority, AC chargin
         totalWatts: 7.5,
         displayWatts: 2.0,
         otherWatts: 5.5,
-        socWatts: 3.0,
-        boardWatts: 2.5,
         subComponents: [],
         coveredSeconds: 300,
         sampleCount: 150,
         isFullWindow: true
     )
-    let estDis = BatteryRuntimeEstimator.estimate(snapshot: m5Discharging, latest: latest10W, avg1m: avg1m10, avg5m: avg5m75)
+    let estDis = BatteryRuntimeEstimator.estimate(snapshot: m5Discharging, avg1m: avg1m10, avg5m: avg5m75)
     check(estDis.mode == .discharging && estDis.basisShortLabel == "5分", "Prefers avg5m when covered >= 45s")
     check(abs(estDis.remainingWh - 33.231) < 0.05 && abs(estDis.fullWh - 65.778) < 0.05, "Computes accurate Wh with conservative 11.4V 3-cell cap (got \(estDis.remainingWh)/\(estDis.fullWh))")
     check(estDis.primaryRuntimeMinutes != nil && abs(estDis.primaryRuntimeMinutes! - 266) <= 2, "5m estimate ≈ 266m (got \(estDis.primaryRuntimeMinutes ?? -1))")
@@ -3481,16 +3436,16 @@ runTest("BatteryRuntimeEstimator Wh math, signed mA, window priority, AC chargin
         bmsTimeToEmptyMinutes: nil,
         bmsTimeToFullMinutes: nil
     )
-    let estHigh = BatteryRuntimeEstimator.estimate(snapshot: highSoc, latest: latest10W, avg1m: avg1m10, avg5m: nil)
+    let estHigh = BatteryRuntimeEstimator.estimate(snapshot: highSoc, avg1m: avg1m10, avg5m: nil)
     check(estHigh.basisShortLabel == "1分" && estHigh.avg1mReferenceMinutes == nil, "Uses 1m as primary before 5m window matures")
     check(estHigh.remainingWh <= estHigh.fullWh + 0.01 && abs(estHigh.remainingWh - 5.48 * 11.4) < 0.1, "High-SOC voltage conservatively capped at 11.4V")
 
     // 4. Cap extremes: near-0W caps >30h; near-0Wh caps <5m
     let ultraLow1m = PowerWindowAverage(
-        totalWatts: 0.4, displayWatts: 0.0, otherWatts: 0.4, socWatts: 0.2, boardWatts: 0.2,
+        totalWatts: 0.4, displayWatts: 0.0, otherWatts: 0.4,
         subComponents: [], coveredSeconds: 30, sampleCount: 15, isFullWindow: false
     )
-    let estCapHigh = BatteryRuntimeEstimator.estimate(snapshot: highSoc, latest: latest10W, avg1m: ultraLow1m, avg5m: nil)
+    let estCapHigh = BatteryRuntimeEstimator.estimate(snapshot: highSoc, avg1m: ultraLow1m, avg5m: nil)
     check(estCapHigh.isCappedHigh && PowerFormatters.runtimeLong(estCapHigh.primaryRuntimeMinutes ?? 0, cappedHigh: estCapHigh.isCappedHigh) == "> 30小时", "Caps extreme low-load runtime at > 30h")
 
     let emptySnap = BatteryEnergySnapshot(
@@ -3498,7 +3453,7 @@ runTest("BatteryRuntimeEstimator Wh math, signed mA, window priority, AC chargin
         instantAmperageMa: -800, externalConnected: false, isCharging: false, fullyCharged: false,
         bmsTimeToEmptyMinutes: nil, bmsTimeToFullMinutes: nil
     )
-    let estCapLow = BatteryRuntimeEstimator.estimate(snapshot: emptySnap, latest: latest10W, avg1m: avg1m10, avg5m: nil)
+    let estCapLow = BatteryRuntimeEstimator.estimate(snapshot: emptySnap, avg1m: avg1m10, avg5m: nil)
     check(estCapLow.isCappedLow && PowerFormatters.runtimeLong(estCapLow.primaryRuntimeMinutes ?? 0, cappedLow: estCapLow.isCappedLow) == "< 5分钟", "Caps near-empty runtime at < 5m")
 
     // 5. AC Charging: subtracts chargingLoss when estimating unplugged runtime & falls back to Wh/netW when BMS=nil
@@ -3518,8 +3473,6 @@ runTest("BatteryRuntimeEstimator Wh math, signed mA, window priority, AC chargin
         totalWatts: 10.0, // includes 2.0W chargingLoss -> true unplugged draw is 8.0W
         displayWatts: 2.0,
         otherWatts: 8.0,
-        socWatts: 3.0,
-        boardWatts: 5.0,
         subComponents: [
             PowerSubComponent(kind: .soc, label: "芯片", watts: 3.0, ratio: 0.375),
             PowerSubComponent(kind: .chargingLoss, label: "充电损耗", watts: 2.0, ratio: 0.25)
@@ -3528,7 +3481,7 @@ runTest("BatteryRuntimeEstimator Wh math, signed mA, window priority, AC chargin
         sampleCount: 150,
         isFullWindow: true
     )
-    let estChg = BatteryRuntimeEstimator.estimate(snapshot: chargingNoBMS, latest: nil, avg1m: nil, avg5m: acAvg5m)
+    let estChg = BatteryRuntimeEstimator.estimate(snapshot: chargingNoBMS, avg1m: nil, avg5m: acAvg5m)
     check(estChg.mode == .charging && estChg.chargeToFullMinutes != nil && abs(estChg.chargeToFullMinutes! - 46) <= 3,
           "Fallback linear charge estimate ≈ 46m (got \(estChg.chargeToFullMinutes ?? -1))")
     check(estChg.unpluggedRuntimeMinutes != nil && abs(estChg.unpluggedRuntimeMinutes! - 249) <= 3,
@@ -3538,7 +3491,7 @@ runTest("BatteryRuntimeEstimator Wh math, signed mA, window priority, AC chargin
     var chargingWithBMS = chargingNoBMS
     chargingWithBMS.percent = 85
     chargingWithBMS.bmsTimeToFullMinutes = 35
-    let estChgBMS = BatteryRuntimeEstimator.estimate(snapshot: chargingWithBMS, latest: nil, avg1m: nil, avg5m: acAvg5m)
+    let estChgBMS = BatteryRuntimeEstimator.estimate(snapshot: chargingWithBMS, avg1m: nil, avg5m: acAvg5m)
     check(estChgBMS.chargeToFullMinutes == 35, "Prefers valid Apple BMS AvgTimeToFull (35m) during CV taper")
 
     // 6. Menu bar .runtimeAndTotal rendering & PowerMenuCardView smoke across all modes
@@ -3559,7 +3512,7 @@ runTest("BatteryRuntimeEstimator Wh math, signed mA, window priority, AC chargin
     let hChg = card.frame.height
     ui.batteryEstimate = BatteryRuntimeEstimator.estimate(
         snapshot: BatteryEnergySnapshot(percent: 100, rawCurrentCapacityMah: 5770, rawMaxCapacityMah: 5770, voltageMv: 12600, instantAmperageMa: 0, externalConnected: true, isCharging: false, fullyCharged: true, bmsTimeToEmptyMinutes: nil, bmsTimeToFullMinutes: nil),
-        latest: latest10W, avg1m: nil, avg5m: avg5m75
+        avg1m: nil, avg5m: avg5m75
     )
     card.update(state: ui)
     let hFull = card.frame.height
@@ -3630,15 +3583,15 @@ runTest("AppUninstaller: matcher precision, short-name guard, sibling apps, Grou
 
     // Short name "Arc" (< 4 chars) must NOT match arbitrary "Arc" or "Archive" folders
     check(profile.exactNamesLower.isEmpty, "Short 3-char app name 'Arc' must be excluded from exactNamesLower")
-    check(AppRemnantMatcher.matchReason(entryName: "Arc", profile: profile) == nil, "Short name 'Arc' must not match by name")
-    check(AppRemnantMatcher.matchReason(entryName: "Archive", profile: profile) == nil, "Unrelated 'Archive' must not match")
+    check(AppRemnantMatcher.match(entryName: "Arc", profile: profile)?.reason == nil, "Short name 'Arc' must not match by name")
+    check(AppRemnantMatcher.match(entryName: "Archive", profile: profile)?.reason == nil, "Unrelated 'Archive' must not match")
 
     // Bundle ID & App Group & TeamID Group Container must match
-    check(AppRemnantMatcher.matchReason(entryName: "company.thebrowser.Browser.plist", profile: profile) == "Bundle ID 匹配", "Bundle ID plist matches")
-    check(AppRemnantMatcher.matchReason(entryName: "company.thebrowser.Browser.A1B2C3D4.plist", profile: profile) == "Bundle ID 匹配", "ByHost Bundle ID plist matches")
-    check(AppRemnantMatcher.matchReason(entryName: "group.company.thebrowser.shared", profile: profile, isGroupContainer: true) == "App Group 匹配", "Explicit App Group matches")
-    check(AppRemnantMatcher.matchReason(entryName: "5U8LBRXG2A.company.thebrowser.Browser", profile: profile, isGroupContainer: true) == "Group Container 匹配", "TeamID-prefixed Group Container matches")
-    check(AppRemnantMatcher.matchReason(entryName: "company.thebrowser", profile: profile) == nil, "Parent vendor prefix alone must NOT match")
+    check(AppRemnantMatcher.match(entryName: "company.thebrowser.Browser.plist", profile: profile)?.reason == "Bundle ID 匹配", "Bundle ID plist matches")
+    check(AppRemnantMatcher.match(entryName: "company.thebrowser.Browser.A1B2C3D4.plist", profile: profile)?.reason == "Bundle ID 匹配", "ByHost Bundle ID plist matches")
+    check(AppRemnantMatcher.match(entryName: "group.company.thebrowser.shared", profile: profile, isGroupContainer: true)?.reason == "App Group 匹配", "Explicit App Group matches")
+    check(AppRemnantMatcher.match(entryName: "5U8LBRXG2A.company.thebrowser.Browser", profile: profile, isGroupContainer: true)?.reason == "Group Container 匹配", "TeamID-prefixed Group Container matches")
+    check(AppRemnantMatcher.match(entryName: "company.thebrowser", profile: profile)?.reason == nil, "Parent vendor prefix alone must NOT match")
 
     // Sibling app protection: com.google.Chrome must NOT match com.google.Chrome.canary when Canary is installed
     let chrome = InstalledAppInfo(
@@ -3680,8 +3633,8 @@ runTest("AppUninstaller: matcher precision, short-name guard, sibling apps, Grou
     )
     let twoSegProfile = AppRemnantMatcher.buildProfile(for: twoSegApp)
     check(!twoSegProfile.bundleIDAllowsPrefixMatch, "2-segment bundleID must disable prefix match")
-    check(AppRemnantMatcher.matchReason(entryName: "com.google.Chrome.plist", profile: twoSegProfile) == nil, "2-segment com.google must NOT match com.google.Chrome")
-    check(AppRemnantMatcher.matchReason(entryName: "com.google.plist", profile: twoSegProfile) == "Bundle ID 匹配", "2-segment exact plist still matches")
+    check(AppRemnantMatcher.match(entryName: "com.google.Chrome.plist", profile: twoSegProfile)?.reason == nil, "2-segment com.google must NOT match com.google.Chrome")
+    check(AppRemnantMatcher.match(entryName: "com.google.plist", profile: twoSegProfile)?.reason == "Bundle ID 匹配", "2-segment exact plist still matches")
 
     // Generic & macOS system subfolder name guard (e.g., "Code", "ByHost")
     let byHostApp = InstalledAppInfo(
@@ -3695,7 +3648,7 @@ runTest("AppUninstaller: matcher precision, short-name guard, sibling apps, Grou
         isSystemProtected: false
     )
     let byHostProfile = AppRemnantMatcher.buildProfile(for: byHostApp)
-    check(AppRemnantMatcher.matchReason(entryName: "ByHost", profile: byHostProfile) == nil, "System subfolder name 'ByHost' must not match by name alone")
+    check(AppRemnantMatcher.match(entryName: "ByHost", profile: byHostProfile)?.reason == nil, "System subfolder name 'ByHost' must not match by name alone")
     check(AppRemnantMatcher.isProtectedPath(URL(fileURLWithPath: "/Users/test/Library/Preferences/ByHost"), env: UninstallerEnvironment(homeDirectory: URL(fileURLWithPath: "/Users/test"), systemLibraryDirectory: URL(fileURLWithPath: "/Library"), applicationDirectories: [], selfBundleIdentifier: "com.local.lidawake", selfBundlePath: "/Applications/LidAwake.app")), "Preferences/ByHost is strictly protected")
     check(AppRemnantMatcher.isProtectedPath(URL(fileURLWithPath: "/system/Applications/Safari.app"), env: .live()), "Case-insensitive /system path is strictly protected")
 
@@ -3944,7 +3897,7 @@ runTest("LidAwakePreferences legacy JSON decodes virtual display defaults safely
     check(decoded.protectOnLowBattery == false, "Preserves protectOnLowBattery")
     check(decoded.lowBatteryThreshold == 15, "Preserves lowBatteryThreshold")
     check(decoded.clamshellVirtualDisplayMode == .autoOnRemote, "Defaults clamshellVirtualDisplayMode to .autoOnRemote")
-    check(decoded.clamshellVirtualDisplayEnabled == true, "Enabled convenience reflects .autoOnRemote")
+    check(decoded.clamshellVirtualDisplayMode.isEnabled == true, "isEnabled reflects .autoOnRemote")
     check(decoded.virtualDisplayResolution == .balanced1440x900, "Defaults resolution to 1440x900 HiDPI")
     check(decoded.virtualDisplayRefreshRate == .hz60, "Defaults refresh rate to 60Hz")
 
@@ -3966,7 +3919,7 @@ runTest("Clamshell virtual display mounts on lid close, skips display sleep, and
     let storage = InMemoryLedgerStorage()
     let ctrl = SessionController(backend: backend, storage: storage)
 
-    ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+    ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .alwaysOnClosed }
     check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Never mounts while in Normal mode")
     check(ctrl.currentUIState().virtualDisplayStatus == .standbyNormalMode, "Reports standbyNormalMode")
 
@@ -4013,7 +3966,7 @@ runTest("Lid close skips display sleep when physical external monitor is present
     check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Does not create virtual display when disabled")
 
     // Enable virtual display while physical monitor still connected -> skipped, no duplicate screen
-    ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+    ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .alwaysOnClosed }
     check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Does not stack virtual display on top of external monitor")
     check(ctrl.currentUIState().virtualDisplayStatus == .skippedExternalDisplayPresent, "Reports skippedExternalDisplayPresent")
 
@@ -4030,12 +3983,12 @@ runTest("Lid close skips display sleep when physical external monitor is present
     check(ctrl.currentUIState().virtualDisplayStatus == .skippedExternalDisplayPresent, "Reports skippedExternalDisplayPresent again")
 }
 
-runTest("Virtual display destroys on stopToNormal, deadline expiry, emergency thermal/battery protection, sleepNow, and app termination") {
+runTest("Virtual display destroys on stopToNormal, deadline expiry, emergency thermal/battery protection, and app termination") {
     // 1. stopToNormal
     do {
         let backend = MockPowerBackend()
         let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
-        ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .alwaysOnClosed }
         backend.snapshot.clamshellClosed = .yes
         _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
         check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Mounts when starting caffeine while already closed")
@@ -4049,7 +4002,7 @@ runTest("Virtual display destroys on stopToNormal, deadline expiry, emergency th
     do {
         let backend = MockPowerBackend()
         let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
-        ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .alwaysOnClosed }
         backend.snapshot.clamshellClosed = .yes
         _ = ctrl.startCaffeine(durationSeconds: 60, allowInteractivePrompt: false)
         check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Active during timed caffeine")
@@ -4064,7 +4017,7 @@ runTest("Virtual display destroys on stopToNormal, deadline expiry, emergency th
     do {
         let backend = MockPowerBackend()
         let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
-        ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .alwaysOnClosed }
         backend.snapshot.clamshellClosed = .yes
         _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
         check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Active before critical thermal")
@@ -4081,7 +4034,7 @@ runTest("Virtual display destroys on stopToNormal, deadline expiry, emergency th
         backend.snapshot.powerSource = .battery
         backend.snapshot.batteryPercent = 40
         let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
-        ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .alwaysOnClosed }
         backend.snapshot.clamshellClosed = .yes
         _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
         check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Active before low battery")
@@ -4092,21 +4045,11 @@ runTest("Virtual display destroys on stopToNormal, deadline expiry, emergency th
         check(backend.systemSleepCount == 1, "Triggers low battery system sleep")
     }
 
-    // 5. sleepNow & app termination
+    // 5. App termination
     do {
         let backend = MockPowerBackend()
         let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
-        ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
-        backend.snapshot.clamshellClosed = .yes
-        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
-        _ = ctrl.sleepNow(allowInteractivePrompt: false)
-        check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Destroys on sleepNow")
-    }
-
-    do {
-        let backend = MockPowerBackend()
-        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
-        ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .alwaysOnClosed }
         backend.snapshot.clamshellClosed = .yes
         _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
         ctrl.shutdownForTermination()
@@ -4118,7 +4061,7 @@ runTest("Virtual display failure and unexpected termination do not cause retry s
     let backend = MockPowerBackend()
     backend.mockVirtualDisplayDriver.forcedError = .creationFailed
     let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
-    ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+    ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .alwaysOnClosed }
     backend.snapshot.clamshellClosed = .yes
     _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
 
@@ -4151,7 +4094,7 @@ runTest("Virtual display failure and unexpected termination do not cause retry s
 runTest("Review Fix: stale unexpected termination does not clobber open-lid, disabled, or normal-mode status") {
     let backend = MockPowerBackend()
     let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
-    ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+    ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .alwaysOnClosed }
     backend.snapshot.clamshellClosed = .yes
     _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
     check(ctrl.currentUIState().virtualDisplayStatus.isActive, "Initially active")
@@ -4170,7 +4113,7 @@ runTest("Review Fix: stale unexpected termination does not clobber open-lid, dis
     check(ctrl.currentUIState().virtualDisplayStatus.isActive, "Re-closing lid still mounts cleanly")
 
     // Disable toggle BEFORE stale async callback arrives
-    ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = false }
+    ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .off }
     ctrl.handleVirtualDisplayUnexpectedTermination()
     check(ctrl.currentUIState().virtualDisplayStatus == .disabled, "Stale callback must not overwrite .disabled")
 }
@@ -4178,7 +4121,7 @@ runTest("Review Fix: stale unexpected termination does not clobber open-lid, dis
 runTest("Review Fix: refresh() external-reset circuit breaker destroys virtual display immediately") {
     let backend = MockPowerBackend()
     let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
-    ctrl.updatePreferences { $0.clamshellVirtualDisplayEnabled = true }
+    ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .alwaysOnClosed }
     backend.snapshot.clamshellClosed = .yes
     _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
     check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Virtual display mounted")
@@ -4199,10 +4142,10 @@ runTest("Review Fix: refresh() external-reset circuit breaker destroys virtual d
 
 runTest("Review Fix: reconcileOnLaunch mounts closed-lid caffeine virtual display and wires termination callback before reconcile") {
     let storage = InMemoryLedgerStorage()
-    storage.prefs = LidAwakePreferences(clamshellVirtualDisplayEnabled: true)
+    storage.prefs = LidAwakePreferences(clamshellVirtualDisplayMode: .alwaysOnClosed)
     var ledger = SessionLedger()
     ledger.mode = .caffeine
-    ledger.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: false)
+    ledger.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, lastVerifiedValue: true, pendingRestore: false)
     storage.ledger = ledger
 
     let backend = MockPowerBackend()
@@ -4269,7 +4212,7 @@ runTest("RemoteControlSessionDetector: identifies active UURemoteServer display 
             "Process Name": "Antigravity"
         ]]
     ]
-    check(HardwarePowerReader.detectActiveRemoteControlClient(assertionsByProcess: idleOnly) == nil, "Idle UURemote, stale UserIsActive, and Antigravity must NOT trigger remote detection")
+    check(HardwarePowerReader.detectActiveRemoteControlClient(cfAssertionsByProcess: idleOnly as CFDictionary) == nil, "Idle UURemote, stale UserIsActive, and Antigravity must NOT trigger remote detection")
 
     var activeUU = idleOnly
     activeUU[74939]?.append([
@@ -4278,7 +4221,7 @@ runTest("RemoteControlSessionDetector: identifies active UURemoteServer display 
         "Process Name": "UURemoteServer",
         "AssertLevel": 0
     ])
-    check(HardwarePowerReader.detectActiveRemoteControlClient(assertionsByProcess: activeUU) == nil, "AssertLevel == 0 must be ignored as inactive")
+    check(HardwarePowerReader.detectActiveRemoteControlClient(cfAssertionsByProcess: activeUU as CFDictionary) == nil, "AssertLevel == 0 must be ignored as inactive")
 
     activeUU[74939]?.append([
         "AssertType": "PreventUserIdleDisplaySleep",
@@ -4286,7 +4229,7 @@ runTest("RemoteControlSessionDetector: identifies active UURemoteServer display 
         "Process Name": "UURemoteServer",
         "AssertLevel": 255
     ])
-    check(HardwarePowerReader.detectActiveRemoteControlClient(assertionsByProcess: activeUU) == "UU 远程", "Active UURemoteServer PreventUserIdleDisplaySleep detected as UU 远程")
+    check(HardwarePowerReader.detectActiveRemoteControlClient(cfAssertionsByProcess: activeUU as CFDictionary) == "UU 远程", "Active UURemoteServer PreventUserIdleDisplaySleep detected as UU 远程")
 
     let screenSharing: [NSNumber: [[String: Any]]] = [
         888: [[
@@ -4295,28 +4238,23 @@ runTest("RemoteControlSessionDetector: identifies active UURemoteServer display 
             "Process Name": "screensharingd"
         ]]
     ]
-    check(HardwarePowerReader.detectActiveRemoteControlClient(assertionsByProcess: screenSharing) == "屏幕共享", "Detects macOS Screen Sharing")
+    check(HardwarePowerReader.detectActiveRemoteControlClient(cfAssertionsByProcess: screenSharing as CFDictionary) == "屏幕共享", "Detects macOS Screen Sharing")
 }
 
-runTest("LocalHardwareInputFilter: filters synthetic/remote PIDs, arming-window cursor warps, and micro-jitter while firing on genuine local input") {
-    var filter = LocalHardwareInputFilter(armingDelay: 0.8, moveDistanceThreshold: 12.0, moveWindowSeconds: 1.5)
+runTest("LocalHardwareInputFilter: filters synthetic/remote PIDs and arming-window events while firing on genuine local input") {
+    var filter = LocalHardwareInputFilter(armingDelay: 0.8)
     filter.reset(startTimestamp: 100.0)
 
     // 1. Remote/synthetic events (sourcePID != 0) MUST NEVER trigger takeover
     check(!filter.evaluate(LocalInputEventSample(kind: .pointerButton, sourceUnixProcessID: 74939, timestamp: 102.0)), "Ignores UURemoteServer click")
     check(!filter.evaluate(LocalInputEventSample(kind: .keyPress, sourceUnixProcessID: 74939, timestamp: 102.1)), "Ignores UURemoteServer key press")
-    check(!filter.evaluate(LocalInputEventSample(kind: .pointerMove(deltaX: 200, deltaY: 200), sourceUnixProcessID: 74939, timestamp: 102.2)), "Ignores UURemoteServer pointer move")
+    check(!filter.evaluate(LocalInputEventSample(kind: .scroll, sourceUnixProcessID: 74939, timestamp: 102.2)), "Ignores UURemoteServer scroll")
 
-    // 2. Post-mount arming window (< 0.8s) ignores WindowServer cursor-warp events even if sourcePID == 0
-    check(!filter.evaluate(LocalInputEventSample(kind: .pointerMove(deltaX: 50, deltaY: 50), sourceUnixProcessID: 0, timestamp: 100.4)), "Ignores cursor warp inside 0.8s arming window")
-    check(!filter.evaluate(LocalInputEventSample(kind: .pointerButton, sourceUnixProcessID: 0, timestamp: 100.7)), "Ignores events before arming completes")
+    // 2. Post-mount arming window (< 0.8s) ignores events even if sourcePID == 0
+    check(!filter.evaluate(LocalInputEventSample(kind: .scroll, sourceUnixProcessID: 0, timestamp: 100.4)), "Ignores scroll inside 0.8s arming window")
+    check(!filter.evaluate(LocalInputEventSample(kind: .pointerButton, sourceUnixProcessID: 0, timestamp: 100.7)), "Ignores click before arming completes")
 
-    // 3. Micro-jitter below 12pt does not trigger; cumulative >= 12pt within 1.5s DOES trigger
-    check(!filter.evaluate(LocalInputEventSample(kind: .pointerMove(deltaX: 3, deltaY: 4), sourceUnixProcessID: 0, timestamp: 101.0)), "5pt micro-jitter does not trigger")
-    check(!filter.evaluate(LocalInputEventSample(kind: .pointerMove(deltaX: 3, deltaY: 4), sourceUnixProcessID: 0, timestamp: 103.0)), "Window reset after >1.5s keeps single 5pt below threshold")
-    check(filter.evaluate(LocalInputEventSample(kind: .pointerMove(deltaX: 6, deltaY: 8), sourceUnixProcessID: 0, timestamp: 103.2)), "Cumulative >= 12pt local trackpad move triggers takeover")
-
-    // 4. Direct physical button, scroll, or keyPress triggers immediately after arming
+    // 3. Direct physical button, scroll, or keyPress triggers immediately after arming
     check(filter.evaluate(LocalInputEventSample(kind: .pointerButton, sourceUnixProcessID: 0, timestamp: 104.0)), "Local click triggers immediately")
     check(filter.evaluate(LocalInputEventSample(kind: .scroll, sourceUnixProcessID: 0, timestamp: 104.1)), "Local scroll triggers immediately")
     check(filter.evaluate(LocalInputEventSample(kind: .keyPress, sourceUnixProcessID: 0, timestamp: 104.2)), "Local key press triggers immediately")
@@ -4380,7 +4318,7 @@ runTest("Auto-on-remote virtual display: works in Normal & Caffeine (open & clos
     check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .balanced1440x900, refreshRate: .hz60), "Uses 60Hz default")
     check(backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Suppresses physical built-in display while closed-lid virtual display is active")
     check(!ctrl.currentUIState().shouldMonitorLocalInputForRemoteTakeover, "Does not arm local input monitor while lid is closed")
-    check(ctrl.ledger.disabledBuiltInDisplayID == 1, "Persists disabledBuiltInDisplayID in ledger for crash safety")
+    check(ctrl.ledger.builtInSuppression?.displayID == 1, "Persists builtInSuppression in ledger for crash safety")
 
     // 6. Remote drops briefly (10s < 20s grace) -> stays mounted without flicker; reconnect at 15s resets grace
     let destroysBeforeGrace = backend.mockVirtualDisplayDriver.destroyCount
@@ -4400,7 +4338,7 @@ runTest("Auto-on-remote virtual display: works in Normal & Caffeine (open & clos
     ctrl.pollRemoteControlSession()
     check(backend.mockVirtualDisplayDriver.activeDisplayID == nil, "Unmounts virtual display after disconnect grace")
     check(!backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "Restores built-in display on disconnect")
-    check(ctrl.ledger.disabledBuiltInDisplayID == nil, "Clears disabledBuiltInDisplayID ledger after restore")
+    check(ctrl.ledger.builtInSuppression?.displayID == nil, "Clears builtInSuppression ledger after restore")
     check(backend.displaySleepCount == sleepsBeforeDisconnect + 1, "Re-issues displaysleepnow after unattended remote teardown")
     check(ctrl.currentUIState().virtualDisplayStatus == .standbyWaitingForRemote, "Returns to standbyWaitingForRemote")
 
@@ -4433,16 +4371,9 @@ runTest("Auto-on-remote virtual display: works in Normal & Caffeine (open & clos
     ctrl.handleRootDomainChanged()
     check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Re-closing lid clears local override and remounts virtual display")
 
-    // 9. handleSystemWillSleep() and sleepNow() always restore physical display before sleeping
+    // 9. handleSystemWillSleep() always restores physical display before sleeping
     ctrl.handleSystemWillSleep()
     check(backend.mockVirtualDisplayDriver.activeDisplayID == nil && !backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "handleSystemWillSleep restores physical display before sleep")
-
-    backend.snapshot.clamshellClosed = .no
-    ctrl.handleRootDomainChanged()
-    ctrl.pollRemoteControlSession()
-    check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "Active before sleepNow")
-    _ = ctrl.sleepNow(allowInteractivePrompt: false)
-    check(backend.mockVirtualDisplayDriver.activeDisplayID == nil && !backend.mockVirtualDisplayDriver.isBuiltInDisplaySuppressed, "sleepNow restores physical display before calling IOPMSleepSystem")
 
     // 10. Crash recovery: stale dimmedToZero record in persisted ledger is restored on cold launch (with tick retry)
     var crashLedger = SessionLedger()
@@ -4597,7 +4528,7 @@ runTest("Review Fix: sleep reconfig bounce guard (P0-1), open-lid lock-screen gu
         check(backend.mockVirtualDisplayDriver.activeDisplayID != nil, "pollRemoteControlSession() lid-close clears override and remounts")
     }
 
-    // 4. P1-2 & P2-2: .failed lid-open enters local override instead of re-blacking; open-lid .failed disconnect doesn't sleep; alwaysOnClosed sleepNow sets standbyNormalMode
+    // 4. P1-2 & P2-2: .failed lid-open enters local override instead of re-blacking
     do {
         let backend = MockPowerBackend()
         let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
@@ -4618,10 +4549,10 @@ runTest("Review Fix: sleep reconfig bounce guard (P0-1), open-lid lock-screen gu
             check(false, "Expected standbyLocalInputOverride after .failed lid open")
         }
 
-        // Always-on-closed sleepNow reports standbyNormalMode
+        // Switching to alwaysOnClosed and stopping to Normal reports standbyNormalMode
         ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .alwaysOnClosed }
-        _ = ctrl.sleepNow(allowInteractivePrompt: false)
-        check(ctrl.currentUIState().virtualDisplayStatus == .standbyNormalMode, "alwaysOnClosed sleepNow sets standbyNormalMode")
+        _ = ctrl.stopToNormal(allowInteractivePrompt: false)
+        check(ctrl.currentUIState().virtualDisplayStatus == .standbyNormalMode, "alwaysOnClosed stopToNormal sets standbyNormalMode")
     }
 }
 
@@ -4738,14 +4669,16 @@ runTest("Perf/DisplayFloor: PowerMonitor silent hidden-bar sampling (zero main w
     }
     check(emitCount == 0, "Hidden bar + menu closed must NOT trigger onStateChanged/main-thread wakeups (got \(emitCount))")
     check(battery.readCount == 0, "Hidden bar + menu closed must skip AppleSmartBattery reads (got \(battery.readCount))")
-    check(ctrl.state.latest != nil && ctrl.state.history.count == 5, "Silent collection still keeps latest sample & rolling history updated")
+    var silentWindowCount = 0
+    ctrl.performSynchronouslyForTesting { silentWindowCount = $0.windowSampleCountSyncForTesting() }
+    check(ctrl.state.latest != nil && ctrl.state.history.isEmpty && silentWindowCount == 5, "Silent collection keeps rolling window updated while skipping closed-menu history copy")
 
-    // Opening menu immediately reads battery, computes averages, and emits full UI state
+    // Opening menu immediately reads battery, computes averages, and emits full UI state with materialized history
     now += 2.0
     ctrl.performSynchronouslyForTesting { $0.setMenuOpenSyncForTesting(true) }
     check(emitCount == 1, "Opening menu immediately emits fresh UI state")
     check(battery.readCount == 1, "Opening menu refreshes battery snapshot immediately")
-    check(ctrl.state.avg1m != nil && ctrl.state.batteryEstimate != nil, "Menu open computes avg1m and batteryEstimate")
+    check(ctrl.state.avg1m != nil && ctrl.state.batteryEstimate != nil && ctrl.state.history.count == 6, "Menu open computes avg1m, batteryEstimate, and full history")
 
     // Closing menu with barMetric == .realtime and display asleep is ALSO silent
     ctrl.performSynchronouslyForTesting { $0.setMenuOpenSyncForTesting(false) }
@@ -4831,7 +4764,7 @@ runTest("P1-1: conflictNotice cleared on stopToNormal & cold launch and ranked b
     do {
         var ledger = SessionLedger()
         ledger.mode = .caffeine
-        ledger.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: false)
+        ledger.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, lastVerifiedValue: true, pendingRestore: false)
         ledger.conflictNotice = "已拦截外部程序（如 UU 远程）重置休眠，继续保持咖啡因模式。"
         let storage = InMemoryLedgerStorage()
         storage.ledger = ledger
@@ -4858,7 +4791,7 @@ runTest("P1-1: conflictNotice cleared on stopToNormal & cold launch and ranked b
     do {
         var ledger = SessionLedger()
         ledger.mode = .normal
-        ledger.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: true)
+        ledger.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, lastVerifiedValue: true, pendingRestore: true)
         ledger.conflictNotice = "自定义低优先级冲突提示"
         let storage = InMemoryLedgerStorage()
         storage.ledger = ledger
@@ -4921,7 +4854,7 @@ runTest("P1-2: Closed-lid battery LPM converges across handleScreensDidWake race
     do {
         var ledger = SessionLedger()
         ledger.mode = .caffeine
-        ledger.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, appliedValue: true, lastVerifiedValue: true, pendingRestore: false)
+        ledger.sleepDisabled = ManagedResourceRecord(ownedByApp: true, originalValue: false, lastVerifiedValue: true, pendingRestore: false)
         let storage = InMemoryLedgerStorage()
         storage.ledger = ledger
         let backend = MockPowerBackend()
@@ -5140,56 +5073,412 @@ runTest("P2-10: IdleAppReaper 0-victim cleanup does not increment cleanedCount o
     check(ctrl.state.lastCleanedAt == nil, "0-victim cleanup must NOT set lastCleanedAt")
 }
 
-runTest("P2-11: MenuBarSpacing SystemTrayItemsService preserves backup keys when synchronize fails") {
-    let suiteName = "com.local.lidawake.test.tray.\(UUID().uuidString)"
-    guard let defaults = UserDefaults(suiteName: suiteName) else {
-        check(false, "Failed to create scratch UserDefaults suite")
-        return
-    }
-    defer { defaults.removePersistentDomain(forName: suiteName) }
+// MARK: - Deep Optimization Regression Tests
 
-    var storeValues: [String: Int] = ["WiFi": 2, "Battery": 18]
-    var syncShouldSucceed = true
-    var refreshCount = 0
-
-    let service = SystemTrayItemsService(
-        defaults: defaults,
-        readInt: { key in storeValues[key as String] },
-        setRawInt: { val, key in
-            if let v = val {
-                storeValues[key as String] = v
-            } else {
-                storeValues.removeValue(forKey: key as String)
-            }
-        },
-        synchronize: { syncShouldSucceed },
-        refreshMenuBar: { refreshCount += 1 }
-    )
-
-    // Hide icons -> backs up original values
-    try! service.setWifiAndBatteryHidden(true)
-    check(defaults.object(forKey: SystemTrayItemsService.backupWifiDefaultsKey) as? Int == 2, "Backed up original WiFi value")
-    check(defaults.object(forKey: SystemTrayItemsService.backupBatteryDefaultsKey) as? Int == 18, "Backed up original Battery value")
-
-    // Restore fails during synchronize -> throws synchronizeFailed AND preserves both backup keys
-    syncShouldSucceed = false
-    var caughtSyncFailure = false
+runTest("DeepOpt-1: InputSourceGuard lock pause, zero-XPC poll ticks, no-pending silence, 5s backoff, and unlock restore") {
+    // 1. Live timer test: lock/session-resign stops polling immediately; unlock restores IME cleanly
     do {
-        try service.setWifiAndBatteryHidden(false)
-    } catch MenuBarSpacingError.synchronizeFailed {
-        caughtSyncFailure = true
-    } catch {}
-    check(caughtSyncFailure, "Throws MenuBarSpacingError.synchronizeFailed when synchronize returns false")
-    check(defaults.object(forKey: SystemTrayItemsService.backupWifiDefaultsKey) as? Int == 2, "Preserves WiFi backup key on synchronize failure")
-    check(defaults.object(forKey: SystemTrayItemsService.backupBatteryDefaultsKey) as? Int == 18, "Preserves Battery backup key on synchronize failure")
+        let backend = MockInputSourceGuardBackend()
+        backend.current = MockInputSourceGuardBackend.wetype
+        backend.secureInputEnabled = false
+        backend.secureOwner = (pid: 4242, name: "loginwindow")
+        let store = InMemoryInputSourceGuardStore(enabled: true)
+        let ctrl = InputSourceGuardController(backend: backend, store: store, scheduleTimers: true)
+        ctrl.start()
+        defer { ctrl.stop() }
 
-    // Retry once synchronize succeeds -> restores values and removes backup keys
-    syncShouldSucceed = true
-    try! service.setWifiAndBatteryHidden(false)
-    check(storeValues["WiFi"] == 2 && storeValues["Battery"] == 18, "Restored original WiFi & Battery values")
-    check(defaults.object(forKey: SystemTrayItemsService.backupWifiDefaultsKey) == nil, "Removes WiFi backup key after synchronize succeeds")
-    check(defaults.object(forKey: SystemTrayItemsService.backupBatteryDefaultsKey) == nil, "Removes Battery backup key after synchronize succeeds")
-    check(refreshCount == 2, "Refreshed menu bar on successful hide and restore")
+        check(!ctrl.isPollingActiveForTesting && ctrl.currentPollIntervalForTesting == nil, "Idle on WeType does not poll")
+        check(backend.secureInputOwnerCallCount == 0, "Idle startup performs 0 secureInputOwner lookups")
+
+        // Enter password box -> Secure Input edge fetches owner ONCE and starts 0.25s poll
+        backend.secureInputEnabled = true
+        backend.current = MockInputSourceGuardBackend.abc
+        ctrl.handleInputSourceChanged()
+        check(ctrl.isPollingActiveForTesting && ctrl.currentPollIntervalForTesting == InputSourceGuardController.pollInterval, "Password box starts 0.25s poll")
+        let ownersAfterEdge = backend.secureInputOwnerCallCount
+        check(ownersAfterEdge == 1, "Secure Input false->true edge queries secureInputOwner() exactly once (got \(ownersAfterEdge))")
+
+        // Repeated background poll ticks perform 0 secureInputOwner() lookups
+        backend.nowUptime += 1.0
+        ctrl.handlePollTick()
+        backend.nowUptime += 1.0
+        ctrl.handlePollTick()
+        check(backend.secureInputOwnerCallCount == ownersAfterEdge, "Background poll ticks must make 0 secureInputOwner() calls (got \(backend.secureInputOwnerCallCount - ownersAfterEdge))")
+        check(ctrl.currentPollIntervalForTesting == InputSourceGuardController.pollInterval, "Stays at 0.25s before 5s backoff delay")
+
+        // > 5s sustained Secure Input backs off to 1.5s
+        backend.nowUptime += InputSourceGuardController.sustainedSecureInputBackoffDelay
+        ctrl.handlePollTick()
+        check(ctrl.isPollingActiveForTesting && ctrl.currentPollIntervalForTesting == InputSourceGuardController.sustainedPollInterval, "Sustained >5s Secure Input backs off to 1.5s (got \(String(describing: ctrl.currentPollIntervalForTesting)))")
+        check(backend.secureInputOwnerCallCount == ownersAfterEdge, "Backoff poll tick still makes 0 secureInputOwner() calls")
+
+        // Explicit menu refresh() DOES query secureInputOwner()
+        ctrl.refresh()
+        check(backend.secureInputOwnerCallCount == ownersAfterEdge + 1, "Explicit refresh() updates secureInputOwner() on demand")
+
+        // Lock screen / session resign stops polling IMMEDIATELY even while Secure Input is active
+        ctrl.handleSessionWillResign()
+        check(!ctrl.isPollingActiveForTesting && ctrl.currentPollIntervalForTesting == nil, "Lock/session-resign stops polling immediately")
+
+        // Poll tick or input change while locked must NOT restart polling
+        backend.nowUptime += 10.0
+        ctrl.handlePollTick()
+        ctrl.handleInputSourceChanged()
+        check(!ctrl.isPollingActiveForTesting && ctrl.currentPollIntervalForTesting == nil, "Polling remains stopped while session is inactive/locked")
+
+        // Unlock with Secure Input released -> restores WeType cleanly without restarting poll
+        backend.secureInputEnabled = false
+        backend.current = MockInputSourceGuardBackend.abc
+        ctrl.handleSessionDidBecomeActive()
+        check(backend.current == MockInputSourceGuardBackend.wetype, "Unlock restores WeType cleanly")
+        check(!ctrl.isPollingActiveForTesting && ctrl.currentPollIntervalForTesting == nil, "No polling after clean unlock restore")
+    }
+
+    // 2. Unlocked with no pendingRestoreSource & no probeDeadline must NOT poll even when Secure Input is active
+    do {
+        let backend = MockInputSourceGuardBackend()
+        backend.current = MockInputSourceGuardBackend.abc
+        backend.secureInputEnabled = false
+        let store = InMemoryInputSourceGuardStore(enabled: true)
+        let ctrl = InputSourceGuardController(backend: backend, store: store, scheduleTimers: true)
+        ctrl.start()
+        defer { ctrl.stop() }
+
+        backend.secureInputEnabled = true
+        ctrl.handleWorkspaceContextChanged()
+        check(ctrl.state.secureInputActive, "Detects Secure Input active")
+        check(ctrl.state.pendingRestoreSource == nil, "No pending restore when user started on ABC")
+        check(!ctrl.isPollingActiveForTesting && ctrl.currentPollIntervalForTesting == nil, "Does NOT poll when unlocked with no pendingRestoreSource and no probeDeadline")
+    }
+
+    // 3. Unlock while lock-screen Secure Input briefly lingers -> polls until released, then restores WeType
+    do {
+        let backend = MockInputSourceGuardBackend()
+        backend.current = MockInputSourceGuardBackend.wetype
+        let store = InMemoryInputSourceGuardStore(enabled: true)
+        let ctrl = InputSourceGuardController(backend: backend, store: store, scheduleTimers: false)
+        ctrl.start()
+
+        ctrl.handleSessionWillResign()
+        check(ctrl.currentPollIntervalForTesting == nil, "Stopped polling on lock")
+
+        backend.secureInputEnabled = true
+        backend.current = MockInputSourceGuardBackend.abc
+        ctrl.handleSessionDidBecomeActive()
+        check(ctrl.currentPollIntervalForTesting == InputSourceGuardController.pollInterval, "Resumes 0.25s polling when Secure Input lingers past unlock")
+
+        backend.nowUptime += 0.25
+        backend.secureInputEnabled = false
+        ctrl.handlePollTick()
+        check(backend.current == MockInputSourceGuardBackend.wetype, "Restores WeType once post-unlock Secure Input releases")
+        check(ctrl.currentPollIntervalForTesting == nil, "Stops polling after restore completes")
+    }
+}
+
+runTest("DeepOpt-2: PowerMonitor ring-buffer wraparound, silent 5s backoff, battery-read gating, history laziness, and clearCache") {
+    // 1. PowerRollingWindow circular ring buffer wraparound, pruning, growth, and average math
+    do {
+        var win = PowerRollingWindow()
+        let src = PowerSampleSource.smc(totalKey: "PSTR", displayKey: "PBLR", socKey: "PHPC")
+
+        // Phase A: push 50 samples (t = 0..245, step 5s) -> fits in initial cap=64 without growing
+        for i in 0..<50 {
+            let t = TimeInterval(i * 5)
+            win.append(PowerSample.compose(
+                monotonicTime: t,
+                raw: RawPowerSample(totalWatts: 10.0, displayWatts: 2.0, socWatts: 5.0, adapterWatts: nil, source: src)
+            ))
+        }
+        check(win.count == 50, "Phase A count == 50 (got \(win.count))")
+
+        // Phase B: push 40 more samples (t = 250..445, step 5s) -> triggers head advance & ring wraparound across cap=64!
+        // At t=445, cutoff = 145 -> samples in [145, 445] = 61 samples (still <= 64, wraps around index 0)
+        for i in 50..<90 {
+            let t = TimeInterval(i * 5)
+            win.append(PowerSample.compose(
+                monotonicTime: t,
+                raw: RawPowerSample(totalWatts: 20.0, displayWatts: 4.0, socWatts: 10.0, adapterWatts: nil, source: src)
+            ))
+        }
+        check(win.count == 61, "Wrapped ring buffer retains exact 300s span (61 samples, got \(win.count))")
+        let wrappedSamples = win.samples
+        check(wrappedSamples.count == 61 && wrappedSamples.first?.monotonicTime == 145 && wrappedSamples.last?.monotonicTime == 445, "Wrapped samples materialize in strict chronological order")
+        for idx in 1..<wrappedSamples.count {
+            if wrappedSamples[idx].monotonicTime <= wrappedSamples[idx - 1].monotonicTime {
+                check(false, "Wrapped ring buffer out-of-order at index \(idx)")
+                break
+            }
+        }
+        let avg1mWrapped = win.average(windowSeconds: 60, now: 445, assumedSampleInterval: 5)
+        check(avg1mWrapped != nil && abs(avg1mWrapped!.totalWatts - 20.0) < 0.01 && abs((avg1mWrapped!.displayWatts ?? 0) - 4.0) < 0.01, "1m average accurate after ring wraparound")
+
+        // Phase C: switch to 1s sampling from t=446..545 (100 samples) -> exceeds cap=64 while head > 0, forcing ring growth 64->128->256!
+        for j in 1...100 {
+            let t = 445.0 + TimeInterval(j)
+            win.append(PowerSample.compose(
+                monotonicTime: t,
+                raw: RawPowerSample(totalWatts: 12.0, displayWatts: 3.0, socWatts: 6.0, adapterWatts: nil, source: src)
+            ))
+        }
+        let grownSamples = win.samples
+        check(grownSamples.count == win.count && grownSamples.count > 100, "Ring grew cleanly past 64 while wrapped (count=\(win.count))")
+        check(grownSamples.first!.monotonicTime >= 245.0 && grownSamples.last!.monotonicTime == 545.0, "Grown ring preserves exact chronological bounds")
+        let avg1mGrown = win.average(windowSeconds: 60, now: 545.0, assumedSampleInterval: 1.0)
+        check(avg1mGrown != nil && abs(avg1mGrown!.totalWatts - 12.0) < 0.01 && abs((avg1mGrown!.displayWatts ?? 0) - 3.0) < 0.01, "1m average accurate after wrapped ring growth")
+    }
+
+    // 2. Silent mode (hidden / display asleep / screen locked): 5s interval, 0 battery reads, empty history closed / full open, clearCache hooks
+    do {
+        var now: TimeInterval = 2000.0
+        let telemetry = MockPowerTelemetryReader()
+        let battery = CountingBatteryTelemetryReader()
+        let procReader = MockProcessSnapshotReader()
+        let prefs = PowerMonitorPreferences(isEnabled: true, barMetric: .realtime, refreshIntervalSeconds: 2)
+        let ctrl = PowerMonitorController(
+            reader: telemetry,
+            batteryReader: battery,
+            processReader: procReader,
+            store: InMemoryPowerMonitorStore(initial: prefs),
+            monotonicNow: { now },
+            scheduleTimers: false,
+            deliverOnCommonMainRunLoop: false
+        )
+
+        var timerInterval: TimeInterval? = nil
+        var windowCount = 0
+
+        // Active .realtime with menu closed: 2s timer, 0 AppleSmartBattery reads, empty UI history
+        ctrl.start()
+        ctrl.performSynchronouslyForTesting {
+            timerInterval = $0.activeTimerIntervalSyncForTesting()
+            windowCount = $0.windowSampleCountSyncForTesting()
+        }
+        check(timerInterval == 2.0, "Active awake .realtime uses configured 2s interval (got \(String(describing: timerInterval)))")
+        check(battery.readCount == 0, ".realtime with menu closed performs 0 AppleSmartBattery reads (got \(battery.readCount))")
+        check(ctrl.state.history.isEmpty && windowCount == 1, "Closed menu keeps UI history empty while rolling window collects")
+
+        // Screen locked -> silent mode backs off to 5s, 0 battery reads, 0 UI wakeups
+        var emitCount = 0
+        ctrl.onStateChanged = { _ in emitCount += 1 }
+        ctrl.performSynchronouslyForTesting {
+            $0.setScreenLockedSyncForTesting(true)
+            timerInterval = $0.activeTimerIntervalSyncForTesting()
+        }
+        check(timerInterval == 5.0, "Screen locked silent mode backs off to 5.0s (got \(String(describing: timerInterval)))")
+        now += 5.0
+        ctrl.performSynchronouslyForTesting { $0.tickForTesting() }
+        check(emitCount == 0 && battery.readCount == 0 && ctrl.state.history.isEmpty, "Locked screen silent tick: 0 emissions, 0 battery reads, empty UI history")
+
+        // Unlock -> restores 2s interval
+        ctrl.performSynchronouslyForTesting {
+            $0.setScreenLockedSyncForTesting(false)
+            timerInterval = $0.activeTimerIntervalSyncForTesting()
+        }
+        check(timerInterval == 2.0, "Unlock restores 2.0s interval (got \(String(describing: timerInterval)))")
+
+        // Display asleep -> silent mode backs off to 5s
+        ctrl.performSynchronouslyForTesting {
+            $0.setDisplayAsleepSyncForTesting(true)
+            timerInterval = $0.activeTimerIntervalSyncForTesting()
+        }
+        check(timerInterval == 5.0, "Display asleep silent mode backs off to 5.0s")
+        ctrl.performSynchronouslyForTesting { $0.setDisplayAsleepSyncForTesting(false) }
+
+        // Hidden bar -> silent mode backs off to 5s
+        ctrl.setBarMetric(.hidden)
+        ctrl.performSynchronouslyForTesting { timerInterval = $0.activeTimerIntervalSyncForTesting() }
+        check(timerInterval == 5.0, "Hidden bar silent mode backs off to 5.0s")
+
+        // Opening menu -> 1s interval, full materialized history, battery read; closing menu -> clearCache() + empty history
+        now += 1.0
+        ctrl.performSynchronouslyForTesting {
+            $0.setMenuOpenSyncForTesting(true)
+            timerInterval = $0.activeTimerIntervalSyncForTesting()
+        }
+        check(timerInterval == 1.0, "Menu open uses 1.0s interval")
+        check(ctrl.state.history.count >= 2 && battery.readCount == 1, "Menu open materializes full history and reads battery")
+
+        let clearBeforeClose = procReader.clearCacheCount
+        ctrl.performSynchronouslyForTesting { $0.setMenuOpenSyncForTesting(false) }
+        check(procReader.clearCacheCount == clearBeforeClose + 1, "Menu close calls processReader.clearCache()")
+        check(ctrl.state.history.isEmpty, "Menu close clears UI history copy")
+
+        // Disabling calls clearCache()
+        let clearBeforeDisable = procReader.clearCacheCount
+        ctrl.performSynchronouslyForTesting { $0.setEnabledSyncForTesting(false) }
+        check(procReader.clearCacheCount == clearBeforeDisable + 1, "Disable calls processReader.clearCache()")
+
+        // Stopping calls clearCache()
+        let clearBeforeStop = procReader.clearCacheCount
+        ctrl.stop()
+        check(procReader.clearCacheCount == clearBeforeStop + 1, "stop() calls processReader.clearCache()")
+    }
+}
+
+runTest("DeepOpt-3: IdleAppReaper short-circuits unrelated activation in .notRunning and skips PID scan when WPS not installed") {
+    // 1. WPS not installed -> reconcileInitialStateOnQueue skips full PID scan
+    do {
+        let backend = MockWPSProcessBackend()
+        backend.bundlePath = nil
+        backend.appInstalledOverride = false
+        backend.mainRunning = false
+        let ctrl = WPSAutoCleanerController(
+            backend: backend,
+            store: InMemoryWPSCleanerStore(),
+            scheduleTimers: false,
+            deliverOnMainQueue: false
+        )
+        ctrl.performSyncForTesting { $0.reconcileInitialStateSyncForTesting() }
+        check(ctrl.state.phase == .notRunning, "Uninstalled WPS reconciles to .notRunning")
+        check(backend.listProcessesCallCount == 0, "!isAppInstalled() skips cold-launch full-PID scan (got \(backend.listProcessesCallCount))")
+
+        // Unrelated app activations while phase == .notRunning must NOT call isMainAppRunning()
+        let runningQueriesBefore = backend.isMainAppRunningCallCount
+        ctrl.performSyncForTesting {
+            $0.handleActivatedSyncForTesting("com.apple.Safari")
+            $0.handleActivatedSyncForTesting("com.apple.Terminal")
+            $0.handleActivatedSyncForTesting(nil)
+        }
+        check(backend.isMainAppRunningCallCount == runningQueriesBefore, "phase == .notRunning short-circuits unrelated app activations with 0 isMainAppRunning() queries")
+    }
+
+    // 2. WPS installed -> cold launch still scans once for orphan background daemons, and .disabled short-circuits activations
+    do {
+        let backend = MockWPSProcessBackend()
+        backend.bundlePath = "/Applications/wpsoffice.app"
+        backend.appInstalledOverride = true
+        backend.mainRunning = false
+        let ctrl = WPSAutoCleanerController(
+            backend: backend,
+            store: InMemoryWPSCleanerStore(),
+            scheduleTimers: false,
+            deliverOnMainQueue: false
+        )
+        ctrl.performSyncForTesting { $0.reconcileInitialStateSyncForTesting() }
+        check(backend.listProcessesCallCount == 1, "Installed WPS still scans once for orphan daemons on cold launch")
+
+        ctrl.performSyncForTesting { $0.setEnabledSyncForTesting(false) }
+        let queriesBefore = backend.isMainAppRunningCallCount
+        ctrl.performSyncForTesting { $0.handleActivatedSyncForTesting("com.apple.finder") }
+        check(backend.isMainAppRunningCallCount == queriesBefore, "phase == .disabled short-circuits unrelated app activations")
+    }
+}
+
+runTest("DeepOpt-4: KeyboardCleaner registers 0 workspace observers while idle, 2 while active, and 0 after stop") {
+    let backend = MockKeyboardBlockerBackend()
+    let ctrl = KeyboardCleaningController(backend: backend, observeWorkspaceNotifications: true)
+    check(ctrl.activeWorkspaceObserverCountForTesting == 0, "0 workspace observers while idle after init")
+
+    let startRes = ctrl.start()
+    if case .success = startRes {
+        check(ctrl.activeWorkspaceObserverCountForTesting == 2, "2 workspace observers registered while active (got \(ctrl.activeWorkspaceObserverCountForTesting))")
+    } else {
+        check(false, "KeyboardCleaningController.start() should succeed")
+    }
+
+    ctrl.stop()
+    check(ctrl.activeWorkspaceObserverCountForTesting == 0, "0 workspace observers after stop()")
+}
+
+runTest("DeepOpt-5: PowerEngine zero-subprocess display preventers, SafeProcessRunner helpers, SystemProcessLister, and SudoersInspector fingerprint") {
+    // 1. HardwarePowerReader.extractDisplaySleepPreventers(cfAssertionsByProcess:)
+    let assertions: [NSNumber: [[String: Any]]] = [
+        101: [
+            ["AssertType": "PreventUserIdleDisplaySleep", "AssertName": "Video Playback", "Process Name": "IINA", "AssertLevel": 255],
+            ["AssertType": "NoDisplaySleepAssertion", "AssertName": "Duplicate IINA", "Process Name": "IINA", "AssertLevel": 255]
+        ],
+        102: [
+            ["AssertType": "PreventUserIdleDisplaySleep", "AssertName": "Inactive", "Process Name": "InactiveApp", "AssertLevel": 0],
+            ["AssertType": "PreventUserIdleSystemSleep", "AssertName": "System Only", "Process Name": "SystemOnlyDaemon", "AssertLevel": 255],
+            ["AssertType": "NoDisplaySleepAssertion", "AssertName": "Empty Proc", "Process Name": "", "AssertLevel": 255]
+        ],
+        103: [
+            ["AssertType": "NoDisplaySleepAssertion", "AssertName": "Screen Share", "Process Name": "screensharingd", "AssertLevel": 255]
+        ]
+    ]
+    let preventers = HardwarePowerReader.extractDisplaySleepPreventers(cfAssertionsByProcess: assertions as CFDictionary)
+    check(Set(preventers) == Set(["IINA", "screensharingd"]), "Extracts active display-sleep preventers accurately (got \(preventers))")
+    check(preventers.count == 2, "Deduplicates repeated display-sleep preventer process names (got \(preventers.count))")
+
+    // 2. SafeProcessRunner.appleScriptEscape & isUserCancelled
+    let rawCmd = "echo \"hello\\world\""
+    let escaped = SafeProcessRunner.appleScriptEscape(rawCmd)
+    check(escaped == "echo \\\"hello\\\\world\\\"", "appleScriptEscape escapes backslashes before quotes (got \(escaped))")
+    check(SafeProcessRunner.isUserCancelled(ProcessRunResult(exitCode: 1, stdout: "", stderr: "execution error: User canceled. (-128)", timedOut: false, launchError: nil)), "Detects -128 cancel")
+    check(SafeProcessRunner.isUserCancelled(ProcessRunResult(exitCode: 1, stdout: "", stderr: "user CANCELED by dialog", timedOut: false, launchError: nil)), "Detects case-insensitive User canceled")
+    check(!SafeProcessRunner.isUserCancelled(ProcessRunResult(exitCode: 1, stdout: "", stderr: "permission denied", timedOut: false, launchError: nil)), "Does not misclassify unrelated error as cancel")
+
+    // 3. SystemProcessLister.listAllPIDs()
+    let pids = SystemProcessLister.listAllPIDs()
+    let myPID = getpid()
+    check(!pids.isEmpty && pids.contains(myPID), "SystemProcessLister.listAllPIDs() returns live PIDs including self (\(myPID))")
+
+    // 4. SudoersInspector.statFingerprint(atPath:)
+    let missingFP = SudoersInspector.statFingerprint(atPath: "/nonexistent/lidawake/sudoers/\(UUID().uuidString)")
+    check(missingFP != nil && missingFP?.exists == false, "statFingerprint reports exists=false for ENOENT")
+    let existingFP = SudoersInspector.statFingerprint(atPath: "/bin/sh")
+    check(existingFP != nil && existingFP?.exists == true && (existingFP?.size ?? 0) > 0, "statFingerprint reports valid metadata for existing file")
+}
+
+runTest("DeepOpt-6: SessionController cooldown tick avoids ledger rewrite spam and closed-lid transitions do not double-sync virtual display") {
+    // 1. pendingCooldownLowPowerRestore with cooldownStartedEpoch == nil and thermal > .fair must NOT rewrite ledger on tick()
+    do {
+        let storage = InMemoryLedgerStorage()
+        var ledger = SessionLedger()
+        ledger.mode = .normal
+        ledger.protectionLocked = true
+        ledger.pendingCooldownLowPowerRestore = true
+        ledger.cooldownStartedEpoch = nil
+        ledger.batteryLowPower = ManagedResourceRecord(ownedByApp: true, originalValue: false, lastVerifiedValue: true, pendingRestore: false)
+        storage.ledger = ledger
+
+        let backend = MockPowerBackend()
+        backend.snapshot.thermalPressure = .serious
+        backend.snapshot.customConfig = PmsetCustomConfig(batteryLowPowerMode: true, acLowPowerMode: false)
+
+        let ctrl = SessionController(backend: backend, storage: storage)
+        let savesBefore = storage.saveLedgerCount
+        ctrl.tick()
+        ctrl.tick()
+        ctrl.tick()
+        check(storage.saveLedgerCount == savesBefore, "tick() with pendingCooldownLowPowerRestore & cooldownStartedEpoch==nil & thermal>.fair must NOT rewrite ledger (delta=\(storage.saveLedgerCount - savesBefore))")
+
+        // Once thermal cools to .fair -> records cooldownStartedEpoch once; heating back to .serious clears it once, then stays silent
+        backend.snapshot.thermalPressure = .fair
+        ctrl.tick()
+        check(ctrl.ledger.cooldownStartedEpoch != nil, "Cooling to .fair starts cooldown timer")
+        let savesAfterCool = storage.saveLedgerCount
+        backend.snapshot.thermalPressure = .serious
+        ctrl.tick()
+        check(ctrl.ledger.cooldownStartedEpoch == nil && storage.saveLedgerCount == savesAfterCool + 1, "Heating back clears cooldownStartedEpoch once")
+        ctrl.tick()
+        check(storage.saveLedgerCount == savesAfterCool + 1, "Subsequent hot tick does not rewrite ledger again")
+    }
+
+    // 2. Single closed-lid startCaffeine & handleRootDomainChanged must NOT double-sync virtual display
+    do {
+        let backend = MockPowerBackend()
+        backend.snapshot.clamshellClosed = .yes
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .alwaysOnClosed }
+        backend.mockVirtualDisplayDriver.createOrUpdateCalls.removeAll()
+
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        check(backend.mockVirtualDisplayDriver.createOrUpdateCalls.count == 1, "Closed-lid startCaffeine calls createOrUpdate once (got \(backend.mockVirtualDisplayDriver.createOrUpdateCalls.count))")
+    }
+
+    do {
+        let backend = MockPowerBackend()
+        backend.snapshot.clamshellClosed = .no
+        let ctrl = SessionController(backend: backend, storage: InMemoryLedgerStorage())
+        ctrl.updatePreferences { $0.clamshellVirtualDisplayMode = .alwaysOnClosed }
+        _ = ctrl.startCaffeine(durationSeconds: nil, allowInteractivePrompt: false)
+        backend.mockVirtualDisplayDriver.createOrUpdateCalls.removeAll()
+
+        backend.snapshot.clamshellClosed = .yes
+        ctrl.handleRootDomainChanged()
+        check(backend.mockVirtualDisplayDriver.createOrUpdateCalls.count == 1, "Closed-lid handleRootDomainChanged calls createOrUpdate once (got \(backend.mockVirtualDisplayDriver.createOrUpdateCalls.count))")
+    }
 }
 
 // MARK: - Summary

@@ -31,26 +31,33 @@ done
 
 mkdir -p "$SCRIPT_DIR/build"
 
+COMMON_FRAMEWORKS=(
+  -framework AppKit
+  -framework ApplicationServices
+  -framework Carbon
+  -framework IOKit
+)
+
+COMMON_SWIFT_FILES=(
+  "$SCRIPT_DIR/PowerEngine.swift"
+  "$SCRIPT_DIR/VirtualDisplayManager.swift"
+  "$SCRIPT_DIR/SessionController.swift"
+  "$SCRIPT_DIR/KeyboardCleaner.swift"
+  "$SCRIPT_DIR/InputSourceGuard.swift"
+  "$SCRIPT_DIR/PowerMonitor.swift"
+  "$SCRIPT_DIR/PowerDashboardView.swift"
+  "$SCRIPT_DIR/IdleAppReaper.swift"
+  "$SCRIPT_DIR/AppUninstaller.swift"
+  "$SCRIPT_DIR/AppUninstallerWindow.swift"
+)
+
 if [[ "$MODE" == "test" ]]; then
   echo "Compiling unit tests..."
   swiftc \
     -O \
     -target arm64-apple-macos13.0 \
-    -framework AppKit \
-    -framework ApplicationServices \
-    -framework Carbon \
-    -framework IOKit \
-    "$SCRIPT_DIR/PowerEngine.swift" \
-    "$SCRIPT_DIR/VirtualDisplayManager.swift" \
-    "$SCRIPT_DIR/SessionController.swift" \
-    "$SCRIPT_DIR/MenuBarSpacing.swift" \
-    "$SCRIPT_DIR/KeyboardCleaner.swift" \
-    "$SCRIPT_DIR/InputSourceGuard.swift" \
-    "$SCRIPT_DIR/PowerMonitor.swift" \
-    "$SCRIPT_DIR/PowerDashboardView.swift" \
-    "$SCRIPT_DIR/IdleAppReaper.swift" \
-    "$SCRIPT_DIR/AppUninstaller.swift" \
-    "$SCRIPT_DIR/AppUninstallerWindow.swift" \
+    "${COMMON_FRAMEWORKS[@]}" \
+    "${COMMON_SWIFT_FILES[@]}" \
     "$SCRIPT_DIR/Tests/LidAwakeTests.swift" \
     -o "$TEST_BIN"
   echo "Running unit tests..."
@@ -64,21 +71,8 @@ if [[ "$MODE" == "test-tsan" ]]; then
   swiftc \
     -Onone -g -sanitize=thread \
     -target arm64-apple-macos13.0 \
-    -framework AppKit \
-    -framework ApplicationServices \
-    -framework Carbon \
-    -framework IOKit \
-    "$SCRIPT_DIR/PowerEngine.swift" \
-    "$SCRIPT_DIR/VirtualDisplayManager.swift" \
-    "$SCRIPT_DIR/SessionController.swift" \
-    "$SCRIPT_DIR/MenuBarSpacing.swift" \
-    "$SCRIPT_DIR/KeyboardCleaner.swift" \
-    "$SCRIPT_DIR/InputSourceGuard.swift" \
-    "$SCRIPT_DIR/PowerMonitor.swift" \
-    "$SCRIPT_DIR/PowerDashboardView.swift" \
-    "$SCRIPT_DIR/IdleAppReaper.swift" \
-    "$SCRIPT_DIR/AppUninstaller.swift" \
-    "$SCRIPT_DIR/AppUninstallerWindow.swift" \
+    "${COMMON_FRAMEWORKS[@]}" \
+    "${COMMON_SWIFT_FILES[@]}" \
     "$SCRIPT_DIR/Tests/LidAwakeTests.swift" \
     -o "$TEST_TSAN_BIN"
   echo "Running ThreadSanitizer unit tests..."
@@ -92,26 +86,16 @@ mkdir -p "$BUILD_APP/Contents/MacOS" "$BUILD_APP/Contents/Resources"
 echo "Compiling $APP_NAME..."
 swiftc \
   -O \
+  -whole-module-optimization \
+  -Xlinker -dead_strip \
   -target arm64-apple-macos13.0 \
-  -framework AppKit \
-  -framework ApplicationServices \
-  -framework Carbon \
-  -framework IOKit \
-  "$SCRIPT_DIR/PowerEngine.swift" \
-  "$SCRIPT_DIR/VirtualDisplayManager.swift" \
-  "$SCRIPT_DIR/SessionController.swift" \
-  "$SCRIPT_DIR/MenuBarSpacing.swift" \
-  "$SCRIPT_DIR/KeyboardCleaner.swift" \
-  "$SCRIPT_DIR/InputSourceGuard.swift" \
-  "$SCRIPT_DIR/PowerMonitor.swift" \
-  "$SCRIPT_DIR/PowerDashboardView.swift" \
-  "$SCRIPT_DIR/IdleAppReaper.swift" \
-  "$SCRIPT_DIR/AppUninstaller.swift" \
-  "$SCRIPT_DIR/AppUninstallerWindow.swift" \
+  "${COMMON_FRAMEWORKS[@]}" \
+  "${COMMON_SWIFT_FILES[@]}" \
   "$SCRIPT_DIR/LidAwake.swift" \
   -o "$BUILD_APP/Contents/MacOS/$APP_NAME"
 
 cp "$SCRIPT_DIR/Info.plist" "$BUILD_APP/Contents/Info.plist"
+strip -x "$BUILD_APP/Contents/MacOS/$APP_NAME"
 echo "Signing $APP_NAME with: $SIGN_IDENTITY"
 codesign --force --deep --sign "$SIGN_IDENTITY" "$BUILD_APP"
 codesign --verify --deep --strict "$BUILD_APP"
