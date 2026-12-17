@@ -63,6 +63,8 @@ enum VirtualDisplayResolutionPreset: String, CaseIterable, Codable, Equatable {
 }
 
 enum VirtualDisplayRefreshRate: Int, CaseIterable, Codable, Equatable {
+    case hz120 = 120
+    case hz90 = 90
     case hz60 = 60
     case hz30 = 30
 
@@ -72,6 +74,8 @@ enum VirtualDisplayRefreshRate: Int, CaseIterable, Codable, Equatable {
 
     var menuTitle: String {
         switch self {
+        case .hz120: return "120 Hz（极速 · 高功耗）"
+        case .hz90: return "90 Hz（高刷 · 较耗电）"
         case .hz60: return "60 Hz（推荐 · 流畅）"
         case .hz30: return "30 Hz（省电 · 低帧率）"
         }

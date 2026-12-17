@@ -3938,10 +3938,37 @@ runTest("Clamshell virtual display mounts on lid close, skips display sleep, and
     // Hot-switch resolution & refresh rate while lid remains closed
     ctrl.updatePreferences {
         $0.virtualDisplayResolution = .compact1280x800
+        $0.virtualDisplayRefreshRate = .hz90
+    }
+    check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .compact1280x800, refreshRate: .hz90), "Updates spec in place to 90Hz while active")
+    check(backend.mockVirtualDisplayDriver.destroyCount == 0, "Hot switch to 90Hz does not unnecessarily destroy")
+
+    ctrl.updatePreferences {
+        $0.virtualDisplayRefreshRate = .hz120
+    }
+    check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .compact1280x800, refreshRate: .hz120), "Updates spec in place to 120Hz while active")
+    check(backend.mockVirtualDisplayDriver.destroyCount == 0, "Hot switch to 120Hz does not unnecessarily destroy")
+
+    ctrl.updatePreferences {
         $0.virtualDisplayRefreshRate = .hz30
     }
     check(backend.mockVirtualDisplayDriver.activeSpec == VirtualDisplaySpec(resolution: .compact1280x800, refreshRate: .hz30), "Updates spec in place while active")
     check(backend.mockVirtualDisplayDriver.destroyCount == 0, "Hot switch does not unnecessarily destroy")
+
+    // Verify 90Hz / 120Hz Codable round-trip & metadata
+    for (rate, expectedHz, expectedLabel) in [
+        (VirtualDisplayRefreshRate.hz120, 120.0, "120Hz"),
+        (VirtualDisplayRefreshRate.hz90, 90.0, "90Hz"),
+        (VirtualDisplayRefreshRate.hz60, 60.0, "60Hz"),
+        (VirtualDisplayRefreshRate.hz30, 30.0, "30Hz"),
+    ] {
+        check(rate.hertz == expectedHz, "Refresh rate \(rate) reports \(expectedHz)Hz")
+        check(rate.shortLabel == expectedLabel, "Refresh rate \(rate) shortLabel is \(expectedLabel)")
+        let prefs = LidAwakePreferences(virtualDisplayRefreshRate: rate)
+        let encoded = try! JSONEncoder().encode(prefs)
+        let roundTripped = try! JSONDecoder().decode(LidAwakePreferences.self, from: encoded)
+        check(roundTripped.virtualDisplayRefreshRate == rate, "Preferences Codable preserves \(expectedLabel)")
+    }
 
     // Open lid -> immediately destroys virtual display
     backend.snapshot.clamshellClosed = .no
